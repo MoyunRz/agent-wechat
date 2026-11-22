@@ -349,10 +349,10 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<ContactCommand, clap::Error> {
         let cli = Cli::try_parse_from(["wx", "contacts"].into_iter().chain(args.iter().copied()))?;
-        let Command::Contacts {
+        let Some(Command::Contacts {
             command: Some(command),
             ..
-        } = cli.command
+        }) = cli.command
         else {
             panic!("contact command required")
         };

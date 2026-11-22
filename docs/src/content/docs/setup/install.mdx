@@ -5,7 +5,9 @@ description: Install the wx binary with npm or pnpm, as a standalone download, o
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-`wx` is one binary: it runs the daemon (`wx serve`) and is also the command-line client.
+`wx` runs the daemon and is also the command-line client. The npm installation
+and portable bundles include the Web UI. Run `wx` without a subcommand to start
+the foreground daemon and print its browser link; `wx serve` does the same.
 
 <Tabs syncKey="install">
 <TabItem label="npm">
@@ -15,7 +17,7 @@ npm install -g --allow-scripts=@agent-wechat/cli @agent-wechat/cli
 wx --json version
 ```
 
-The package's install script downloads the `wx` binary for your OS and CPU and checks it against hashes shipped in the package. `--allow-scripts` approves that script.
+The package's install script downloads the executable and UI bundle for your OS and CPU and checks them against hashes shipped in the package. `--allow-scripts` approves that script.
 
 </TabItem>
 <TabItem label="pnpm">
@@ -31,15 +33,19 @@ pnpm doesn't run install scripts until you approve them, so `wx` isn't usable un
 </TabItem>
 <TabItem label="Binary">
 
-Download the file for your machine from the [latest release](https://github.com/thisnick/agent-wechat/releases/latest), rename it to `wx` (`wx.exe` on Windows) and put it on your `PATH`:
+Download and extract the bundle for your machine from the [latest release](https://github.com/thisnick/agent-wechat/releases/latest):
 
 | Machine | File |
 | --- | --- |
-| Linux x64 / ARM64 | `wx-vVERSION-linux-x64-gnu`, `wx-vVERSION-linux-arm64-gnu` |
-| macOS, Apple Silicon | `wx-vVERSION-darwin-arm64` |
-| Windows x64 / ARM64 | `wx-vVERSION-win32-x64.exe`, `wx-vVERSION-win32-arm64.exe` |
+| Linux x64 / ARM64 | `wx-vVERSION-linux-x64-gnu-bundle.tar.gz`, `wx-vVERSION-linux-arm64-gnu-bundle.tar.gz` |
+| macOS, Apple Silicon | `wx-vVERSION-darwin-arm64-bundle.tar.gz` |
+| Windows x64 / ARM64 | `wx-vVERSION-win32-x64-bundle.tar.gz`, `wx-vVERSION-win32-arm64-bundle.tar.gz` |
 
-Check the file's SHA-256 against `wx-vVERSION-checksums.json` from the same release.
+Check the archive's SHA-256 against the corresponding `bundle` entry in
+`wx-vVERSION-checksums.json` from the same release. Keep `wx` (`wx.exe` on
+Windows) next to the extracted `wechat-ui/` directory and add their parent
+directory to your `PATH`. Raw executable downloads remain available without UI
+files.
 
 </TabItem>
 <TabItem label="Docker">
@@ -48,14 +54,28 @@ Check the file's SHA-256 against `wx-vVERSION-checksums.json` from the same rele
 docker pull ghcr.io/thisnick/agent-wechat-native:latest
 ```
 
-The image contains `wx`, FFmpeg and FFprobe, for `linux/amd64` and `linux/arm64`. See [Keep it running](/setup/run/#docker-compose) for a Compose file.
+The image contains `wx`, the Web UI, FFmpeg and FFprobe, for `linux/amd64` and `linux/arm64`. See [Keep it running](/setup/run/#docker-compose) for a Compose file.
 
 </TabItem>
 </Tabs>
 
-Next: [connect your account](/setup/connect/).
+Start the foreground service:
+
+```bash
+wx
+```
+
+It prints output like:
+
+```text
+Daemon ready on 127.0.0.1:6174 (server ID ...).
+Chat UI: http://127.0.0.1:6174/ui/?auth=<token> (bundle: ...)
+```
+
+Open the printed link in your browser, or [connect your account from the CLI](/setup/connect/).
 
 <Aside title="Good to know">
 - If `wx` says no native runtime is installed, the install script didn't run. Run `wx-native-install`.
+- The browser link contains an API token. Keep it private. The service does not open a browser automatically, and API calls still require authentication.
 - Install FFmpeg and FFprobe on the daemon's machine (for example `apt install ffmpeg`, `brew install ffmpeg` or `winget install Gyan.FFmpeg`) if you'll send voice or video.
 </Aside>

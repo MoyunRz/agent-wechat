@@ -1,6 +1,6 @@
 # wx command-line interface. Generated from the clap definition; do not edit.
 # Run `pnpm interfaces` after changing the CLI. Format: ITEM | ATTRIBUTES | HELP
-wx | - | Standalone native WeChat daemon and authenticated client
+wx | - | Standalone native WeChat daemon and authenticated client; runs the daemon by default
 wx --account | takes <ACCOUNT>, global | Use an account ID or alias for this command (AGENT_WECHAT_ACCOUNT)
 wx --ca-cert-file | takes <CA_CERT_FILE>, global | Additional trusted CA for this client invocation; TLS verification stays enabled
 wx --config | takes <CLIENT_CONFIG>, alias --client-config, global | Read saved CLI servers and defaults from this file (AGENT_WECHAT_CONFIG)

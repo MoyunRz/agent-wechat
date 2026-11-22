@@ -52,11 +52,15 @@ Install the native CLI with npm, then start its daemon:
 ```bash
 npm install -g @agent-wechat/cli
 wx --json version
-wx serve
+wx
 ```
 
 Allow the package's install script so it can download and verify the native
-executable. [Installation alternatives](https://thisnick.github.io/agent-wechat/setup/install/)
+executable and bundled chat interface. With no subcommand, `wx` runs the daemon
+in the foreground and prints its authenticated Web UI link at
+`http://127.0.0.1:6174/ui/`. Open the printed link in your browser. `wx serve`
+does the same; `wx daemon start` runs it in the background. Other commands do
+not start a daemon. [Installation alternatives](https://thisnick.github.io/agent-wechat/setup/install/)
 include pnpm, standalone binaries, and Docker. Install FFmpeg and FFprobe on the
 daemon host for voice/video preparation; the desktop app bundles them.
 

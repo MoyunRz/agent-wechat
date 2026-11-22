@@ -36,6 +36,11 @@ elif args[0] == "create":
 elif args[0] == "cp":
     if args[1].endswith("/build/rustc-version"):
         Path(args[-1]).write_text(os.environ["FIXTURE_COMPILER"] + "\\n")
+    elif args[1].endswith("/build/wechat-ui/dist/."):
+        root = Path(args[-1])
+        (root / "assets").mkdir()
+        (root / "index.html").write_text('<html><script src="./assets/chat.js"></script></html>')
+        (root / "assets/chat.js").write_text('console.log("synthetic UI")')
     else:
         Path(args[-1]).write_text('#!/bin/sh\\nprintf "%s\\\\n" "$FIXTURE_IDENTITY"\\n')
 '''
@@ -95,6 +100,8 @@ elif args[0] == "cp":
                 self.assertIn(["rm", "synthetic-container"], calls)
                 self.assertTrue(any(name.endswith(f"-linux-{asset_arch}-gnu") for name in assets))
                 self.assertTrue(any(name.endswith("-checksums.json") for name in assets))
+                self.assertTrue(any(name.endswith("-bundle.tar.gz") for name in assets))
+                self.assertTrue(any(call[0] == "cp" and call[1].endswith("/build/wechat-ui/dist/.") for call in calls))
 
     def test_cached_builder_rejects_another_commit(self):
         result, calls, assets = self.exercise(revision="b" * 40)
@@ -114,7 +121,7 @@ elif args[0] == "cp":
         result, calls, assets = self.exercise(cached=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls[0][:3], ["build", "--platform", "linux/amd64"])
-        self.assertIn("builder", calls[0])
+        self.assertIn("release-artifact", calls[0])
         self.assertFalse(any(call[:2] == ["image", "inspect"] for call in calls))
         self.assertTrue(any(name.endswith("-checksums.json") for name in assets))
 

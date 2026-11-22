@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -18,6 +18,7 @@ export const supportedTargets = Object.freeze([
 ]);
 export const supportedTarget = supportedTargets[0];
 const maxBinaryBytes = 256 * 1024 * 1024;
+const maxBundleBytes = 512 * 1024 * 1024;
 const allowedDownloadHosts = new Set(['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 
 export function targetKey(target) { return [target.platform, target.arch, target.libc].filter(Boolean).join('-'); }
@@ -34,6 +35,7 @@ export function targetFor({ platform = process.platform, arch = process.arch, gl
   return target;
 }
 export function assetName(version, target = targetFor()) { return `wx-v${version}-${targetKey(target)}${target.platform === 'win32' ? '.exe' : ''}`; }
+export function bundleName(version, target = targetFor()) { return `wx-v${version}-${targetKey(target)}-bundle.tar.gz`; }
 export function manifestName(version) { return `wx-v${version}-checksums.json`; }
 export function releaseUrl(version, name) {
   return `https://github.com/${releaseRepository}/releases/download/v${version}/${name}`;
@@ -51,6 +53,12 @@ export function validateManifest(manifest, version, { target = targetFor(), requ
       || asset.name !== assetName(version, expected) || !/^[a-f0-9]{64}$/.test(asset.sha256 ?? '')
       || !Number.isSafeInteger(asset.bytes) || asset.bytes < 1 || asset.bytes > maxBinaryBytes) {
       throw new Error('Invalid native release asset, duplicate or unsupported target');
+    }
+    if (asset.bundle !== undefined && (!asset.bundle || asset.bundle.name !== bundleName(version, expected)
+      || (asset.bundle.format !== undefined && asset.bundle.format !== 'tar.gz')
+      || !/^[a-f0-9]{64}$/.test(asset.bundle.sha256 ?? '') || !Number.isSafeInteger(asset.bundle.bytes)
+      || asset.bundle.bytes < 1 || asset.bundle.bytes > maxBundleBytes)) {
+      throw new Error('Invalid native UI bundle asset');
     }
     seen.add(targetKey(asset));
   }
@@ -121,28 +129,66 @@ export async function inspectBinary(path, version) {
   return value;
 }
 export function installPath(root, version, target = targetFor()) { return join(root, 'native', version, targetKey(target), executableName(target)); }
+function sameAsset(left, right) {
+  return left?.name === right?.name && left?.sha256 === right?.sha256 && left?.bytes === right?.bytes;
+}
+async function installBundle({ root, version, asset, bytes, inspect }) {
+  const destination = installPath(root, version);
+  const directory = dirname(destination);
+  await mkdir(dirname(directory), { recursive: true, mode: 0o755 });
+  const temporary = await mkdtemp(`${directory}.install-`);
+  const unpacked = join(temporary, 'unpacked');
+  const backup = join(temporary, 'previous');
+  let previous = false;
+  let published = false;
+  try {
+    const archive = join(temporary, 'bundle.tar.gz');
+    await writeFile(archive, bytes, { flag: 'wx', mode: 0o600 });
+    const { extractNativeBundle } = await import('./native-bundle.mjs');
+    await extractNativeBundle({ archive, directory: unpacked });
+    const binary = join(unpacked, executableName());
+    verifyBytes(await readFile(binary), asset);
+    await inspect(binary, version);
+    await writeFile(join(unpacked, '.ui-bundle.json'), JSON.stringify({ name: asset.bundle.name,
+      sha256: asset.bundle.sha256, bytes: asset.bundle.bytes }), { flag: 'wx', mode: 0o644 });
+    try { await rename(directory, backup); previous = true; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    try { await rename(unpacked, directory); published = true; }
+    catch (error) {
+      if (previous) { await rename(backup, directory); previous = false; }
+      throw error;
+    }
+  } finally {
+    // An unsuccessful rollback must leave its backup available for recovery.
+    if (!previous || published) await rm(temporary, { recursive: true, force: true });
+  }
+  return destination;
+}
 export async function installNative({ root = packageRoot, artifactDir, fetchOptions, downloadUrl, inspect = inspectBinary } = {}) {
   targetFor();
-  const { version, asset } = await readManifest(root);
+  const { version, manifest, asset } = await readManifest(root);
+  const download = asset.bundle ?? asset;
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('Refusing native installation with TLS verification disabled');
   let bytes;
   if (artifactDir) {
     if (!isAbsolute(artifactDir)) throw new Error('Offline artifact directory must be absolute');
     const localManifest = JSON.parse(await readFile(join(artifactDir, manifestName(version)), 'utf8'));
     const localAsset = validateManifest(localManifest, version);
-    if (localAsset.sha256 !== asset.sha256 || localAsset.bytes !== asset.bytes || localManifest.sourceCommit !== (await readManifest(root)).manifest.sourceCommit) {
+    if (!sameAsset(localAsset, asset) || Boolean(localAsset.bundle) !== Boolean(asset.bundle)
+      || (asset.bundle && !sameAsset(localAsset.bundle, asset.bundle)) || localManifest.sourceCommit !== manifest.sourceCommit) {
       throw new Error('Offline manifest differs from the manifest bundled in this npm package');
     }
-    const source = join(artifactDir, asset.name);
+    const source = join(artifactDir, download.name);
     const info = await lstat(source);
-    if (!info.isFile() || info.isSymbolicLink() || info.size !== asset.bytes) throw new Error('Invalid offline native release file');
+    if (!info.isFile() || info.isSymbolicLink() || info.size !== download.bytes) throw new Error('Invalid offline native release file');
     bytes = await readFile(source);
   } else {
-    bytes = await fetchBytes(downloadUrl ?? releaseUrl(version, asset.name), asset.bytes, {
+    bytes = await fetchBytes(downloadUrl ?? releaseUrl(version, download.name), download.bytes, {
       ...fetchOptions, timeoutMs: 300_000,
     });
   }
-  verifyBytes(bytes, asset);
+  verifyBytes(bytes, download);
+  if (asset.bundle) return installBundle({ root, version, asset, bytes, inspect });
   const destination = installPath(root, version);
   await mkdir(dirname(destination), { recursive: true, mode: 0o755 });
   const temporary = `${destination}.${process.pid}.${createHash('sha256').update(randomUUID()).digest('hex').slice(0, 16)}.tmp${process.platform === 'win32' ? '.exe' : ''}`;
@@ -169,6 +215,16 @@ export async function resolveNative({ root = packageRoot, binaryOverride = proce
   try { bytes = await readFile(path); }
   catch { throw new Error('Native wx is not installed. Run wx-native-install, or provision the exact release and set AGENT_WECHAT_NATIVE_BINARY to its absolute path. No download or Docker fallback occurs during invocation.'); }
   verifyBytes(bytes, asset);
+  if (asset.bundle) {
+    try {
+      const directory = dirname(path);
+      const installed = JSON.parse(await readFile(join(directory, '.ui-bundle.json'), 'utf8'));
+      const ui = await lstat(join(directory, 'wechat-ui'));
+      const index = await lstat(join(directory, 'wechat-ui', 'index.html'));
+      if (!sameAsset(installed, asset.bundle) || !ui.isDirectory() || ui.isSymbolicLink()
+        || !index.isFile() || index.isSymbolicLink() || index.size < 1) throw new Error('Incomplete UI');
+    } catch { throw new Error('Native wx UI bundle is missing or mismatched. Run wx-native-install to install the matching release. No download occurs during invocation.'); }
+  }
   await inspect(path, version);
   return path;
 }

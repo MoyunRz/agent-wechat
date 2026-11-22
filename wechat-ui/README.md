@@ -11,6 +11,12 @@ workspace, and builds with `npm`.
 
 ### Standalone with the daemon
 
+The npm CLI installation and portable `*-bundle.tar.gz` releases include this
+production build. Run `wx` or `wx serve` to serve it, or `wx daemon start` for
+background operation. No separate frontend service is needed.
+
+For a source build or a raw executable download:
+
 ```bash
 # 1. build the bundle
 npm ci && npm run build
@@ -19,12 +25,12 @@ npm ci && npm run build
 #    - a `wechat-ui/` directory next to the wx binary, or
 #    - `<data_dir>/ui`, or
 #    - anywhere, exported as WX_UI_DIR
-# 3. start the daemon
-wx serve
+# 3. start the daemon (wx serve also works)
+wx
 ```
 
 The daemon hosts the bundle at `/ui/` and logs a one-click URL with the API
-token attached:
+token attached. Keep this URL private:
 
 ```
 Chat UI: http://127.0.0.1:6174/ui/?auth=<token> (bundle: ...)

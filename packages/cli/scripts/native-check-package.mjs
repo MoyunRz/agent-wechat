@@ -16,6 +16,10 @@ if (process.argv.includes('--publication')) {
     const published = remote.assets.find(candidate => targetKey(candidate) === targetKey(item));
     if (published.sha256 !== item.sha256 || published.bytes !== item.bytes) throw new Error('Prepared release differs from this npm package');
     verifyBytes(await fetchBytes(releaseUrl(manifest.version, item.name), item.bytes), item);
+    if (Boolean(published.bundle) !== Boolean(item.bundle)
+      || (item.bundle && (published.bundle.name !== item.bundle.name || published.bundle.sha256 !== item.bundle.sha256
+        || published.bundle.bytes !== item.bundle.bytes))) throw new Error('Prepared UI bundle differs from this npm package');
+    if (item.bundle) verifyBytes(await fetchBytes(releaseUrl(manifest.version, item.bundle.name), item.bundle.bytes), item.bundle);
   }
 }
 console.error(`Verified bundled native release manifest for ${manifest.version}.`);

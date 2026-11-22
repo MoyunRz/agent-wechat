@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Package a locally built executable; never publishes or accesses account data.
+// Package a locally built executable and production UI; never publishes or accesses account data.
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
@@ -11,6 +11,9 @@ const dirty = execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' 
 const output = resolve(process.argv[2] ?? 'artifacts/native');
 await mkdir(output, { recursive: true });
 if ((await readdir(output)).length) throw new Error('Release output must be empty');
+execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['--prefix', 'wechat-ui', 'run', 'build'], {
+  stdio: 'inherit', shell: process.platform === 'win32', windowsHide: true,
+});
 const binary = resolve(`packages/native-client-rust/target/${targetFor().rustTarget}/release/${executableName()}`);
 const destination = join(output, assetName(version));
 await copyFile(binary, destination);

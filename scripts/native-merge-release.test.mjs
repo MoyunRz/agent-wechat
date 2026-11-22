@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { assetName, manifestName, releaseRepository, targetKey, supportedTargets } from '../packages/cli/scripts/native-runtime.mjs';
 import { mergeNativeRelease } from './native-merge-release.mjs';
 
-async function fixture(t) {
+async function fixture(t, { bundles = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'native-matrix-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directories = [];
@@ -17,6 +17,12 @@ async function fixture(t) {
     const manifest = { schemaVersion: 1, version: '1.0.0', repository: releaseRepository,
       sourceCommit: 'a'.repeat(40), sourceTreeDirty: false,
       assets: [{ ...target, name: assetName('1.0.0', target), sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length }] };
+    if (bundles) {
+      const bundle = Buffer.from(`bundle-${targetKey(target)}`);
+      const name = `wx-v1.0.0-${targetKey(target)}-bundle.tar.gz`;
+      manifest.assets[0].bundle = { name, bytes: bundle.length, sha256: createHash('sha256').update(bundle).digest('hex') };
+      await writeFile(join(dir, name), bundle);
+    }
     await writeFile(join(dir, manifest.assets[0].name), bytes);
     await writeFile(join(dir, manifestName('1.0.0')), JSON.stringify(manifest));
     await writeFile(join(dir, 'wx-v1.0.0-THIRD-PARTY-NOTICES.txt'), 'fixture notices');
@@ -52,4 +58,23 @@ test('merge refuses dirty source fragments even when every architecture agrees',
   }
   await assert.rejects(mergeNativeRelease(output, directories), /Dirty source artifacts/);
   await assert.rejects(readFile(join(output, manifestName('1.0.0'))), { code: 'ENOENT' });
+});
+
+test('merge retains and verifies the UI bundle for every platform', async t => {
+  const { directories, output } = await fixture(t, { bundles: true });
+  const merged = await mergeNativeRelease(output, directories);
+  for (const asset of merged.assets) {
+    assert.equal((await readFile(join(output, asset.bundle.name))).toString(), `bundle-${targetKey(asset)}`);
+  }
+});
+
+test('merge refuses a corrupted bundle and a matrix with only some UI bundles', async t => {
+  const { directories, output } = await fixture(t, { bundles: true });
+  const manifestPath = join(directories[1], manifestName('1.0.0'));
+  const manifest = JSON.parse(await readFile(manifestPath));
+  await writeFile(join(directories[1], manifest.assets[0].bundle.name), 'corrupt');
+  await assert.rejects(mergeNativeRelease(output, directories), /SHA-256/);
+  delete manifest.assets[0].bundle;
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await assert.rejects(mergeNativeRelease(output, directories), /every target/);
 });

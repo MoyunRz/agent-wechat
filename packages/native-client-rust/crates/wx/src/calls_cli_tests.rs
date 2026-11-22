@@ -756,7 +756,7 @@ fn conference_commands_parse_without_losing_repeated_invitees_or_device_selectio
         "input-id",
     ])
     .unwrap();
-    let super::super::Command::Calls {
+    let Some(super::super::Command::Calls {
         command:
             Some(CallsCommand::Conference {
                 command:
@@ -766,7 +766,7 @@ fn conference_commands_parse_without_losing_repeated_invitees_or_device_selectio
                         audio,
                     }),
             }),
-    } = cli.command
+    }) = cli.command
     else {
         panic!("wrong conference command")
     };

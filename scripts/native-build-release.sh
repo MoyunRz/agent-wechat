@@ -38,15 +38,17 @@ if [ -n "${NATIVE_RELEASE_BUILDER_IMAGE:-}" ]; then
     exit 1
   fi
 else
-  docker build --platform "$PLATFORM" --target builder -f deploy/native/Dockerfile -t "$BUILDER_TAG" .
+  docker build --platform "$PLATFORM" --target release-artifact -f deploy/native/Dockerfile -t "$BUILDER_TAG" .
 fi
 CONTAINER=$(docker create "$BUILDER_TAG")
-trap 'docker rm "$CONTAINER" >/dev/null' EXIT
+UI=$(mktemp -d)
+trap 'docker rm "$CONTAINER" >/dev/null; rm -rf "$UI"' EXIT
 BINARY="$OUT/.wx-local-build-$$"
 docker cp "$CONTAINER:/build/target/release/wx" "$BINARY"
 install -m 755 "$BINARY" "$ASSET"
 rm "$BINARY"
-node scripts/native-release-manifest.mjs "$ASSET" "$VERSION" "$COMMIT" "$OUT/wx-v$VERSION-checksums.json" "$DIRTY"
+docker cp "$CONTAINER:/build/wechat-ui/dist/." "$UI"
+node scripts/native-release-manifest.mjs "$ASSET" "$VERSION" "$COMMIT" "$OUT/wx-v$VERSION-checksums.json" "$DIRTY" "$UI"
 install -m 644 packages/cli/THIRD_PARTY_NOTICES.txt "$OUT/wx-v$VERSION-THIRD-PARTY-NOTICES.txt"
 # Keep compiler provenance beside CI artifacts so desktop can reuse this binary.
 # Local release builds do not need the additional handoff metadata.

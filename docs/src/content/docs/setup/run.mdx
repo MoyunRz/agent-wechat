@@ -19,6 +19,11 @@ wx daemon logs --follow
 wx daemon stop
 ```
 
+The same daemon serves the bundled Web UI at `/ui/`. Run `wx daemon logs` to
+read its authenticated browser link. Keep that link private because it contains
+an API token. For foreground operation, use `wx` or `wx serve`; other CLI
+commands do not start a service.
+
 </TabItem>
 <TabItem label="systemd">
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { assetName, manifestName, releaseRepository, supportedTargets, targetFor } from '../packages/cli/scripts/native-runtime.mjs';
@@ -56,4 +56,38 @@ test('wrong source, dirty artifacts and a bad checksum never leave an image cont
   const corrupt = await fixture(t, 'arm64', { corrupt: true });
   await assert.rejects(stageReleaseImageBinary(corrupt.options), /SHA-256/);
   await assert.rejects(stat(corrupt.options.directory), { code: 'ENOENT' });
+});
+
+test('image staging retains the verified UI bundle and refuses mismatched embedded executables', async t => {
+  const { createNativeBundle } = await import('./native-bundle.mjs');
+  for (const mismatch of [false, true]) {
+    const { options, binary, manifest } = await fixture(t);
+    const root = join(options.directory, '..');
+    const executable = join(root, 'fixture-wx');
+    const uiDir = join(root, 'ui');
+    await mkdir(uiDir);
+    await writeFile(join(uiDir, 'index.html'), '<html>synthetic UI</html>');
+    await writeFile(executable, mismatch ? 'different executable' : binary);
+    const bundleAsset = await createNativeBundle({ binary: executable, version: options.version,
+      output: root, uiDirectory: uiDir, target: options.target });
+    const bundle = await readFile(join(root, bundleAsset.name));
+    const value = JSON.parse(manifest);
+    value.assets.find(asset => asset.name === assetName(options.version, options.target)).bundle = bundleAsset;
+    options.fetchOptions = { fetchImpl: async url => {
+      const name = url.pathname.split('/').pop();
+      if (name === manifestName(options.version)) return Response.json(value);
+      if (name === bundleAsset.name) return new Response(bundle);
+      assert.equal(name, assetName(options.version, options.target));
+      return new Response(binary);
+    } };
+    if (mismatch) {
+      await assert.rejects(stageReleaseImageBinary(options), /SHA-256/);
+      await assert.rejects(stat(options.directory), { code: 'ENOENT' });
+    } else {
+      await stageReleaseImageBinary(options);
+      assert.deepEqual(await readFile(join(options.directory, 'bundle.tar.gz')), bundle);
+      assert.equal(await readFile(join(options.directory, 'wechat-ui/index.html'), 'utf8'), '<html>synthetic UI</html>');
+      assert.deepEqual(await readFile(join(options.directory, 'wx')), binary);
+    }
+  }
 });

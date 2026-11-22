@@ -39,7 +39,11 @@ importers:
         specifier: ^0.33
         version: 0.33.5
 
-  packages/cli: {}
+  packages/cli:
+    dependencies:
+      tar:
+        specifier: 7.5.22
+        version: 7.5.22
 
   packages/desktop:
     devDependencies:

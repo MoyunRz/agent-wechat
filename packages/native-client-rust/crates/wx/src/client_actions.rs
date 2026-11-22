@@ -945,7 +945,7 @@ mod tests {
                 "--detach",
             ])
             .unwrap();
-            let Command::Chats { command } = cli.command else {
+            let Some(Command::Chats { command }) = cli.command else {
                 panic!("chat command expected");
             };
             let (ChatCommand::Pin { id, options } | ChatCommand::Unpin { id, options }) = command

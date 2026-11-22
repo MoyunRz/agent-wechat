@@ -1,6 +1,6 @@
 # @agent-wechat/cli
 
-`wx` is the native Rust client and foreground daemon. The npm package installs a matching release executable; it does not implement the native protocol in JavaScript. Linux x64/ARM64 with glibc 2.36+ is validated. The release matrix also builds macOS ARM64 and native Windows x64/ARM64 candidates; native-machine account acceptance is pending. musl remains unsupported. Official-app profile takeover is Linux-only. Clients on other systems can use the HTTP API of a supported Linux daemon. `wx --json version` and `/v1/status` expose the runtime and account capabilities; unsupported official schemas fail explicitly.
+`wx` is the native Rust client and foreground daemon. The npm package installs a matching release executable and the production chat interface; it does not implement the native protocol in JavaScript. Linux x64/ARM64 with glibc 2.36+ is validated. The release matrix also builds macOS ARM64 and native Windows x64/ARM64 candidates; native-machine account acceptance is pending. musl remains unsupported. Official-app profile takeover is Linux-only. Clients on other systems can use the HTTP API of a supported Linux daemon. `wx --json version` and `/v1/status` expose the runtime and account capabilities; unsupported official schemas fail explicitly.
 
 ## Installation
 
@@ -21,7 +21,7 @@ advertising the corresponding calling capability.
 
 During the native beta series, use a published exact version such as `1.0.0-beta.0`, or `@agent-wechat/cli@beta`. The stable `latest` channel retains the old container CLI until promotion. See the beta release instructions before assuming a beta has been published.
 
-The explicit npm installation downloads one exact-version asset over verified HTTPS. Its size and SHA-256 must match `native-release.json` inside the npm package, then a bounded local identity check must report the same version, native backend, Rust target and serve capability before atomic installation. Normal command invocation never downloads a missing runtime. A missing manifest, unsupported platform, corrupt asset or wrong backend is an error.
+The npm installation downloads an exact-version executable/UI archive over verified HTTPS. Its size and SHA-256 must match `native-release.json` inside the npm package. The installer rejects unsafe archive paths and links, verifies the extracted executable against its own hash, and checks its version, native backend, Rust target and serve capability before installation. Normal command invocation never downloads a missing runtime. A missing manifest, unsupported platform, corrupt asset or wrong backend is an error. Older release manifests without an archive retain their binary-only installation behavior.
 
 Installers that disable lifecycle scripts are supported:
 
@@ -30,7 +30,7 @@ npm install -g --ignore-scripts @agent-wechat/cli@VERSION
 wx-native-install
 ```
 
-For offline deployment, provision the release binary and its `wx-vVERSION-checksums.json` into one local directory, then run:
+For offline deployment, put the platform's `wx-vVERSION-TARGET-bundle.tar.gz` and its `wx-vVERSION-checksums.json` into one local directory, then run:
 
 ```bash
 AGENT_WECHAT_NATIVE_ARTIFACT_DIR=/absolute/release-assets wx-native-install
@@ -44,8 +44,23 @@ The OpenClaw plugin uses an already installed global native `wx` or a configured
 
 ```bash
 wx config show
+wx
+# Or keep it running in the background:
+wx daemon start
+# An explicit foreground command is also available:
 wx serve --server-config /absolute/server/config.toml
 ```
+
+With no subcommand, `wx` starts the foreground daemon just like `wx serve`. Both
+serve the bundled chat interface at `/ui/` on the API listener and print an
+authenticated browser link. Background startup also serves the UI; read the link
+with `wx daemon logs`. The link contains an API token, so keep it private. Other
+CLI subcommands do not start a service. No separate Node or Vite server runs.
+
+The portable `*-bundle.tar.gz` release unpacks to `wx` (`wx.exe` on Windows) next
+to `wechat-ui/`. Keep those files together when moving or upgrading it. A raw
+executable download needs UI files separately: set `WX_UI_DIR`, put the built
+files in `wechat-ui/` next to the executable, or use `<data_dir>/ui/`.
 
 The default server configuration is `$XDG_CONFIG_HOME/agent-wechat/server/config.toml`, or `~/.config/agent-wechat/server/config.toml`. The durable root defaults to `$XDG_DATA_HOME/agent-wechat`, or `~/.local/share/agent-wechat`. `wx serve --data-dir PATH` and `AGENT_WECHAT_DATA_DIR` override it. Server config can select `listen`, `dataDir` and `tokenFile`; relative references resolve against the config file. Paths are not credentials.
 

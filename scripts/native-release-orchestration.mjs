@@ -1,7 +1,7 @@
 // Check for an existing native release before starting a new build.
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { assetName, manifestName, releaseRepository, supportedTargets } from '../packages/cli/scripts/native-runtime.mjs';
+import { assetName, bundleName, manifestName, releaseRepository, supportedTargets } from '../packages/cli/scripts/native-runtime.mjs';
 import { nativePackageUnpublished } from './native-prepare-package.mjs';
 
 function githubRequest(path, { token, fetchImpl = fetch } = {}) {
@@ -23,7 +23,8 @@ export async function nativeReleaseReadiness({ root = resolve('packages/cli'), t
     throw new Error('Invalid native release availability response');
   }
   const uploaded = new Set(release.assets.filter(asset => asset.state === 'uploaded').map(asset => asset.name));
-  const required = [manifestName(version), `wx-v${version}-THIRD-PARTY-NOTICES.txt`, ...supportedTargets.map(target => assetName(version, target))];
+  const required = [manifestName(version), `wx-v${version}-THIRD-PARTY-NOTICES.txt`,
+    ...supportedTargets.flatMap(target => [assetName(version, target), bundleName(version, target)])];
   const complete = required.every(name => uploaded.has(name));
   // Availability never substitutes for exact source, binary and checksum checks.
   return { version, state: complete ? 'available' : 'uploading' };

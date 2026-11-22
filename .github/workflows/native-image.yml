@@ -46,14 +46,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
-      - name: Stage and verify the exact release executable
+      - uses: pnpm/action-setup@v6
+      - run: pnpm install --frozen-lockfile --filter @agent-wechat/cli --ignore-scripts
+      - name: Stage and verify the exact release executable and UI
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
           release_dir="$RUNNER_TEMP/native-image-release"
           node scripts/native-image-release.mjs "$RELEASE_VERSION" "$release_dir"
-          for path in "$release_dir/manifest.json" "$release_dir/wx"; do
+          for path in "$release_dir/manifest.json" "$release_dir/wx" "$release_dir/bundle.tar.gz"; do
             gh attestation verify "$path" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/native-release.yml" \
               --source-digest "$GITHUB_SHA" --source-ref refs/heads/main

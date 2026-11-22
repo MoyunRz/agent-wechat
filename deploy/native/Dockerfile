@@ -23,11 +23,21 @@ COPY packages/native-client-rust/ ./
 RUN cargo build --release --locked --package wx-native \
     && rustc --version > /build/rustc-version
 
-# CI extracts one tested binary. Exporting this stage avoids loading the Rust
+# The daemon serves these production assets; Node is a build dependency only.
+FROM node:24.22.1-bookworm-slim AS ui-builder
+WORKDIR /build/wechat-ui
+COPY wechat-ui/package.json wechat-ui/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY wechat-ui/index.html wechat-ui/tsconfig.json wechat-ui/vite.config.ts ./
+COPY wechat-ui/src/ ./src/
+RUN npm run build
+
+# CI extracts one tested binary and UI. Exporting this stage avoids loading the Rust
 # toolchain and both profiles' compiled dependencies into the Docker daemon.
 FROM scratch AS release-artifact
 COPY --from=builder /build/target/release/wx /build/target/release/wx
 COPY --from=builder /build/rustc-version /build/rustc-version
+COPY --from=ui-builder /build/wechat-ui/dist/ /build/wechat-ui/dist/
 # docker create requires a command; this extraction image is never started.
 CMD ["/build/target/release/wx"]
 
@@ -55,11 +65,13 @@ STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/wx"]
 CMD ["serve", "--server-config", "/etc/agent-wechat/server/config.toml"]
 
-# The release workflow supplies a context containing the attested executable.
+# The release workflow supplies the attested executable and verified UI bundle.
 FROM scratch AS release-binary
 
 FROM runtime-base AS release-image
 COPY --from=release-binary --chmod=0755 /wx /usr/local/bin/wx
+COPY --from=release-binary /wechat-ui/ /usr/local/bin/wechat-ui/
 
 FROM runtime-base AS source-image
 COPY --from=builder /build/target/release/wx /usr/local/bin/wx
+COPY --from=ui-builder /build/wechat-ui/dist/ /usr/local/bin/wechat-ui/

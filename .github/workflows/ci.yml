@@ -60,6 +60,8 @@ jobs:
         with:
           filters: |
             helpers:
+              - 'packages/cli/**'
+              - 'pnpm-lock.yaml'
               - 'scripts/native-ci-*'
               - 'scripts/native-build-release*'
               - 'scripts/native-release-preflight*'
@@ -187,9 +189,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
+      - run: pnpm install --frozen-lockfile --filter @agent-wechat/cli --ignore-scripts
       - name: Check CI build and artifact helpers
         run: |
           python3 scripts/native-ci-cache-key.test.py

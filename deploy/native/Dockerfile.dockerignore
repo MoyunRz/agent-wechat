@@ -1,7 +1,9 @@
-# Only reviewed Rust build inputs and license notices enter this context.
+# Only reviewed native/UI build inputs and license notices enter this context.
 **
 !LICENSE
 !packages/
+!packages/cli/
+!packages/cli/THIRD_PARTY_NOTICES.txt
 !packages/native-client-rust/
 !packages/native-client-rust/Cargo.toml
 !packages/native-client-rust/Cargo.lock
@@ -33,6 +35,14 @@
 !packages/native-client-rust/crates/wechat-protocol/fixtures/business-public-keys.json
 !packages/native-client-rust/crates/wechat-protocol/fixtures/synthetic-media-wire.json
 !packages/native-client-rust/crates/wechat-protocol/fixtures/LICENSE-CITIZENLAB
+!wechat-ui/
+!wechat-ui/package.json
+!wechat-ui/package-lock.json
+!wechat-ui/index.html
+!wechat-ui/tsconfig.json
+!wechat-ui/vite.config.ts
+!wechat-ui/src/
+!wechat-ui/src/**
 **/target/**
 **/node_modules/**
 **/.git/**

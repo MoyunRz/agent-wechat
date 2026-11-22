@@ -1,18 +1,30 @@
 #!/usr/bin/env node
 // Real tarball/installer check using local artifacts only. Never installs globally.
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile, copyFile, symlink } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile, symlink } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
-import { assetName, manifestName, targetFor, validateManifest } from '../packages/cli/scripts/native-runtime.mjs';
+import { assetName, installPath, manifestName, targetFor, validateManifest } from '../packages/cli/scripts/native-runtime.mjs';
 const exec = promisify(execFile);
+async function stageDependencies(root, dependencies, sourcePackage = resolve('packages/cli/package.json'), seen = new Set()) {
+  const require = createRequire(sourcePackage);
+  for (const name of Object.keys(dependencies ?? {})) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const source = dirname(require.resolve(`${name}/package.json`));
+    const pkg = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
+    await cp(source, join(root, 'node_modules', name), { recursive: true });
+    await stageDependencies(root, pkg.dependencies, join(source, 'package.json'), seen);
+  }
+}
 const artifactDir = resolve(process.argv[2] ?? 'artifacts/native');
 const source = resolve('packages/cli');
 const pkg = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
 const manifest = JSON.parse(await readFile(join(artifactDir, manifestName(pkg.version)), 'utf8'));
-validateManifest(manifest, pkg.version);
+const nativeAsset = validateManifest(manifest, pkg.version);
 const temporary = await mkdtemp(join(tmpdir(), 'wx-native-pack-smoke-'));
 try {
   const staged = join(temporary, 'source');
@@ -22,7 +34,7 @@ try {
   const { stdout } = await exec(process.platform === 'win32' ? process.execPath : 'npm', [...(process.platform === 'win32' ? [join(process.execPath, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js')] : []), 'pack', '--json', '--pack-destination', temporary], { cwd: staged, maxBuffer: 1024 * 1024 });
   const [packed] = JSON.parse(stdout);
   const names = packed.files.map(file => file.path);
-  for (const required of ['native-release.json', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', 'scripts/native-launcher.mjs', 'scripts/native-runtime.mjs', 'scripts/native-install.mjs']) assert.ok(names.includes(required), `Missing ${required}`);
+  for (const required of ['native-release.json', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', 'scripts/native-launcher.mjs', 'scripts/native-runtime.mjs', 'scripts/native-install.mjs', 'scripts/native-bundle.mjs']) assert.ok(names.includes(required), `Missing ${required}`);
   assert.equal(pkg.bin['wx-legacy'], undefined);
   assert.ok(!names.some(name => name.startsWith('dist/') || name === 'LEGACY.md'));
   assert.ok(!names.some(name => name.startsWith('src/') || name.startsWith('test/') || name.startsWith('native/')));
@@ -32,6 +44,9 @@ try {
   // Relative paths work with both that tar and Windows' built-in bsdtar.
   await exec('tar', ['-xzf', packed.filename, '-C', 'unpacked'], { cwd: temporary });
   const root = join(unpacked, 'package');
+  // npm normally installs runtime dependencies; stage the already installed
+  // copies here to preserve this smoke's no-network contract.
+  await stageDependencies(root, pkg.dependencies);
   const notices = await readFile(join(root, 'THIRD_PARTY_NOTICES.txt'), 'utf8');
   assert.equal(notices, await readFile(join(source, 'THIRD_PARTY_NOTICES.txt'), 'utf8'));
   for (const license of ['wechat-calls/LICENSE-OPUS', 'wechat-calls/LICENSE-OPUSIC', 'wechat-audio/LICENSE.sys-voice']) {
@@ -50,6 +65,11 @@ try {
   assert.equal(identity.version, pkg.version);
   assert.equal(identity.target, targetFor().rustTarget);
   assert.ok(identity.capabilities.includes('serve'));
+  if (nativeAsset.bundle) {
+    const ui = join(dirname(installPath(root, pkg.version)), 'wechat-ui');
+    assert.ok((await readFile(join(ui, 'index.html'))).length > 0);
+    assert.ok((await readFile(join(dirname(ui), '.ui-bundle.json'))).length > 0);
+  }
   if (process.platform === 'linux') {
     // Local call audio loads libpulse when it opens; wx itself must start without it.
     const { stdout: dynamic } = await exec('readelf', ['-d', join(artifactDir, assetName(pkg.version))]);

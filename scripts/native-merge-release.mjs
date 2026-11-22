@@ -9,6 +9,7 @@ export async function mergeNativeRelease(output, directories) {
   if (directories.length !== supportedTargets.length) throw new Error('Require one artifact directory per supported target');
   let merged;
   const files = [];
+  let includesBundles;
   for (const directory of directories) {
     const names = (await readdir(directory)).filter(name => /^wx-v.+-checksums\.json$/.test(name));
     if (names.length !== 1) throw new Error('Require exactly one manifest per architecture');
@@ -18,22 +19,32 @@ export async function mergeNativeRelease(output, directories) {
     const target = supportedTargets.find(item => targetKey(item) === targetKey(manifest.assets[0]));
     if (!target) throw new Error('Unsupported architecture');
     const asset = validateManifest(manifest, manifest.version, { target });
+    if (includesBundles !== undefined && includesBundles !== Boolean(asset.bundle)) {
+      throw new Error('UI bundles must be present for every target or absent from every target');
+    }
+    includesBundles = Boolean(asset.bundle);
     if (!merged) merged = { ...manifest, assets: [] };
     if (manifest.sourceCommit !== merged.sourceCommit || manifest.version !== merged.version || manifest.sourceTreeDirty !== merged.sourceTreeDirty) {
       throw new Error('Architecture fragments must have the same version and source');
     }
     const bytes = await readFile(join(directory, asset.name));
     verifyBytes(bytes, asset);
+    if (asset.bundle) {
+      verifyBytes(await readFile(join(directory, asset.bundle.name)), asset.bundle);
+    }
     const notices = await readFile(join(directory, `wx-v${manifest.version}-THIRD-PARTY-NOTICES.txt`));
     if (files.length && !notices.equals(files[0].notices)) throw new Error('Architecture notices differ');
-    files.push({ source: join(directory, asset.name), name: asset.name, notices });
+    files.push({ source: join(directory, asset.name), name: asset.name, bundle: asset.bundle && join(directory, asset.bundle.name), notices });
     merged.assets.push(asset);
   }
   merged.assets.sort((a, b) => targetKey(a).localeCompare(targetKey(b)));
   validateManifest(merged, merged.version, { requireAllTargets: true });
   await mkdir(output, { recursive: true });
   if ((await readdir(output)).length) throw new Error('Merged artifact directory must be empty');
-  for (const file of files) await copyFile(file.source, join(output, file.name));
+  for (const file of files) {
+    await copyFile(file.source, join(output, file.name));
+    if (file.bundle) await copyFile(file.bundle, join(output, merged.assets.find(asset => asset.name === file.name).bundle.name));
+  }
   await writeFile(join(output, manifestName(merged.version)), `${JSON.stringify(merged, null, 2)}\n`, { flag: 'wx' });
   await writeFile(join(output, `wx-v${merged.version}-THIRD-PARTY-NOTICES.txt`), files[0].notices, { flag: 'wx' });
   return merged;

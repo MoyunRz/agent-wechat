@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchBytes, manifestName, packageRoot, releaseUrl, targetFor, validateManifest, verifyBytes } from '../packages/cli/scripts/native-runtime.mjs';
@@ -17,11 +17,26 @@ export async function stageReleaseImageBinary({ version, sourceCommit, directory
   }
   const binary = await fetchBytes(releaseUrl(version, asset.name), asset.bytes, { ...fetchOptions, timeoutMs: 300_000 });
   verifyBytes(binary, asset);
+  let bundle;
+  if (asset.bundle) {
+    bundle = await fetchBytes(releaseUrl(version, asset.bundle.name), asset.bundle.bytes, { ...fetchOptions, timeoutMs: 300_000 });
+    verifyBytes(bundle, asset.bundle);
+  }
 
   await mkdir(directory, { mode: 0o700 });
   try {
     await writeFile(join(directory, 'manifest.json'), manifestBytes, { flag: 'wx' });
     await writeFile(join(directory, 'wx'), binary, { flag: 'wx', mode: 0o755 });
+    if (bundle) {
+      const archive = join(directory, 'bundle.tar.gz');
+      await writeFile(archive, bundle, { flag: 'wx' });
+      const unpacked = join(directory, 'unpacked');
+      const { extractNativeBundle } = await import('../packages/cli/scripts/native-bundle.mjs');
+      await extractNativeBundle({ archive, directory: unpacked, target });
+      verifyBytes(await readFile(join(unpacked, 'wx')), asset);
+      await cp(join(unpacked, 'wechat-ui'), join(directory, 'wechat-ui'), { recursive: true, errorOnExist: true, force: false });
+      await rm(unpacked, { recursive: true, force: true });
+    }
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;

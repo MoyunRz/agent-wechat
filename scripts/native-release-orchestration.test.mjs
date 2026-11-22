@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { assetName, manifestName, releaseRepository, supportedTargets } from '../packages/cli/scripts/native-runtime.mjs';
+import { assetName, bundleName, manifestName, releaseRepository, supportedTargets } from '../packages/cli/scripts/native-runtime.mjs';
 import { nativeReleaseReadiness } from './native-release-orchestration.mjs';
 
 const version = '1.0.0-beta.10';
@@ -11,7 +11,8 @@ const token = 'fixture-github-token';
 const missing = () => new Response(null, { status: 404 });
 const registryUrl = `https://registry.npmjs.org/@agent-wechat%2fcli/${version}`;
 const releaseUrl = `https://api.github.com/repos/${releaseRepository}/releases/tags/v${version}`;
-const assets = [manifestName(version), `wx-v${version}-THIRD-PARTY-NOTICES.txt`, ...supportedTargets.map(target => assetName(version, target))]
+const assets = [manifestName(version), `wx-v${version}-THIRD-PARTY-NOTICES.txt`,
+  ...supportedTargets.flatMap(target => [assetName(version, target), bundleName(version, target)])]
   .map(name => ({ name, state: 'uploaded' }));
 const release = () => ({ tag_name: `v${version}`, draft: false, assets: structuredClone(assets) });
 
@@ -36,7 +37,7 @@ test('release availability keeps GitHub credentials out of npm requests', async 
   assert.deepEqual(result, { version, state: 'missing' });
 });
 
-test('complete release availability requires every target, manifest and notice', async t => {
+test('complete release availability requires every executable, UI bundle, manifest and notice', async t => {
   const options = await fixture(t);
   for (const asset of assets) {
     for (const state of ['missing', 'starter']) {
@@ -49,6 +50,16 @@ test('complete release availability requires every target, manifest and notice',
   }
   assert.deepEqual(await nativeReleaseReadiness({ ...options, fetchImpl: async url => url === registryUrl ? missing() : Response.json(release()) }),
     { version, state: 'available' });
+});
+
+test('binary-only uploads remain incomplete until all UI bundles are uploaded', async t => {
+  const options = await fixture(t);
+  const value = release();
+  const bundles = new Set(supportedTargets.map(target => bundleName(version, target)));
+  value.assets = value.assets.filter(asset => !bundles.has(asset.name));
+  assert.deepEqual(await nativeReleaseReadiness({ ...options,
+    fetchImpl: async url => url === registryUrl ? missing() : Response.json(value) }),
+  { version, state: 'uploading' });
 });
 
 test('an already published CLI blocks a new native build without querying GitHub assets', async t => {

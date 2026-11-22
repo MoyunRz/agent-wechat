@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp } from 'node:fs/promises';
-import { fetchBytes, inspectBinary, manifestName, releaseUrl, validateManifest, verifyBytes } from '../packages/cli/scripts/native-runtime.mjs';
+import { executableName, fetchBytes, inspectBinary, manifestName, releaseUrl, validateManifest, verifyBytes } from '../packages/cli/scripts/native-runtime.mjs';
 export async function nativePackageUnpublished({ root = resolve('packages/cli'), fetchImpl = fetch } = {}) {
   const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   if (pkg.name !== '@agent-wechat/cli' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(pkg.version)) throw new Error('Invalid CLI publication identity');
@@ -30,8 +30,18 @@ export async function prepareNativePackage({ root = resolve('packages/cli'), sou
     for (const item of manifest.assets) {
       const binary = await fetchBytes(releaseUrl(version, item.name), item.bytes, fetchOptions);
       verifyBytes(binary, item);
+      if (item.bundle) {
+        const bundle = await fetchBytes(releaseUrl(version, item.bundle.name), item.bundle.bytes, fetchOptions);
+        verifyBytes(bundle, item.bundle);
+        const archive = join(temporary, item.bundle.name);
+        await writeFile(archive, bundle, { flag: 'wx' });
+        const directory = join(temporary, item.name + '-bundle');
+        const { extractNativeBundle } = await import('../packages/cli/scripts/native-bundle.mjs');
+        await extractNativeBundle({ archive, directory, target: item });
+        verifyBytes(await readFile(join(directory, executableName(item))), item);
+      }
       if (item.name === asset.name) {
-        const path = join(temporary, 'wx');
+        const path = join(temporary, executableName());
         await writeFile(path, binary, { mode: 0o755, flag: 'wx' });
         await inspect(path, version);
       }

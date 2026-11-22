@@ -32,7 +32,7 @@ use output::Output;
     name = "wx",
     bin_name = "wx",
     version,
-    about = "Standalone native WeChat daemon and authenticated client"
+    about = "Standalone native WeChat daemon and authenticated client; runs the daemon by default"
 )]
 struct Cli {
     /// Print machine-readable JSON, including errors and progress.
@@ -86,7 +86,7 @@ struct Cli {
     #[arg(long, global = true)]
     account: Option<String>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 #[derive(Subcommand)]
 enum Command {
@@ -1542,8 +1542,11 @@ fn query(path: String, values: &[(&str, Option<String>)]) -> String {
     )
 }
 async fn run(cli: Cli) -> Result<()> {
+    let command = cli.command.unwrap_or(Command::Serve {
+        exit_with_parent: false,
+    });
     // Record the parent first, while the process that started serve is still running.
-    let parent = match &cli.command {
+    let parent = match &command {
         Command::Serve {
             exit_with_parent: true,
         } => Some(parent_watch::ParentWatch::new().context("cannot watch the parent process")?),
@@ -1551,14 +1554,14 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let output = Output::new(cli.json);
     if matches!(
-        &cli.command,
+        &command,
         Command::Calls {
             command: Some(calls_cli::CallsCommand::Devices)
         }
     ) {
         return calls_cli::devices(cli.json).await;
     }
-    if matches!(&cli.command, Command::Calls { command: None }) {
+    if matches!(&command, Command::Calls { command: None }) {
         let mut command = cli_help::command();
         command.build();
         command
@@ -1569,7 +1572,7 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if matches!(
-        &cli.command,
+        &command,
         Command::Calls {
             command: Some(calls_cli::CallsCommand::Conference { command: None })
         }
@@ -1584,17 +1587,17 @@ async fn run(cli: Cli) -> Result<()> {
         println!();
         return Ok(());
     }
-    if matches!(cli.command, Command::Licenses) {
+    if matches!(command, Command::Licenses) {
         return output.print(
             &json!({"silkProject":include_str!("../../wechat-protocol/vendor/silk/LICENSE-MIT"),"silkSdk":include_str!("../../wechat-protocol/vendor/silk/LICENSE-SDK"),"protocol":include_str!("../../wechat-protocol/NOTICE")}),
         );
     }
-    if matches!(cli.command, Command::Version) {
+    if matches!(command, Command::Version) {
         return output.print(&wechat_api::version());
     }
     if cli.token_stdin
         && matches!(
-            &cli.command,
+            &command,
             Command::Daemon { .. }
                 | Command::Store { .. }
                 | Command::Config { .. }
@@ -1608,7 +1611,7 @@ async fn run(cli: Cli) -> Result<()> {
     let env = wechat_config::Environment::capture();
     let cwd = std::env::current_dir()?;
     if matches!(
-        &cli.command,
+        &command,
         Command::Serve { .. }
             | Command::Daemon { .. }
             | Command::Store { .. }
@@ -1629,7 +1632,7 @@ async fn run(cli: Cli) -> Result<()> {
             &env,
             &cwd,
         )?;
-        return match cli.command {
+        return match command {
             Command::Serve { .. } => serve(config, cli.token_stdin, cli.json, parent).await,
             Command::Daemon { command } => daemon::run(config, command, output).await,
             Command::Store { command } => {
@@ -1642,7 +1645,7 @@ async fn run(cli: Cli) -> Result<()> {
         };
     }
     let create_settings = matches!(
-        &cli.command,
+        &command,
         Command::Profiles {
             command: profile_cli::ProfileCommand::Add { .. }
         } | Command::Config {
@@ -1655,7 +1658,7 @@ async fn run(cli: Cli) -> Result<()> {
         settings::File::load(cli.client_config.as_deref(), &env, &cwd, create_settings)?;
     if let Command::Config {
         command: ConfigCommand::Servers { command },
-    } = cli.command
+    } = command
     {
         match command {
             ServerCommand::Add {
@@ -1722,7 +1725,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
     }
-    if let Command::Profiles { command } = cli.command {
+    if let Command::Profiles { command } = command {
         let env_url = std::env::var("AGENT_WECHAT_URL").ok();
         let env_name = std::env::var("AGENT_WECHAT_SERVER").ok();
         let url = cli.url.as_deref().or_else(|| {
@@ -1773,7 +1776,7 @@ async fn run(cli: Cli) -> Result<()> {
         client.account = Some(account.clone());
     }
     if matches!(
-        cli.command,
+        command,
         Command::Config {
             command: ConfigCommand::Client
         }
@@ -1802,7 +1805,7 @@ async fn run(cli: Cli) -> Result<()> {
             official: Some(path),
             ..
         },
-    } = &cli.command
+    } = &command
     {
         let selected = r.post("v1/profiles/official", json!({
             "path": if path.is_empty() { None } else { Some(path) },
@@ -1822,7 +1825,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
     let requires_account = !matches!(
-        &cli.command,
+        &command,
         Command::Status
             | Command::Accounts {
                 command: AccountCommand::List
@@ -1837,8 +1840,7 @@ async fn run(cli: Cli) -> Result<()> {
     );
     // Calling grants can observe/control one selected account without also
     // reading the account catalog. The API resolves aliases and checks scope.
-    let selected_call_account =
-        matches!(&cli.command, Command::Calls { .. }) && r.account.is_some();
+    let selected_call_account = matches!(&command, Command::Calls { .. }) && r.account.is_some();
     if requires_account && !selected_call_account {
         let catalog = r.get("v1/accounts").await?;
         let items = catalog["items"]
@@ -1877,14 +1879,14 @@ async fn run(cli: Cli) -> Result<()> {
         r.account = Some(selected);
     }
     let chat_list = matches!(
-        &cli.command,
+        &command,
         Command::Threads { .. }
             | Command::Chats {
                 command: ChatCommand::List { .. } | ChatCommand::Find { .. }
             }
     );
     use reqwest::Method;
-    let result = match cli.command {
+    let result = match command {
         Command::Status => r.get("v1/status").await?,
         Command::Calls { command } => {
             return calls_cli::run(&r, command.context("choose a calls command")?, cli.json).await;
