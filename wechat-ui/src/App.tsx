@@ -12,13 +12,14 @@ import {
   whenDesktopSessionReady,
 } from './platform/desktop'
 import { getState } from './store/state'
-import { contactCloseFocusTarget, escapeLayer } from './ui-layers'
+import { contactCloseFocusTarget, escapeLayer, historyCloseFocusTarget } from './ui-layers'
 import { HubConnectScreen } from './components/desktop/HubConnectScreen'
 import { DesktopUpdateBanner } from './components/desktop/DesktopUpdateBanner'
 import type { Contact } from './types'
 import {
   bootstrap,
   closeContactEditor,
+  closeHistoryViewer,
   closeMediaViewer,
   dismissToast,
   goBackToList,
@@ -70,6 +71,7 @@ import ContactSearchDialog from './components/ContactSearchDialog'
 import ContactsPanel from './components/ContactsPanel'
 import GlobalSearchDialog from './components/GlobalSearchDialog'
 import GroupMembersPanel from './components/GroupMembersPanel'
+import HistoryViewer from './components/HistoryViewer'
 import Icon from './components/Icon'
 import LoadingDots from './components/LoadingDots'
 import LoginPanel from './components/LoginPanel'
@@ -97,6 +99,7 @@ export default function App() {
   // Re-render when a group profile arrives so membership reaches the directory.
   useStore(state => state.messages.groupDetailVersion)
   const mediaViewer = useStore(state => state.messages.mediaViewer)
+  const historyViewer = useStore(state => state.messages.historyViewer)
   const contactDialogOpen = useStore(state => state.threads.contactDialogOpen)
   const contactEditorId = useStore(state => state.ui.contactEditorId)
   const connectionState = useStore(selectConnectionState)
@@ -313,11 +316,37 @@ export default function App() {
     })
   }, [])
 
-  // Escape closes the topmost layer: the media viewer first, then the contact
-  // card, then the member directory, then details.
+  /**
+   * Closes the chat history viewer. Focus returns to the "查看聊天记录" button
+   * that opened it; when that button is gone, it falls back to the conversation
+   * title. A same-id message update never moves focus because this runs only on
+   * close.
+   */
+  const closeHistoryViewerWithFocus = useCallback((): void => {
+    const opened = getState().messages.historyViewer
+    closeHistoryViewer()
+    window.requestAnimationFrame(() => {
+      if (opened) {
+        const selector = `${opened.messageId}:${opened.source === 'quote' ? 'quote' : 'card'}`
+        const trigger = Array.from(document.querySelectorAll<HTMLElement>('[data-history-trigger]'))
+          .find(element => element.dataset.historyTrigger === selector)
+        const target = historyCloseFocusTarget({ triggerConnected: Boolean(trigger?.isConnected) })
+        if (target === 'trigger' && trigger) {
+          trigger.focus({ preventScroll: true })
+          return
+        }
+      }
+      document.querySelector<HTMLElement>('.chat-title h2')?.focus({ preventScroll: true })
+    })
+  }, [])
+
+  // Escape closes the topmost layer: the media viewer first, then the chat
+  // history viewer, then the contact card, then the member directory, then
+  // details.
   useEffect(() => {
     const layer = escapeLayer({
       mediaViewer: Boolean(mediaViewer),
+      historyViewer: Boolean(historyViewer),
       contactEditor: Boolean(contactEditorId),
       members: membersOpen,
       details: detailsOpen,
@@ -330,6 +359,8 @@ export default function App() {
       event.preventDefault()
       if (layer === 'viewer')
         closeViewer()
+      else if (layer === 'history')
+        closeHistoryViewerWithFocus()
       else if (layer === 'contact')
         closeContactEditorWithFocus()
       else if (layer === 'members')
@@ -343,10 +374,12 @@ export default function App() {
     detailsOpen,
     membersOpen,
     mediaViewer,
+    historyViewer,
     contactEditorId,
     closeDetails,
     closeMembers,
     closeViewer,
+    closeHistoryViewerWithFocus,
     closeContactEditorWithFocus,
   ])
 
@@ -809,6 +842,8 @@ export default function App() {
               <MessageList />
 
               {mediaViewer && <MediaViewer onClose={closeViewer} />}
+
+              {historyViewer && <HistoryViewer onClose={closeHistoryViewerWithFocus} />}
 
               {lightboxSrc && (
                 <div className="lightbox" onClick={() => setLightboxSrc(null)}>
