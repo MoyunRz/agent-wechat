@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createNativeContactTools, registerNativeContactTools } from "./native-contact-tool.ts";
-function fixture(extra: Record<string, unknown> = {}) {
+function fixture(extra: Record<string, unknown> = {}, deps: Record<string, unknown> = {}) {
   const cfg: any = {
     channels: {
       "agent-wechat": {
@@ -25,9 +25,11 @@ function fixture(extra: Record<string, unknown> = {}) {
     ...extra,
   };
   let after = () => {};
+  const hostStarts = { count: 0 };
   const tools = createNativeContactTools(context, {
+    ...deps,
     host: async () =>
-      ({
+      (hostStarts.count++, {
         client: {
           contactRequests: async (...args: unknown[]) => {
             calls.push(["requests", ...args]);
@@ -47,6 +49,7 @@ function fixture(extra: Record<string, unknown> = {}) {
     context,
     cfg,
     calls,
+    hostStarts,
     after: (fn: () => void) => {
       after = fn;
     },
@@ -66,6 +69,141 @@ test("account-wide contact tools require a live trusted private owner, and are o
   registerNativeContactTools({ registerTool: (...args: any[]) => registered.push(args) } as any);
   assert.equal(registered[0][0].contextVersion, 2);
   assert.equal(registered[0][1].optional, true);
+});
+// OpenClaw's Claude CLI tool bridge supplies the owner bit, session, requester and
+// invocation authority, but no memory audience. The stored session decides.
+const ownerChat = {
+  sessionId: "s1",
+  chatType: "direct",
+  delivery: {
+    kind: "external",
+    context: { channel: "agent-wechat", to: "wechat:wxid_owner", accountId: "default" },
+  },
+};
+const withRoute = (context: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+  ...ownerChat,
+  ...extra,
+  delivery: { kind: "external", context },
+});
+function cliBridge(
+  extra: Record<string, unknown> = {},
+  stored: any = ownerChat,
+  resolve: (input: any) => any = (input) => ({
+    agentId: "main",
+    sessionKey: `agent:main:${input.channel}:direct:${String(input.peer.id).toLowerCase()}`,
+    dmScope: "per-channel-peer",
+  })
+) {
+  const store = {
+    entry: stored,
+    reads: 0,
+    failReads: false,
+    // From this asynchronous read on, return `laterEntry` instead.
+    changeAtRead: Infinity,
+    laterEntry: undefined as any,
+  };
+  const sessions = {
+    resolveStorePath: () => "/private/store",
+    getSessionEntry: () => store.entry,
+    getSessionEntryAsync: async () => {
+      store.reads += 1;
+      if (store.failReads) throw Error("store busy");
+      return store.reads >= store.changeAtRead ? store.laterEntry : store.entry;
+    },
+  };
+  const routing = { resolveAgentRoute: resolve };
+  const f = fixture(
+    {
+      memoryAudience: undefined,
+      assertMemoryAudienceCurrent: undefined,
+      agentId: "main",
+      sessionKey: "agent:main:agent-wechat:direct:wxid_owner",
+      sessionId: "s1",
+      requesterSenderId: "wxid_owner",
+      ...extra,
+    },
+    { sessions, routing }
+  );
+  return Object.assign(f, { store });
+}
+test("without a host memory audience, only the owner's current stored direct chat gets the tools", async () => {
+  // A normal owner direct chat is enough.
+  assert.equal(cliBridge().tools.length, 2);
+  assert.equal(
+    cliBridge(
+      { requesterSenderId: "+15550100", sessionKey: "agent:main:whatsapp:direct:+15550100" },
+      withRoute({ channel: "whatsapp", to: "+15550100" })
+    ).tools.length,
+    2
+  );
+  // Anything else is not the requester's own private chat.
+  for (const [label, stored] of [
+    ["no stored session", null],
+    ["group", { ...ownerChat, chatType: "group" }],
+    ["cron (no external route)", { ...ownerChat, delivery: { kind: "none" } }],
+    ["reset session", { ...ownerChat, sessionId: "s0" }],
+    ["spawned sub-agent", { ...ownerChat, spawnedBy: "agent:main:main" }],
+    ["someone else's chat", withRoute({ channel: "agent-wechat", to: "wechat:wxid_alice" })],
+    ["thread", withRoute({ channel: "agent-wechat", to: "wechat:wxid_owner", threadId: "9" })],
+    [
+      "another WeChat account",
+      withRoute({ channel: "agent-wechat", to: "wechat:wxid_owner", accountId: "b" }),
+    ],
+  ] as const)
+    assert.equal(cliBridge({}, stored).tools.length, 0, label);
+  // The router must give this requester exactly this session under a per-person scope.
+  const routedTo = (route: any) => () => route;
+  for (const [label, resolve] of [
+    [
+      "shared main DM scope",
+      routedTo({
+        agentId: "main",
+        sessionKey: "agent:main:agent-wechat:direct:wxid_owner",
+        dmScope: "main",
+      }),
+    ],
+    ["no route", routedTo(undefined)],
+    [
+      "router failure",
+      () => {
+        throw Error("routing");
+      },
+    ],
+  ] as const)
+    assert.equal(cliBridge({}, ownerChat, resolve as any).tools.length, 0, label);
+  // Without a session reader the plugin cannot check, so it offers nothing.
+  assert.equal(
+    fixture({
+      memoryAudience: undefined,
+      assertMemoryAudienceCurrent: undefined,
+      agentId: "main",
+      sessionKey: "k",
+      sessionId: "s1",
+      requesterSenderId: "wxid_owner",
+    }).tools.length,
+    0
+  );
+  const f = cliBridge();
+  await f.run({ action: "list" });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.store.reads, 3, "rereads before the host, before the effect and before release");
+});
+test("the stored-session check is rerun before the effect and before release", async () => {
+  // The session becomes someone else's before the effect: refused with no send.
+  const changed = cliBridge();
+  changed.store.changeAtRead = 2;
+  changed.store.laterEntry = { ...ownerChat, sessionId: "s2" };
+  await assert.rejects(changed.run({ action: "list" }), /owner session is required$/);
+  assert.equal(changed.calls.length, 0);
+  // A mutation that loses the owner chat after its call says the change may have happened.
+  const sent = cliBridge();
+  sent.store.changeAtRead = 3;
+  sent.store.laterEntry = withRoute({ channel: "agent-wechat", to: "wechat:wxid_alice" });
+  await assert.rejects(
+    sent.run({ action: "send", recipientRef: "opaque", message: "hello", idempotencyKey: "same-key" }),
+    /may already have been made.*same idempotency key/
+  );
+  assert.equal(sent.calls.length, 1);
 });
 test("contact tool rejects account spoofing, unrelated fields, malformed filters and uncertain-operation mismatches", async () => {
   const f = fixture();
