@@ -6,6 +6,7 @@ import { t } from '../../i18n'
 import type { IncomingToast, UiState } from '../state'
 import type { ThemeMode, UiTheme } from '../../types'
 import type { MediaViewerState } from '../../types'
+import type { HistoryViewerState } from '../../types'
 import { TOAST_RECENT_WINDOW_MS, toastDelayTimers, toastTimers } from '../caches'
 import { getState, setMessages, setThreads, setUi } from '../state'
 import { loadThreads, selectThread } from './threads'
@@ -311,6 +312,16 @@ export function openMediaViewer(viewer: MediaViewerState): void {
 /** Closes the built-in media viewer; observing stops on unmount. */
 export function closeMediaViewer(): void {
   setMessages({ mediaViewer: null })
+}
+
+/** Opens the forwarded chat history viewer for one message or its quote. */
+export function openHistoryViewer(viewer: HistoryViewerState): void {
+  setMessages({ historyViewer: viewer })
+}
+
+/** Closes the forwarded chat history viewer. */
+export function closeHistoryViewer(): void {
+  setMessages({ historyViewer: null })
 }
 
 /** Removes one toast card and its timer. */

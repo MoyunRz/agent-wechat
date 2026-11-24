@@ -1,6 +1,7 @@
 import type {
   AccountSummary,
   Contact,
+  HistoryViewerState,
   LocalMessage,
   LoginAttempt,
   MediaViewerState,
@@ -92,6 +93,8 @@ export interface MessagesState {
   lightboxSrc: string | null
   /** Built-in Channels cover/video viewer; null when closed. */
   mediaViewer: MediaViewerState | null
+  /** Forwarded chat history viewer; null when closed. */
+  historyViewer: HistoryViewerState | null
   groupMembersLoading: boolean
   /** Bumped after a group detail request so mention permission re-renders. */
   groupDetailVersion: number
@@ -182,6 +185,7 @@ export const initialState: AppState = {
     attachments: [],
     lightboxSrc: null,
     mediaViewer: null,
+    historyViewer: null,
     groupMembersLoading: false,
     groupDetailVersion: 0,
   },

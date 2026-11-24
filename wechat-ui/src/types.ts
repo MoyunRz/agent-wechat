@@ -257,6 +257,13 @@ export type MediaViewerState = {
   trigger: MediaViewerTrigger
 }
 
+/** What opened the chat history viewer; the message is read from the store by id. */
+export type HistoryViewerState = {
+  messageId: string
+  /** The forwarded message body, or the history quote it carries. */
+  source: 'message' | 'quote'
+}
+
 export type QuoteReference = {
   serverId: string
   type: number

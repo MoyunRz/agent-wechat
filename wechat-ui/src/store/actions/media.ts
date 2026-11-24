@@ -264,7 +264,7 @@ export async function loadMediaForMessages(items: LocalMessage[]): Promise<void>
 /** Drops every media state and retry guard (sign-out, unmount). */
 export function clearMessageMedia(): void {
   timers.mediaRetry = clearTimer(timers.mediaRetry)
-  setMessages({ mediaByMessage: {}, mediaViewer: null })
+  setMessages({ mediaByMessage: {}, mediaViewer: null, historyViewer: null })
   mediaInFlight.clear()
   mediaTransferRequested.clear()
   mediaRetryCounts.clear()

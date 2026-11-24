@@ -319,6 +319,10 @@ export { closeLightbox } from './ui'
 export { openMediaViewer } from './ui'
 /** Closes the built-in media viewer; observing stops on unmount. */
 export { closeMediaViewer } from './ui'
+/** Opens the forwarded chat history viewer for one message or its quote. */
+export { openHistoryViewer } from './ui'
+/** Closes the forwarded chat history viewer. */
+export { closeHistoryViewer } from './ui'
 /** Removes one incoming toast card. */
 export { dismissToast } from './ui'
 /** Opens the conversation a toast card points at. */

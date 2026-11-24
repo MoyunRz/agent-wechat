@@ -8,6 +8,14 @@ import { WechatApiError, wechatApi } from '../api'
 import { splitEmoticonSegments } from '../emoticons'
 import { isNetworkError } from '../errors'
 import { formatClock, isOwnMessage, messageText, messageTypeLabel, threadName } from '../format'
+import {
+  clampHistoryQuote,
+  historyBodyText,
+  parseChannelsQuote,
+  parseHistoryBody,
+  parseHistoryQuote,
+  quoteKind,
+} from '../history'
 import { useT } from '../i18n/useT'
 import {
   classifyMediaReason,
@@ -22,7 +30,7 @@ import {
 } from '../media-domain'
 import { openVideoTask } from '../media-tasks'
 import { isTerminalOperation, operationOutcomeMessage } from '../operations'
-import { openMediaViewer, retryMessageMedia } from '../store/actions'
+import { openHistoryViewer, openMediaViewer, retryMessageMedia } from '../store/actions'
 import type {
   AccountSummary,
   LinkCard,
@@ -36,6 +44,7 @@ import LoadingDots from './LoadingDots'
 import MediaFailure from './MediaFailure'
 import ThreadAvatar from './ThreadAvatar'
 import VoiceBubble from './VoiceBubble'
+import '../styles/components/history.css'
 import '../styles/components/messages.css'
 
 // Version placeholder WeChat puts in some forwarded card titles; the real title
@@ -123,6 +132,25 @@ export default function MessageBubble({
   const ownAvatarName = account.ownUsername?.trim() || t('我')
 
   const quoteSender = message.quote?.senderName?.trim() ?? ''
+  const quote = message.quote
+  const quoteType = quoteKind(quote)
+  /** Channels quote: publisher plus title/description only, never media. */
+  const channelsQuote = quoteType === 'channels' ? parseChannelsQuote(quote) : null
+  /** Forwarded chat history quote: readable server text, clamped for the bubble. */
+  const historyQuote = quoteType === 'history' ? parseHistoryQuote(quote) : null
+  const historyQuotePreview = historyQuote?.readable
+    ? clampHistoryQuote(historyBodyText(historyQuote), { maxChars: 280, maxLines: 3 })
+    : ''
+  const channelsPublisher = channelsQuote?.publisher || t('微信视频号')
+  const channelsText = channelsQuote
+    ? (channelsQuote.description || channelsQuote.title || channelsQuote.body)
+    : ''
+
+  // A forwarded chat history arrives as one server-rendered body. The card
+  // replaces that raw text only for the agreed subtypes.
+  const history = parseHistoryBody(message.body)
+  const historyCard = history.marker
+    && (message.appMessageType === 19 || message.appMessageType === 40)
 
   /** Quoted content preview: a link quote shows its title, the rest a label. */
   const quotePreview = (() => {
@@ -169,7 +197,7 @@ export default function MessageBubble({
   }
 
   function openQuoteLink(): void {
-    if (!quoteLinkUrl)
+    if (quoteType !== 'plain' || !quoteLinkUrl)
       return
     void openExternalLink(quoteLinkUrl)
   }
@@ -614,6 +642,8 @@ export default function MessageBubble({
     // ([Link] title + URL) is not repeated.
     if (linkCard)
       return false
+    if (historyCard)
+      return false
     const text = baseText.trim()
     if (!text)
       return false
@@ -922,7 +952,35 @@ export default function MessageBubble({
                   )
                   : null}
 
-                {quotePreview || quoteSender
+                {historyCard
+                  ? (
+                    <div className="history-card">
+                      <div className="history-card-head">
+                        <span className="history-card-icon"><Icon name="file" size={15} /></span>
+                        <span className="history-card-title">{history.title || t('群聊的聊天记录')}</span>
+                      </div>
+                      {history.preview
+                        ? <p className="history-card-preview">{history.preview}</p>
+                        : null}
+                      <div className="history-card-foot">
+                        {history.readable
+                          ? (
+                            <button
+                              type="button"
+                              className="history-card-open"
+                              data-history-trigger={`${message.id}:card`}
+                              onClick={() => openHistoryViewer({ messageId: message.id, source: 'message' })}
+                            >
+                              {t('查看聊天记录')}
+                            </button>
+                          )
+                          : <span className="history-card-unavailable">{t('聊天记录暂不可用')}</span>}
+                      </div>
+                    </div>
+                  )
+                  : null}
+
+                {quoteType === 'plain' && (quotePreview || quoteSender)
                   ? (
                     <div
                       className={quoteLinkUrl ? 'quote-block clickable' : 'quote-block'}
@@ -936,6 +994,48 @@ export default function MessageBubble({
                           {quoteLinkUrl ? <Icon name="link" size={11} className="quote-link-icon" /> : null}
                           {quotePreview}
                         </span>
+                      </span>
+                    </div>
+                  )
+                  : null}
+
+                {quoteType === 'channels'
+                  ? (
+                    <div className="quote-block channels-quote">
+                      <span className="quote-bar" />
+                      <span className="quote-main">
+                        <span className="quote-sender">
+                          {quoteSender ? `${quoteSender} · ${channelsPublisher}` : channelsPublisher}
+                        </span>
+                        {channelsText
+                          ? <span className="quote-text">{channelsText}</span>
+                          : null}
+                      </span>
+                    </div>
+                  )
+                  : null}
+
+                {quoteType === 'history'
+                  ? (
+                    <div className="quote-block history-quote">
+                      <span className="quote-bar" />
+                      <span className="quote-main">
+                        {quoteSender ? <span className="quote-sender">{quoteSender}</span> : null}
+                        <span className="quote-text">
+                          {historyQuotePreview || t('聊天记录暂不可用')}
+                        </span>
+                        {historyQuote?.readable
+                          ? (
+                            <button
+                              type="button"
+                              className="history-quote-open"
+                              data-history-trigger={`${message.id}:quote`}
+                              onClick={() => openHistoryViewer({ messageId: message.id, source: 'quote' })}
+                            >
+                              {t('查看聊天记录')}
+                            </button>
+                          )
+                          : null}
                       </span>
                     </div>
                   )

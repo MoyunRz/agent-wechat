@@ -1,0 +1,185 @@
+/* Forwarded chat history card (V08), viewer (V09) and quote blocks (V12 / V13). */
+
+/* ---- Card in the timeline (V08) ---------------------------------------- */
+
+.history-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 220px;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bubble-in-surface);
+  color: inherit;
+}
+
+.bubble.own .history-card {
+  background: var(--bubble-out-surface);
+}
+
+.history-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.history-card-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--muted);
+}
+
+.bubble.own .history-card-icon {
+  color: inherit;
+  opacity: 0.82;
+}
+
+.history-card-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.history-card-preview {
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.bubble.own .history-card-preview {
+  color: inherit;
+  opacity: 0.84;
+}
+
+.history-card-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.history-card-open,
+.history-quote-open {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel-elevated);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.history-card-open:hover,
+.history-quote-open:hover {
+  background: var(--panel-hover);
+}
+
+.history-card-open:focus-visible,
+.history-quote-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.bubble.own .history-card-open,
+.bubble.own .history-quote-open {
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(255, 255, 255, 0.16);
+  color: inherit;
+}
+
+.history-card-unavailable {
+  color: var(--text-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.bubble.own .history-card-unavailable {
+  color: inherit;
+  opacity: 0.76;
+}
+
+/* ---- Quotes (V12 / V13) ------------------------------------------------ */
+
+.channels-quote .quote-text,
+.history-quote .quote-text {
+  overflow-wrap: anywhere;
+}
+
+.history-quote .quote-text {
+  -webkit-line-clamp: 3;
+}
+
+.history-quote-open {
+  align-self: flex-start;
+  min-height: 26px;
+  margin-top: 4px;
+  padding: 3px 9px;
+}
+
+/* ---- Viewer (V09) ------------------------------------------------------ */
+
+.history-viewer-body {
+  padding: 13px 14px 16px;
+}
+
+.history-viewer-body:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.history-text {
+  margin: 0;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.history-partial {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 9px 11px;
+  border: 1px solid rgba(251, 191, 36, 0.34);
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.07);
+}
+
+.history-partial > svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--warning-text);
+}
+
+.history-partial strong {
+  display: block;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.history-partial p {
+  margin-top: 2px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
