@@ -12,6 +12,7 @@ import {
   whenDesktopSessionReady,
 } from './platform/desktop'
 import { getState } from './store/state'
+import { contactCloseFocusTarget, escapeLayer } from './ui-layers'
 import { HubConnectScreen } from './components/desktop/HubConnectScreen'
 import { DesktopUpdateBanner } from './components/desktop/DesktopUpdateBanner'
 import type { Contact } from './types'
@@ -127,6 +128,9 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const detailsButtonRef = useRef<HTMLButtonElement | null>(null)
   const membersEntryRef = useRef<HTMLButtonElement | null>(null)
+  /** Control that opened the contact card; focus returns there when it closes. */
+  const contactTriggerRef = useRef<HTMLElement | null>(null)
+  const previousContactEditorRef = useRef<string | null>(null)
   const desktop = isDesktop()
   const desktopSession = useDesktopSession()
   const desktopHubId = desktopSession.session?.id ?? ''
@@ -235,6 +239,49 @@ export default function App() {
     })
   }, [])
 
+  // Remember what opened the contact card while it is still focused. The card
+  // itself does not take focus, so the click target is still the active element
+  // when this runs.
+  useEffect(() => {
+    const previous = previousContactEditorRef.current
+    previousContactEditorRef.current = contactEditorId
+    if (!contactEditorId) {
+      contactTriggerRef.current = null
+      return
+    }
+    if (previous)
+      return
+    const active = document.activeElement
+    contactTriggerRef.current = active instanceof HTMLElement ? active : null
+  }, [contactEditorId])
+
+  /**
+   * Closes the contact card and returns focus the same way the directory and
+   * details panels do: to the control that opened it, then to the member
+   * directory title, then to the conversation title.
+   */
+  const closeContactEditorWithFocus = useCallback((): void => {
+    const trigger = contactTriggerRef.current
+    const membersWereOpen = getState().threads.membersOpen
+    closeContactEditor()
+    contactTriggerRef.current = null
+    window.requestAnimationFrame(() => {
+      const target = contactCloseFocusTarget({
+        triggerConnected: Boolean(trigger?.isConnected),
+        membersOpen: membersWereOpen,
+      })
+      if (target === 'trigger' && trigger?.isConnected) {
+        trigger.focus({ preventScroll: true })
+        return
+      }
+      if (target === 'members-title') {
+        document.getElementById('members-dialog-title')?.focus({ preventScroll: true })
+        return
+      }
+      document.querySelector<HTMLElement>('.chat-title h2')?.focus({ preventScroll: true })
+    })
+  }, [])
+
   /**
    * Closing the viewer stops observing. Focus returns to the control that
    * actually opened it (play, download or cover); only when that control is
@@ -263,25 +310,42 @@ export default function App() {
     })
   }, [])
 
-  // Escape closes the topmost layer: the media viewer first, then the member
-  // directory, then details.
+  // Escape closes the topmost layer: the media viewer first, then the contact
+  // card, then the member directory, then details.
   useEffect(() => {
-    if (!detailsOpen && !membersOpen && !mediaViewer)
+    const layer = escapeLayer({
+      mediaViewer: Boolean(mediaViewer),
+      contactEditor: Boolean(contactEditorId),
+      members: membersOpen,
+      details: detailsOpen,
+    })
+    if (!layer)
       return undefined
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape')
         return
       event.preventDefault()
-      if (mediaViewer)
+      if (layer === 'viewer')
         closeViewer()
-      else if (membersOpen)
+      else if (layer === 'contact')
+        closeContactEditorWithFocus()
+      else if (layer === 'members')
         closeMembers()
       else
         closeDetails()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [detailsOpen, membersOpen, mediaViewer, closeDetails, closeMembers, closeViewer])
+  }, [
+    detailsOpen,
+    membersOpen,
+    mediaViewer,
+    contactEditorId,
+    closeDetails,
+    closeMembers,
+    closeViewer,
+    closeContactEditorWithFocus,
+  ])
 
   // A conversation switch or a details close never leaves the directory open.
   useEffect(() => {
@@ -775,7 +839,7 @@ export default function App() {
         {contactEditorId && (
           <ContactDetailCard
             contactId={contactEditorId}
-            onClose={closeContactEditor}
+            onClose={closeContactEditorWithFocus}
             onChanged={() => { void loadContactDirectory(true) }}
           />
         )}
