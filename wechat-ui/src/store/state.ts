@@ -41,6 +41,8 @@ export interface SessionState {
   friendRequestCount: number
   /** Set after a send is refused with 403: members stay readable, mentions do not. */
   sendDenied: boolean
+  /** Set after @所有人 is refused: ordinary mentions stay available. */
+  mentionAllDenied: boolean
   /** Set after a member request is refused with 403: the account cannot read members. */
   membersReadDenied: boolean
 }
@@ -137,6 +139,7 @@ export const initialState: AppState = {
     manualRefreshing: false,
     friendRequestCount: 0,
     sendDenied: false,
+    mentionAllDenied: false,
     membersReadDenied: false,
   },
   threads: {

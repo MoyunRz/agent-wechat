@@ -27,6 +27,7 @@ import {
   removeAttachment,
   selectActiveThread,
   selectActiveThreadIsGroup,
+  selectActiveGroupIsInGroup,
   selectCanMentionAll,
   selectConnectionState,
   selectGroupMemberSeed,
@@ -77,6 +78,8 @@ export default function Composer() {
   const connectionState = useStore(selectConnectionState)
   // Subscribe to group detail updates so a late canMentionAll=false hides @所有人.
   useStore(state => state.messages.groupDetailVersion)
+  // false is a definite "left the group"; true and null both allow mentions.
+  const groupIsInGroup = selectActiveGroupIsInGroup()
 
   const disabled = connectionState === 'offline'
   const mentionsBlocked = sendDenied || membersReadDenied
@@ -162,11 +165,13 @@ export default function Composer() {
   }, [connectionState, mentionOpen])
 
   // Stable insertion API for the member directory (registered handle).
-  const insertStateRef = useRef({ draft, disabled, mentionAvailable, sendDenied, membersReadDenied, canMentionAll })
-  insertStateRef.current = { draft, disabled, mentionAvailable, sendDenied, membersReadDenied, canMentionAll }
+  const insertStateRef = useRef({ draft, disabled, mentionAvailable, sendDenied, membersReadDenied, canMentionAll, groupIsInGroup })
+  insertStateRef.current = { draft, disabled, mentionAvailable, sendDenied, membersReadDenied, canMentionAll, groupIsInGroup }
   const insertMention = useCallback((option: MentionOption): void => {
     const current = insertStateRef.current
     if (current.disabled || !current.mentionAvailable || current.sendDenied || current.membersReadDenied)
+      return
+    if (current.groupIsInGroup === false)
       return
     if (option.all && !current.canMentionAll)
       return
@@ -358,12 +363,14 @@ export default function Composer() {
     detectMention(target.value, target.selectionStart ?? undefined)
   }
 
-  const mentionEntries = buildMentionEntries(
-    mentionState?.items ?? [],
-    mentionQuery,
-    canMentionAll ? { id: 'notify@all', label: t('所有人'), all: true } : null,
-    account?.ownUsername ?? null,
-  )
+  const mentionEntries = groupIsInGroup === false
+    ? []
+    : buildMentionEntries(
+      mentionState?.items ?? [],
+      mentionQuery,
+      canMentionAll ? { id: 'notify@all', label: t('所有人'), all: true } : null,
+      account?.ownUsername ?? null,
+    )
 
   useEffect(() => {
     if (!mentionOpen)
@@ -532,6 +539,10 @@ export default function Composer() {
   return (
     <footer className="composer">
       <div className={disabled ? 'composer-box disabled' : 'composer-box'}>
+        {sendDenied
+          ? <p className="composer-notice" role="status">{t('当前连接无发送权限')}</p>
+          : null}
+
         <input
           className="file-input"
           ref={fileInputRef}
@@ -630,8 +641,17 @@ export default function Composer() {
                 </button>
               </div>
               <div className="mention-body">
-                {membersReadDenied
+                {groupIsInGroup === false
                   ? (
+                    <MentionStatus
+                      icon="lock"
+                      tone="warn"
+                      title={t('已不在该群')}
+                      copy={t('仍可查看成员资料，但不能插入提及。')}
+                    />
+                  )
+                  : membersReadDenied
+                    ? (
                     <MentionStatus
                       icon="lock"
                       tone="warn"
@@ -679,8 +699,12 @@ export default function Composer() {
                               )
                               : null}
 
-                            {!pickerQueryActive && mentionEntries.length > 0
-                              ? <p className="mention-meta"><span>{t('缓存成员')}</span></p>
+                            {mentionEntries.length > 0
+                              ? (
+                                <p className="mention-meta">
+                                  <span>{pickerQueryActive ? t('搜索结果') : t('缓存成员')}</span>
+                                </p>
+                              )
                               : null}
 
                             {mentionEntries.length > 0

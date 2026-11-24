@@ -18,12 +18,14 @@ import {
 } from '../members'
 import {
   insertComposerMention,
+  loadGroupDetail,
   loadGroupMemberPage,
   markMembersReadDenied,
   openContactEditor,
   selectGroupMemberSeed,
 } from '../store/actions'
 import { useStore } from '../store/hooks'
+import { memberMentionAllowed } from '../send-restrictions'
 import type { GroupMember, MentionOption } from '../types'
 import Icon from './Icon'
 import ThreadAvatar from './ThreadAvatar'
@@ -37,6 +39,8 @@ type GroupMembersPanelProps = {
   online: boolean
   /** A refused send marked the session read-only; rows keep no write action. */
   sendDenied: boolean
+  /** False when the account has left the group; null while it is unknown. */
+  isInGroup?: boolean | null
   onClose: () => void
   /** Called after an inserted mention: the composer already owns the focus. */
   onInserted: () => void
@@ -175,6 +179,7 @@ export default function GroupMembersPanel({
   ownUsername,
   online,
   sendDenied,
+  isInGroup = null,
   onClose,
   onInserted,
 }: GroupMembersPanelProps) {
@@ -211,6 +216,12 @@ export default function GroupMembersPanel({
     controller.open()
     return () => controller.close()
   }, [controller])
+
+  // Opening the directory is the first moment the group profile is needed:
+  // the cached copy answers immediately, otherwise one read fills it in.
+  useEffect(() => {
+    void loadGroupDetail(threadId)
+  }, [threadId])
 
   useEffect(() => {
     controller.setOffline(!online)
@@ -257,7 +268,7 @@ export default function GroupMembersPanel({
     || view.phase === 'denied'
     || view.phase === 'notFound'
     || view.phase === 'auth'
-  const canMention = online && !sendDenied
+  const canMention = memberMentionAllowed({ online, sendDenied, isInGroup })
   const items = view.items
 
   let failureView: { title: string, copy: string, icon: 'alert' | 'lock' | 'wifi-off', tone: 'warn' | 'bad', retry: boolean } | null = null
@@ -365,16 +376,25 @@ export default function GroupMembersPanel({
               : null}
           </div>
 
-          {sendDenied && online && !failure && view.phase !== 'loading' && view.phase !== 'searching'
+          {isInGroup === false && online && !failure && view.phase !== 'loading' && view.phase !== 'searching'
             ? (
               <PanelStatus
                 icon="lock"
                 tone="warn"
-                title={t('仅可查看群成员')}
-                copy={t('当前账号没有发送权限，不能插入提及。')}
+                title={t('已不在该群')}
+                copy={t('仍可查看成员资料，但不能插入提及。')}
               />
             )
-            : null}
+            : sendDenied && online && !failure && view.phase !== 'loading' && view.phase !== 'searching'
+              ? (
+                <PanelStatus
+                  icon="lock"
+                  tone="warn"
+                  title={t('仅可查看群成员')}
+                  copy={t('当前账号没有发送权限，不能插入提及。')}
+                />
+              )
+              : null}
 
           {!online
             ? (
@@ -415,7 +435,7 @@ export default function GroupMembersPanel({
                   : (
                     <>
                       <p className="members-meta">
-                        <span>{t('已加载 {n} 位成员', { n: items.length })}</span>
+                        <span>{queryActive ? t('搜索结果') : t('已加载 {n} 位成员', { n: items.length })}</span>
                       </p>
                       <div className="members-list">
                         {items.map((member) => {

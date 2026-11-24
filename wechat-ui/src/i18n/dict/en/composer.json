@@ -11,6 +11,7 @@
   "发送图片、视频或语音": "Send an image, video or voice message",
   "提及群成员": "Mention a group member",
   "群聊中可提及成员": "Mentions are available in group chats",
+  "当前连接无发送权限": "This connection can't send messages",
   "Enter 发送 · Shift + Enter 换行": "Enter to send · Shift + Enter for a new line",
   "发送中": "Sending",
   "发送 (Enter)": "Send (Enter)",

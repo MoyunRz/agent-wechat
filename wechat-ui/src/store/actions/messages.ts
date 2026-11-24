@@ -45,8 +45,9 @@ import {
   timers,
 } from '../caches'
 import { getState, setMessages, setSession, setThreads } from '../state'
+import { sendRestriction } from '../../send-restrictions'
 import { loadMediaForMessages, revokeUrl } from './media'
-import { errorText, sleep } from './session'
+import { applySendRestrictions, clearSendRestrictions, errorText, sleep } from './session'
 import {
   applyContactNames,
   loadReadCursor,
@@ -197,7 +198,7 @@ export function ensureCacheAccountMatch(ownUsername: string | null | undefined):
   groupMemberCursors.clear()
   groupDetailCache.clear()
   flags.lastDirectoryLoad = 0
-  setSession({ sendDenied: false, membersReadDenied: false })
+  clearSendRestrictions()
   setThreads({
     items: [],
     contactNames: new Map(),
@@ -743,8 +744,9 @@ export function selectMentionOptions(state = getState()): MentionOption[] {
     return EMPTY_MENTION_OPTIONS
   const members = groupMembersCache.get(threadId) ?? EMPTY_MEMBERS
   // Null is an older server that does not report the permission: keep showing
-  // @所有人. Only an explicit false hides it.
-  const includeAll = groupDetailCache.get(threadId)?.canMentionAll !== false
+  // @所有人. Only an explicit false, or a refused @所有人, hides it.
+  const includeAll = !state.session.mentionAllDenied
+    && groupDetailCache.get(threadId)?.canMentionAll !== false
   const locale = getLocale()
   if (mentionOptionsCache
     && mentionOptionsCache.key === threadId
@@ -765,10 +767,27 @@ export function selectMentionOptions(state = getState()): MentionOption[] {
 
 /** Whether @所有人 is offered; old servers that omit the field are treated as true. */
 export function selectCanMentionAll(state = getState()): boolean {
+  if (state.session.mentionAllDenied)
+    return false
   const threadId = state.threads.activeThreadId
   if (!threadId)
     return true
   return groupDetailCache.get(threadId)?.canMentionAll !== false
+}
+
+/**
+ * Group membership of one conversation: false means the account has left the
+ * group, null means the cached profile has not answered (or omitted it).
+ */
+export function selectGroupIsInGroup(roomId: string | null | undefined): boolean | null {
+  if (!roomId)
+    return null
+  return groupDetailCache.get(roomId)?.isInGroup ?? null
+}
+
+/** Group membership of the open conversation; null when unknown. */
+export function selectActiveGroupIsInGroup(state = getState()): boolean | null {
+  return selectGroupIsInGroup(state.threads.activeThreadId)
 }
 
 /** Cached no-search member page used to paint the picker before a request. */
@@ -880,6 +899,10 @@ export function touchMessages(): void {
   setMessages(state => ({ items: [...state.items] }))
 }
 
+function rememberSendFailure(input: { status?: number | null, code?: string | null, state?: string | null }): void {
+  applySendRestrictions(sendRestriction(input))
+}
+
 async function sendTextMessage(current: { id: string, ownUsername: string | null }, thread: Thread, text: string): Promise<void> {
   const local: LocalMessage = {
     id: `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -924,6 +947,8 @@ async function sendTextMessage(current: { id: string, ownUsername: string | null
       pendingMessage.sendError = intent.state === 'failed'
         ? sendFailureMessage(intent.errorCode)
         : (intent.state === 'needs_review' ? t('发送结果待确认，请检查聊天记录') : t('发送已取消'))
+      if (intent.state === 'failed')
+        rememberSendFailure({ code: intent.errorCode, state: intent.state })
     }
     else {
       void pollSend(pendingMessage, intent.id)
@@ -937,8 +962,8 @@ async function sendTextMessage(current: { id: string, ownUsername: string | null
     // The daemon has no readable send-scope field. A refused send is the first
     // proof that this account may read but not write: member rows and the
     // mention picker then hide their write actions for the session.
-    if (error instanceof WechatApiError && error.status === 403)
-      setSession({ sendDenied: true })
+    if (error instanceof WechatApiError)
+      rememberSendFailure({ status: error.status, code: error.code })
     touchMessages()
   }
 }
@@ -1007,6 +1032,8 @@ async function sendAttachment(thread: Thread, attachment: StagedAttachment): Pro
     pendingMessage.pending = false
     pendingMessage.sendState = 'failed'
     pendingMessage.sendError = errorText(error)
+    if (error instanceof WechatApiError)
+      rememberSendFailure({ status: error.status, code: error.code })
     touchMessages()
   }
 }
@@ -1116,6 +1143,7 @@ async function pollSend(local: LocalMessage, sendId: string): Promise<void> {
       if (intent.state === 'failed') {
         local.pending = false
         local.sendError = sendFailureMessage(intent.errorCode)
+        rememberSendFailure({ code: intent.errorCode, state: intent.state })
         touchMessages()
         break
       }

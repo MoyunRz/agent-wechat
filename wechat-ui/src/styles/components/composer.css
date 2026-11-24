@@ -22,6 +22,14 @@
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
+/* A refused send leaves the input editable but explains why nothing sends. */
+.composer-notice {
+  margin: 0 2px 8px;
+  color: var(--warning-text);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
 .emoticon-panel {
   position: absolute;
   right: 8px;

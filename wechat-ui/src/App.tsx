@@ -36,6 +36,7 @@ import {
   selectConnectionState,
   selectContactProfileName,
   selectDetailsPeerId,
+  selectGroupIsInGroup,
   selectMembersReadDenied,
   selectMobileChatOpen,
   selectSendDenied,
@@ -93,6 +94,8 @@ export default function App() {
   const mobileChatOpen = useStore(selectMobileChatOpen)
   const detailsOpen = useStore(state => state.threads.detailsOpen)
   const membersOpen = useStore(state => state.threads.membersOpen)
+  // Re-render when a group profile arrives so membership reaches the directory.
+  useStore(state => state.messages.groupDetailVersion)
   const mediaViewer = useStore(state => state.messages.mediaViewer)
   const contactDialogOpen = useStore(state => state.threads.contactDialogOpen)
   const contactEditorId = useStore(state => state.ui.contactEditorId)
@@ -759,6 +762,7 @@ export default function App() {
                   ownUsername={account.ownUsername}
                   online={connectionState === 'online'}
                   sendDenied={sendDenied}
+                  isInGroup={selectGroupIsInGroup(activeThread.id)}
                   onClose={closeMembers}
                   onInserted={() => setMembersOpen(false)}
                 />

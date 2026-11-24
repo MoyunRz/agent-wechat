@@ -37,5 +37,11 @@
   "当前账号没有发送权限": "This account can't send messages",
   "不能插入提及。": "Mentions can't be inserted.",
   "关闭提及选择器": "Close mention picker",
-  "可提及的成员": "Members you can mention"
+  "可提及的成员": "Members you can mention",
+  "搜索结果": "Search results",
+  "已保存联系人": "Saved contact",
+  "插入提及": "Insert mention",
+  "插入提及只写入草稿，不发送消息；未保存联系人没有资料入口。": "Inserting a mention only writes to the draft; it never sends. Unsaved members have no profile entry.",
+  "已不在该群": "No longer in this group",
+  "仍可查看成员资料，但不能插入提及。": "You can still view member profiles, but mentions can't be inserted."
 }

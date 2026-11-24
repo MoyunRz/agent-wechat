@@ -69,6 +69,12 @@ export { isSignedIn } from './session'
 export { selectConnectionState } from './session'
 /** True after a send was refused with 403 (read-only account). */
 export { selectSendDenied } from './session'
+/** True after @所有人 was refused; ordinary mentions stay available. */
+export { selectMentionAllDenied } from './session'
+/** Applies the restrictions a refused send proved. */
+export { applySendRestrictions } from './session'
+/** Drops send, member-read and @所有人 restrictions on a new account or reconnect. */
+export { clearSendRestrictions } from './session'
 /** True after a member request was refused with 403 (no read scope). */
 export { selectMembersReadDenied, markMembersReadDenied } from './session'
 /** Human label of the live event stream. */
@@ -215,6 +221,10 @@ export { selectGroupMemberSeed } from './messages'
 export { loadGroupDetail } from './messages'
 /** True when the group profile allows mentioning everyone. */
 export { selectCanMentionAll } from './messages'
+/** Group membership of one conversation; null when the cached profile omits it. */
+export { selectGroupIsInGroup } from './messages'
+/** Group membership of the open conversation; null when unknown. */
+export { selectActiveGroupIsInGroup } from './messages'
 /** Remembers a mention picked from a server page for the send scan. */
 export { registerMentionOption } from './messages'
 /** Drops remembered mention labels when the conversation changes. */

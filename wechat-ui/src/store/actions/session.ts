@@ -18,7 +18,7 @@ import {
   threadMessagesCache,
   timers,
 } from '../caches'
-import { getState, setMessages, setSession, setThreads, setUi, type AppState } from '../state'
+import { getState, setMessages, setSession, setThreads, setUi, type AppState, type SessionState } from '../state'
 import { startStream, stopStream } from '../engine'
 import { clearMessageMedia } from './media'
 import {
@@ -93,10 +93,44 @@ export function selectMembersReadDenied(state: AppState = getState()): boolean {
   return state.session.membersReadDenied
 }
 
+/** True after @所有人 was refused; ordinary mentions stay available. */
+export function selectMentionAllDenied(state: AppState = getState()): boolean {
+  return state.session.mentionAllDenied
+}
+
 /** Remembers that this account cannot read group members. */
 export function markMembersReadDenied(): void {
   if (!getState().session.membersReadDenied)
     setSession({ membersReadDenied: true })
+}
+
+/**
+ * Applies the flags a refused send proved. A flag can only turn on; anything
+ * the failure did not prove keeps its current value.
+ */
+export function applySendRestrictions(restrictions: {
+  sendDenied: boolean
+  mentionAllDenied: boolean
+}): void {
+  const current = getState().session
+  const patch: Partial<SessionState> = {}
+  if (restrictions.sendDenied && !current.sendDenied)
+    patch.sendDenied = true
+  if (restrictions.mentionAllDenied && !current.mentionAllDenied)
+    patch.mentionAllDenied = true
+  if (Object.keys(patch).length > 0)
+    setSession(patch)
+}
+
+/**
+ * Drops every restriction learned from refusals. A different account and a
+ * successful reconnect both start from a clean slate.
+ */
+export function clearSendRestrictions(): void {
+  const current = getState().session
+  if (!current.sendDenied && !current.membersReadDenied && !current.mentionAllDenied)
+    return
+  setSession({ sendDenied: false, membersReadDenied: false, mentionAllDenied: false })
 }
 
 /** Human label of the live event stream. */
@@ -334,7 +368,8 @@ export async function pollAccount(): Promise<void> {
 export function handleSignedOut(explicit = false): void {
   stopStream()
   stopFriendRequestPoll()
-  setSession({ loginAttempt: null, selfName: '', sendDenied: false, membersReadDenied: false })
+  setSession({ loginAttempt: null, selfName: '' })
+  clearSendRestrictions()
   setThreads({
     items: [],
     activeThreadId: null,

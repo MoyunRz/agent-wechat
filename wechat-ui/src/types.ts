@@ -63,6 +63,8 @@ export type GroupDetail = {
   ownerId?: string | null
   administratorIds?: string[] | null
   canMentionAll?: boolean | null
+  /** False when the account has left the group; null when the server omitted it. */
+  isInGroup?: boolean | null
 }
 
 /** 发送文本携带的提及信息（仅群聊）；positions 为正文里的 UTF-16 区间。 */

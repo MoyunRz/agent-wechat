@@ -140,6 +140,7 @@ describe('state slices', () => {
       manualRefreshing: false,
       friendRequestCount: 0,
       sendDenied: false,
+      mentionAllDenied: false,
       membersReadDenied: false,
     })
     expect(state.threads.items).toEqual([])

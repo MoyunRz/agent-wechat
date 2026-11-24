@@ -23,11 +23,14 @@ import {
   scheduleMessageRefresh,
 } from './actions/messages'
 import {
+  applySendRestrictions,
   bootstrap,
+  clearSendRestrictions,
   pollAccount,
   setQrObjectUrl,
   sleep,
 } from './actions/session'
+import { sendRestriction } from '../send-restrictions'
 import {
   loadContactDirectory,
   loadContactProfile,
@@ -180,6 +183,8 @@ export function startStream(): void {
             if (token !== counters.streamToken)
               return
             setSession({ streamStatus: 'live' })
+            // A successful connection starts from no refusal evidence.
+            clearSendRestrictions()
             if (streamOpenedOnce) {
               invalidateAvatarCache()
               window.dispatchEvent(new Event('wx-avatars-invalidated'))
@@ -296,6 +301,8 @@ export function handleStreamEvent(event: WechatEvent): void {
           local.sendError = sendState === 'failed'
             ? sendFailureMessage(event.data.errorCode)
             : t('发送结果待确认，请检查聊天记录')
+          if (sendState === 'failed')
+            applySendRestrictions(sendRestriction({ code: String(event.data.errorCode ?? ''), state: sendState }))
         }
         setMessages(current => ({ items: [...current.items] }))
       }
