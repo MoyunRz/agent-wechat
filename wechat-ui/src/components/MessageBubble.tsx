@@ -125,7 +125,7 @@ export default function MessageBubble({
       return t(threadName(thread))
     const senderId = message.senderId
     if (!senderId)
-      return t('群成员')
+      return t('群成员', undefined, 'sender')
     const member = thread.avatarMembers?.find(item => item.id === senderId)
     return member?.displayName || senderId
   })()

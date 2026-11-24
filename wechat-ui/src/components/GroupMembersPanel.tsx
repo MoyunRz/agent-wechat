@@ -332,7 +332,7 @@ export default function GroupMembersPanel({
             <Icon name="chevron-left" size={18} />
           </button>
           <div className="members-title">
-            <strong id="members-dialog-title" tabIndex={-1}>{t('群成员')}</strong>
+            <strong id="members-dialog-title" tabIndex={-1}>{t('群成员', undefined, 'members')}</strong>
             <span>{groupName}</span>
           </div>
           <button type="button" className="members-close" title={t('关闭')} aria-label={t('关闭')} onClick={onClose}>

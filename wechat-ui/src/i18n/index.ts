@@ -95,11 +95,14 @@ export type TranslationVars = Record<string, string | number>
 
 /**
  * Translate a Chinese source string. `vars` fills `{name}` placeholders after
- * the catalogue lookup, so translations can reorder them.
+ * the catalogue lookup, so translations can reorder them. `context` selects a
+ * variant of the same source string (`source#context`) when one catalogue
+ * entry cannot serve every grammatical form.
  */
-export function t(source: string, vars?: TranslationVars): string {
+export function t(source: string, vars?: TranslationVars, context?: string): string {
   const dictionary = dictionaries[currentLocale]
-  const template = dictionary?.[source] ?? source
+  const contextual = context ? dictionary?.[`${source}#${context}`] : undefined
+  const template = contextual ?? dictionary?.[source] ?? source
   if (!vars)
     return template
   return template.replace(/\{(\w+)\}/g, (match, name: string) => {

@@ -4,7 +4,7 @@
   "重新连接后可查看。": "Reconnect to view members.",
   "无法查看该群成员": "Cannot view this group's members",
   "当前账号没有群成员读取权限。": "This account does not have permission to read group members.",
-  "群成员": "Group members",
+  "群成员#members": "Group members",
   "返回会话详情": "Back to conversation details",
   "搜索群成员": "Search group members",
   "清空搜索": "Clear search",
