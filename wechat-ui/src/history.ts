@@ -91,6 +91,28 @@ export function historyBodyText(parsed: HistoryBody): string {
   return parsed.lines.join('\n')
 }
 
+/**
+ * Titles an unexpanded 40 stub can carry instead of the real chat name: the
+ * English client-upgrade notice or the localized link placeholder. Neither
+ * describes the forwarded record, so the card shows its generic title.
+ */
+const HISTORY_TITLE_PLACEHOLDERS = new Set([
+  'Upgrade Client',
+  '当前微信版本不支持展示该内容，请升级至最新版本。',
+])
+
+/**
+ * The title a forwarded-history card shows. Parsing still returns the title the
+ * server sent; only the display falls back to the generic name when that title
+ * is an upgrade notice or empty.
+ */
+export function historyCardTitle(title: string, fallback: string): string {
+  const trimmed = title.trim()
+  if (!trimmed || HISTORY_TITLE_PLACEHOLDERS.has(trimmed))
+    return fallback
+  return trimmed
+}
+
 /** A viewer opens only when the server-provided body has readable text. */
 export function canOpenHistoryViewer(parsed: Pick<HistoryBody, 'readable'>): boolean {
   return parsed.readable

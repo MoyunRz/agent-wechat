@@ -11,6 +11,7 @@ import { formatClock, isOwnMessage, messageText, messageTypeLabel, threadName } 
 import {
   clampHistoryQuote,
   historyBodyText,
+  historyCardTitle,
   parseChannelsQuote,
   parseHistoryBody,
   parseHistoryQuote,
@@ -957,7 +958,7 @@ export default function MessageBubble({
                     <div className="history-card">
                       <div className="history-card-head">
                         <span className="history-card-icon"><Icon name="file" size={15} /></span>
-                        <span className="history-card-title">{history.title || t('群聊的聊天记录')}</span>
+                        <span className="history-card-title">{historyCardTitle(history.title, t('群聊的聊天记录'))}</span>
                       </div>
                       {history.preview
                         ? <p className="history-card-preview">{history.preview}</p>

@@ -4,6 +4,7 @@ import {
   canOpenHistoryViewer,
   clampHistoryQuote,
   historyBodyText,
+  historyCardTitle,
   parseChannelsQuote,
   parseHistoryBody,
   parseHistoryQuote,
@@ -86,6 +87,16 @@ describe('parseHistoryBody', () => {
     expect(parsed.marker).toBe(true)
     expect(parsed.readable).toBe(false)
     expect(canOpenHistoryViewer(parsed)).toBe(false)
+  })
+})
+
+describe('historyCardTitle', () => {
+  it('replaces an upgrade-notice stub title with the generic card title and keeps real titles', () => {
+    const fallback = 'Group chat history'
+    expect(historyCardTitle('Upgrade Client', fallback)).toBe(fallback)
+    expect(historyCardTitle('当前微信版本不支持展示该内容，请升级至最新版本。', fallback)).toBe(fallback)
+    expect(historyCardTitle('', fallback)).toBe(fallback)
+    expect(historyCardTitle('周末山路计划', fallback)).toBe('周末山路计划')
   })
 })
 
