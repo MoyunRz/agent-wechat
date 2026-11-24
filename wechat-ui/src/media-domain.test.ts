@@ -359,6 +359,12 @@ describe('V10 shared media failure reasons', () => {
     expect(classifyMediaReason({ reason: 'media_expired', status: 403 })?.key).toBe('permission')
   })
 
+  it('treats an explicit expired state as expired without a reason', () => {
+    expect(classifyMediaReason({ state: 'expired', reason: null })?.key).toBe('expired')
+    expect(classifyMediaReason({ state: 'expired', status: 404 })?.key).toBe('missing')
+    expect(classifyMediaReason({ state: 'expired', status: 403 })?.key).toBe('permission')
+  })
+
   it('offers an action only when retryable is true', () => {
     expect(classifyMediaReason({ reason: 'network_error', retryable: true })?.action).toBe('retry')
     expect(classifyMediaReason({ reason: 'network_error', retryable: false })?.action).toBeNull()

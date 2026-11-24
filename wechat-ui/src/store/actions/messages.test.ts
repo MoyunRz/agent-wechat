@@ -8,6 +8,7 @@ import type {
   GroupMember,
   LocalMessage,
   MediaAsset,
+  MediaJob,
   Message,
   MentionOption,
   Thread,
@@ -21,6 +22,7 @@ import {
   groupMemberCursors,
   groupMembersCache,
   localMediaUrls,
+  mediaTransferRequested,
   recentMessages,
   registerComposerHandle,
   registerMessageListHandle,
@@ -63,7 +65,15 @@ import {
   threadSearchSnippet,
   toggleThreadSearch,
 } from './messages'
-import { isMediaMessage, mediaErrorText, resolveMediaState, revokeUrl, setMessageMedia } from './media'
+import {
+  isMediaMessage,
+  loadMediaForMessages,
+  lookupMediaBatch,
+  mediaErrorText,
+  resolveMediaState,
+  revokeUrl,
+  setMessageMedia,
+} from './media'
 
 const DIRECTORY_CACHE_KEY = 'vane.wechat.directory-cache'
 const READ_CURSOR_KEY = 'vane.wechat.read-cursor'
@@ -928,6 +938,86 @@ describe('media helpers', () => {
     expect(resolveMediaState(assets('unsupported', 'expired'))).toBe('expired')
     expect(resolveMediaState(assets('pending', 'expired'))).toBe('pending')
     expect(resolveMediaState(assets('available', 'pending'))).toBe('available')
+  })
+
+  describe('Channels covers', () => {
+    const channelsMessage = message({
+      id: 'channels-1',
+      type: 49,
+      appMessageType: 51,
+      link: { title: 'A video', description: null, url: null, sourceName: null, durationSeconds: 84 },
+    })
+
+    function mediaJob(): MediaJob {
+      return {
+        id: 'job-1',
+        accountId: 'account-1',
+        kind: 'video',
+        state: 'queued',
+        phase: 'queued',
+        reason: null,
+        serverMessageId: null,
+        sourceId: null,
+        threadId: null,
+      }
+    }
+
+    it('requests only the cover of a Channels video during automatic loading', async () => {
+      setSession({ account: account() })
+      const lookup = vi.spyOn(wechatApi, 'lookupMedia').mockResolvedValue([
+        {
+          messageId: 'channels-1',
+          assets: [
+            { id: 'video-1', kind: 'video', variant: 'normal', state: 'pending' },
+            { id: 'cover-1', kind: 'image', variant: 'thumbnail', state: 'pending' },
+          ],
+        },
+      ])
+      const transfer = vi.spyOn(wechatApi, 'requestMediaTransfer').mockResolvedValue(mediaJob())
+
+      await loadMediaForMessages([channelsMessage])
+
+      expect(lookup).toHaveBeenCalledWith('account-1', ['channels-1'])
+      expect(transfer).toHaveBeenCalledTimes(1)
+      expect(transfer).toHaveBeenCalledWith('account-1', 'channels-1', 'thumbnail')
+      expect(getState().messages.mediaByMessage['channels-1']?.state).toBe('pending')
+    })
+
+    it('requests the cover with best quality when there is no video asset', async () => {
+      setSession({ account: account() })
+      vi.spyOn(wechatApi, 'lookupMedia').mockResolvedValue([
+        {
+          messageId: 'channels-1',
+          assets: [{ id: 'cover-1', kind: 'image', variant: 'thumbnail', state: 'pending' }],
+        },
+      ])
+      const transfer = vi.spyOn(wechatApi, 'requestMediaTransfer').mockResolvedValue(mediaJob())
+
+      await loadMediaForMessages([channelsMessage])
+
+      expect(transfer).toHaveBeenCalledTimes(1)
+      expect(transfer).toHaveBeenCalledWith('account-1', 'channels-1', 'best')
+    })
+
+    it('leaves Channels messages eligible for later automatic lookups', async () => {
+      setSession({ account: account() })
+      vi.spyOn(wechatApi, 'lookupMedia').mockResolvedValue([
+        {
+          messageId: 'channels-1',
+          assets: [{ id: 'cover-1', kind: 'image', variant: 'thumbnail', state: 'pending' }],
+        },
+      ])
+      const transfer = vi.spyOn(wechatApi, 'requestMediaTransfer').mockResolvedValue(mediaJob())
+
+      await loadMediaForMessages([channelsMessage])
+      expect(transfer).toHaveBeenCalledTimes(1)
+
+      // Only manually retried messages are held back, never Channels messages.
+      mediaTransferRequested.clear()
+      await lookupMediaBatch('account-1', ['channels-1'])
+      expect(transfer).toHaveBeenCalledTimes(2)
+      expect(transfer).toHaveBeenLastCalledWith('account-1', 'channels-1', 'best')
+    })
   })
 
   it('normalizes lookup errors', () => {

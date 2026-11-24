@@ -22,7 +22,7 @@ import {
 import { getState, setMessages } from '../state'
 import { selectConnectionState } from './session'
 
-// Channels and manually retried assets must not start transfers during polling.
+// Manually retried assets must not start transfers during polling.
 const manualTransferOnly = new Set<string>()
 
 // Batch sizing lives with the other module constants; re-exported here because
@@ -246,8 +246,6 @@ export async function loadMediaForMessages(items: LocalMessage[]): Promise<void>
   const seen = new Set<string>()
   const known = getState().messages.mediaByMessage
   for (const item of items) {
-    if (isChannelsMessage(item))
-      manualTransferOnly.add(item.id)
     if (!isMediaMessage(item) || seen.has(item.id))
       continue
     if (known[item.id] || mediaInFlight.has(item.id))

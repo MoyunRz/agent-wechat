@@ -143,7 +143,7 @@ export function classifyMediaReason(input: MediaReasonInput): MediaReasonInfo | 
   if (PERMISSION_REASONS.has(reason))
     return reasonInfo('permission', retryable)
 
-  if (reason === 'media_expired' || (state === 'expired' && Boolean(reason)))
+  if (reason === 'media_expired' || state === 'expired')
     return reasonInfo('expired', retryable)
 
   if (state === 'unsupported' || reason.startsWith('unsupported') || reason.includes('unsupported_media'))

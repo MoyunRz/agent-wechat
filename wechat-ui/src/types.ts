@@ -170,9 +170,9 @@ export type MediaJob = {
   threadId: string | null
   /** Whether a failed download can be started again. */
   retryable?: boolean | null
-  /** Bytes transferred so far. */
-  totalBytes?: number | null
   /** Total bytes, when the daemon knows them. Null means progress is unknown. */
+  totalBytes?: number | null
+  /** Bytes transferred so far. */
   completedBytes?: number | null
   /** How many times the job has been started. */
   attempts?: number | null
