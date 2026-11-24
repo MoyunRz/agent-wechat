@@ -4,11 +4,19 @@
 // cards, group sender labels, send state and the media placeholder states.
 
 import { Fragment, useEffect, useRef, useState } from 'react'
-import { wechatApi } from '../api'
+import { WechatApiError, wechatApi } from '../api'
 import { splitEmoticonSegments } from '../emoticons'
 import { formatClock, isOwnMessage, messageText, messageTypeLabel, threadName } from '../format'
 import { useT } from '../i18n/useT'
+import {
+  classifyMediaReason,
+  isChannelsMessage,
+  type MediaReasonInfo,
+  type VideoTaskController,
+} from '../media-domain'
+import { openVideoTask } from '../media-tasks'
 import { isTerminalOperation, operationOutcomeMessage } from '../operations'
+import { openMediaViewer, retryMessageMedia } from '../store/actions'
 import type {
   AccountSummary,
   LinkCard,
@@ -17,8 +25,10 @@ import type {
   MessageMedia,
   Thread,
 } from '../types'
+import ChannelsCard from './ChannelsCard'
 import Icon from './Icon'
 import LoadingDots from './LoadingDots'
+import MediaFailure from './MediaFailure'
 import ThreadAvatar from './ThreadAvatar'
 import VoiceBubble from './VoiceBubble'
 import '../styles/components/messages.css'
@@ -40,6 +50,8 @@ export type MessageBubbleProps = {
   account: AccountSummary
   media?: MessageMedia | null
   groupPosition?: GroupPosition
+  /** Connection is online; offline media cards offer no network action. */
+  online?: boolean
   /** Flash class applied by the list after a jump to this message. */
   className?: string
   /** Target of the list's jump-to-message lookup (the Vue fallthrough attribute). */
@@ -91,16 +103,6 @@ function pickAsset(assets: MediaAsset[], kind: MediaRenderKind): MediaAsset | nu
   return generic[0] ?? null
 }
 
-function isTerminalJobState(state: string | undefined): boolean {
-  return state === 'available'
-    || state === 'accepted'
-    || state === 'needs_review'
-    || state === 'cancelled'
-    || state === 'expired'
-    || state === 'unsupported'
-    || state === 'failed'
-}
-
 function sizeLabel(bytes: number): string {
   if (bytes >= 1024 * 1024)
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -119,6 +121,7 @@ export default function MessageBubble({
   account,
   media = null,
   groupPosition = 'single',
+  online = true,
   className,
   dataMid,
   onReply,
@@ -219,7 +222,7 @@ export default function MessageBubble({
 
   const linkCard = (() => {
     const link = message.link
-    if (!link)
+    if (!link || isChannelsMessage(message))
       return null
     const title = link.title?.trim() ?? ''
     const description = link.description?.trim() ?? ''
@@ -308,9 +311,41 @@ export default function MessageBubble({
       : null
   })()
 
+  const channels = isChannelsMessage(message)
+  const [mediaReadFailure, setMediaReadFailure] = useState<Partial<Record<MediaRenderKind, MediaReasonInfo | null>>>({})
+
+  /**
+   * Structured failure of the copy this bubble renders. A matching available
+   * asset always wins so valid cached bytes never show a failure card.
+   */
+  function failureFor(renderKind: MediaRenderKind): MediaReasonInfo | null {
+    const matching = mediaAssets.filter(asset => assetMatches(asset, renderKind))
+    if (pickAsset(mediaAssets, renderKind))
+      return mediaReadFailure[renderKind] ?? null
+    if (!online && message.type !== 47)
+      return { key: 'retry', title: '暂无法获取媒体', hint: '账号离线。', action: null }
+    const asset = matching.find(asset => Boolean(asset.reason)
+      || asset.state === 'expired'
+      || asset.state === 'unsupported'
+      || asset.state === 'failed') ?? null
+    const reason = media?.error ?? asset?.reason ?? null
+    const state = asset?.state ?? media?.state ?? null
+    const status = media?.errorStatus ?? null
+    if (!reason && status === null && state !== 'unsupported' && state !== 'expired' && state !== 'failed')
+      return null
+    return classifyMediaReason({ reason, status, state, retryable: asset?.retryable })
+  }
+
+  const imageFailure = mediaKind === 'image' ? failureFor('image') : null
+  const videoFailure = mediaKind === 'video' ? failureFor('video') : null
+  const fileFailure = mediaKind === 'file' ? failureFor('file') : null
+
   const ownedObjectUrls = useRef<Set<string>>(new Set())
   const mediaLoadSeq = useRef(0)
   const videoPlaySeq = useRef(0)
+  const videoControllerRef = useRef<VideoTaskController | null>(null)
+  const failureTitleRef = useRef<HTMLElement | null>(null)
+  const rowRef = useRef<HTMLDivElement | null>(null)
   const slotsRef = useRef<Record<MediaSlot, string | null>>({
     image: null,
     voice: null,
@@ -319,7 +354,31 @@ export default function MessageBubble({
     video: null,
   })
   const [slots, setSlots] = useState<Record<MediaSlot, string | null>>(slotsRef.current)
-  const [videoPlayState, setVideoPlayState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle')
+  const [videoPlayState, setVideoPlayState] = useState<'idle' | 'loading' | 'ready' | 'failed' | 'waiting'>('idle')
+  const [mediaRetrying, setMediaRetrying] = useState(false)
+  const [mediaRetryFocus, setMediaRetryFocus] = useState(false)
+
+  useEffect(() => {
+    if (!mediaRetryFocus)
+      return
+    const target = rowRef.current?.querySelector<HTMLElement>('.media-failure-action:not(:disabled)')
+      ?? failureTitleRef.current ?? rowRef.current
+    target?.focus({ preventScroll: true })
+    setMediaRetryFocus(false)
+  }, [mediaRetryFocus])
+
+  async function retryMedia(quality?: 'normal' | 'best'): Promise<void> {
+    if (mediaRetrying)
+      return
+    setMediaRetrying(true)
+    try {
+      await retryMessageMedia(account.id, message.id, quality)
+    }
+    finally {
+      setMediaRetrying(false)
+      setMediaRetryFocus(true)
+    }
+  }
 
   /**
    * Blob URLs this component created itself are revoked when replaced or
@@ -358,9 +417,17 @@ export default function MessageBubble({
       }
       setSlotUrl(slot, url, !cached)
     }
-    catch {
-      if (seq === mediaLoadSeq.current)
-        setSlotUrl(slot, null, false)
+    catch (error) {
+      if (seq !== mediaLoadSeq.current)
+        return
+      setSlotUrl(slot, null, false)
+      if (slot === 'image' || slot === 'video' || slot === 'file') {
+        const failure = error instanceof WechatApiError
+          ? classifyMediaReason({ reason: error.code, status: error.status })
+          : null
+        if (failure)
+          setMediaReadFailure(previous => ({ ...previous, [slot]: failure }))
+      }
     }
   }
 
@@ -372,6 +439,7 @@ export default function MessageBubble({
 
   useEffect(() => {
     const seq = ++mediaLoadSeq.current
+    setMediaReadFailure({})
     void loadMediaObjectUrl('image', imageContentUrl, seq)
     void loadMediaObjectUrl('voice', voiceContentUrl, seq)
     void loadMediaObjectUrl('file', fileContentUrl, seq)
@@ -384,6 +452,9 @@ export default function MessageBubble({
   useEffect(() => () => {
     mediaLoadSeq.current += 1
     videoPlaySeq.current += 1
+    // Stop observing an inline video transfer; the daemon job keeps running.
+    videoControllerRef.current?.close()
+    videoControllerRef.current = null
     // Only this component's own blob URLs are released; shared-cache URLs stay
     // valid for the next visit (the cache LRU manages its memory).
     for (const url of ownedObjectUrls.current)
@@ -391,8 +462,7 @@ export default function MessageBubble({
     ownedObjectUrls.current.clear()
   }, [])
 
-  /** Downloads the full video after a click: request a normal transfer, poll the
-   *  job, then fetch the bytes for the player. */
+  /** Plays the full video after a click through the shared normal-quality task. */
   async function playVideo(): Promise<void> {
     if (videoPlayState === 'loading')
       return
@@ -401,18 +471,19 @@ export default function MessageBubble({
     const seq = ++videoPlaySeq.current
     setVideoPlayState('loading')
     try {
-      let contentUrl = videoAsset?.contentUrl?.trim() || null
+      let contentUrl = videoReadyAsset?.contentUrl?.trim() || null
       if (!contentUrl) {
-        const job = await wechatApi.requestMediaTransfer(accountId, messageId, 'normal')
-        const jobId = job.id?.trim()
-        for (let attempt = 0; attempt < 75 && jobId; attempt++) {
-          await sleep(800)
-          if (seq !== videoPlaySeq.current)
-            return
-          const state = await wechatApi.getJob(accountId, jobId)
-          if (isTerminalJobState(state.state))
-            break
+        const controller = openVideoTask(accountId, messageId)
+        videoControllerRef.current = controller
+        const result = await controller.open()
+        if (seq !== videoPlaySeq.current)
+          return
+        if (result.status === 'waiting') {
+          setVideoPlayState('waiting')
+          return
         }
+        if (result.status !== 'ready')
+          throw new Error('video_unavailable')
         const fresh = await wechatApi.lookupMedia(accountId, [messageId])
         const assets = fresh[0]?.assets ?? []
         const normal = assets.find(asset =>
@@ -470,9 +541,9 @@ export default function MessageBubble({
   const mediaStateLabel = (() => {
     switch (media?.state) {
       case 'pending':
-        return t('加载中')
+        return mediaKind === 'voice' || message.type === 47 ? t('加载中') : t('正在获取媒体…')
       case 'expired':
-        return t('已过期')
+        return mediaKind === 'voice' || message.type === 47 ? t('已过期') : ''
       case 'unsupported':
         return t('不支持')
       case 'missing':
@@ -503,8 +574,9 @@ export default function MessageBubble({
       : mediaStateLabel || t('图片暂不可用')
 
   // A pure image message uses the image as the bubble; a quote, link or
-  // location keeps the regular bubble structure.
-  const isImageOnly = isImage && !quotePreview && !linkCard && !locationText
+  // location keeps the regular bubble structure. A failed image uses the
+  // shared bubble failure card plus its timestamps.
+  const isImageOnly = isImage && !imageFailure && !quotePreview && !linkCard && !locationText
 
   // While the media is in flight the placeholder square shows a spinner.
   const isImageLoading = !imageSrc && media?.state === 'pending'
@@ -569,6 +641,8 @@ export default function MessageBubble({
       return false
     if (mediaKind)
       return false
+    if (channels)
+      return false
     if (friendRequestCard)
       return false
     // The link card already shows title/description/address, so the raw body
@@ -623,6 +697,7 @@ export default function MessageBubble({
   const bubbleClassName = [
     'bubble',
     own ? 'own' : '',
+    channels ? 'channels-bubble' : '',
     message.pending ? 'pending' : '',
     message.sendError ? 'error' : '',
     groupedBubble ? 'grouped-bubble' : '',
@@ -640,8 +715,10 @@ export default function MessageBubble({
 
   return (
     <div
+      ref={rowRef}
       className={rowClassName}
       data-mid={dataMid}
+      tabIndex={-1}
     >
       {!own && (
         <ThreadAvatar
@@ -734,89 +811,138 @@ export default function MessageBubble({
                     <div className="local-media server-media">
                       {mediaKind === 'image'
                         ? (
-                          <>
-                            {imageObjectUrl
-                              ? (
-                                <img
-                                  src={imageObjectUrl}
-                                  alt=""
-                                  className="image-content clickable"
-                                  onClick={() => previewImage(imageObjectUrl)}
-                                />
-                              )
-                              : isImageLoading
-                                ? (
-                                  <span className="image-loading-box">
-                                    <LoadingDots />
-                                  </span>
-                                )
-                                : (
-                                  <span className="image-placeholder" title={mediaPlaceholderTitle}>
-                                    <Icon name="image" size={20} />
-                                  </span>
-                                )}
-                          </>
+                          imageFailure
+                            ? (
+                              <MediaFailure
+                                info={imageFailure}
+                                titleRef={failureTitleRef}
+                                retrying={mediaRetrying}
+                                onRetry={() => void retryMedia('best')}
+                              />
+                            )
+                            : (
+                              <>
+                                {imageObjectUrl
+                                  ? (
+                                    <img
+                                      src={imageObjectUrl}
+                                      alt=""
+                                      className="image-content clickable"
+                                      onClick={() => previewImage(imageObjectUrl)}
+                                    />
+                                  )
+                                  : isImageLoading
+                                    ? (
+                                      <span className="image-loading-box" role="status" aria-label={t('正在获取媒体…')}>
+                                        <LoadingDots />
+                                      </span>
+                                    )
+                                    : (
+                                      <span className="image-placeholder" title={mediaPlaceholderTitle}>
+                                        <Icon name="image" size={20} />
+                                      </span>
+                                    )}
+                              </>
+                            )
                         )
                         : mediaKind === 'video'
                           ? (
-                            <>
-                              {videoObjectUrl
-                                ? <video src={videoObjectUrl} controls autoPlay preload="metadata" />
-                                : videoPosterUrl || videoAttachment
-                                  ? (
-                                    <button
-                                      type="button"
-                                      className="video-poster"
-                                      disabled={videoPlayState === 'loading'}
-                                      title={videoPlayState === 'failed' ? t('加载失败，点击重试') : t('点击播放视频')}
-                                      onClick={() => void playVideo()}
-                                    >
-                                      {videoPosterUrl ? <img src={videoPosterUrl} alt="" /> : null}
-                                      <span className="video-poster-mask">
-                                        <Icon name="video" size={20} />
-                                        <span className="video-poster-label">
-                                          {videoPlayState === 'loading'
-                                            ? t('视频加载中…')
-                                            : videoPlayState === 'failed'
-                                              ? t('加载失败，点击重试')
-                                              : t('点击播放视频')}
+                            videoFailure
+                              ? (
+                                <MediaFailure
+                                  info={videoFailure}
+                                  titleRef={failureTitleRef}
+                                  retrying={mediaRetrying}
+                                  onRetry={() => void retryMedia('normal')}
+                                />
+                              )
+                              : (
+                                <>
+                                  {videoObjectUrl
+                                    ? <video src={videoObjectUrl} controls autoPlay preload="metadata" />
+                                    : videoPosterUrl || videoAttachment
+                                      ? (
+                                        <button
+                                          type="button"
+                                          className="video-poster"
+                                          disabled={videoPlayState === 'loading'}
+                                          title={videoPlayState === 'failed' ? t('加载失败，点击重试') : t('点击播放视频')}
+                                          onClick={() => void playVideo()}
+                                        >
+                                          {videoPosterUrl ? <img src={videoPosterUrl} alt="" /> : null}
+                                          <span className="video-poster-mask">
+                                            <Icon name="video" size={20} />
+                                            <span className="video-poster-label">
+                                              {videoPlayState === 'loading'
+                                                ? t('视频加载中…')
+                                                : videoPlayState === 'failed'
+                                                  ? t('加载失败，点击重试')
+                                                  : videoPlayState === 'waiting'
+                                                    ? t('暂未获取，稍后查看')
+                                                    : t('点击播放视频')}
+                                            </span>
+                                          </span>
+                                        </button>
+                                      )
+                                      : (
+                                        <span className="media-placeholder">
+                                          <Icon name="video" size={14} />
+                                          {mediaPlaceholder}
+                                          {mediaStateLabel ? ` · ${mediaStateLabel}` : ''}
                                         </span>
-                                      </span>
-                                    </button>
-                                  )
-                                  : (
-                                    <span className="media-placeholder">
-                                      <Icon name="video" size={14} />
-                                      {mediaPlaceholder}
-                                      {mediaStateLabel ? ` · ${mediaStateLabel}` : ''}
-                                    </span>
-                                  )}
-                            </>
+                                      )}
+                                </>
+                              )
                           )
                           : (
-                            <>
-                              {fileObjectUrl
-                                ? (
-                                  <a className="local-file server-file" href={fileObjectUrl} download={fileName}>
-                                    <span className="local-file-icon"><Icon name="paperclip" size={16} /></span>
-                                    <span className="local-file-meta">
-                                      <span className="local-file-name">{fileName}</span>
-                                      {fileSize > 0
-                                        ? <span className="local-file-size">{sizeLabel(fileSize)}</span>
-                                        : null}
-                                    </span>
-                                  </a>
-                                )
-                                : (
-                                  <span className="media-placeholder">
-                                    <Icon name="paperclip" size={14} />
-                                    {mediaPlaceholder}
-                                    {mediaStateLabel ? ` · ${mediaStateLabel}` : ''}
-                                  </span>
-                                )}
-                            </>
+                            fileFailure
+                              ? (
+                                <MediaFailure
+                                  info={fileFailure}
+                                  titleRef={failureTitleRef}
+                                  retrying={mediaRetrying}
+                                  onRetry={() => void retryMedia('best')}
+                                />
+                              )
+                              : (
+                                <>
+                                  {fileObjectUrl
+                                    ? (
+                                      <a className="local-file server-file" href={fileObjectUrl} download={fileName}>
+                                        <span className="local-file-icon"><Icon name="paperclip" size={16} /></span>
+                                        <span className="local-file-meta">
+                                          <span className="local-file-name">{fileName}</span>
+                                          {fileSize > 0
+                                            ? <span className="local-file-size">{sizeLabel(fileSize)}</span>
+                                            : null}
+                                        </span>
+                                      </a>
+                                    )
+                                    : (
+                                      <span className="media-placeholder">
+                                        <Icon name="paperclip" size={14} />
+                                        {mediaPlaceholder}
+                                        {mediaStateLabel ? ` · ${mediaStateLabel}` : ''}
+                                      </span>
+                                    )}
+                                </>
+                              )
                           )}
                     </div>
+                  )
+                  : null}
+
+                {channels
+                  ? (
+                    <ChannelsCard
+                      message={message}
+                      media={media}
+                      online={online}
+                      onOpenVideo={(trigger) => openMediaViewer({ messageId: message.id, kind: 'video', trigger })}
+                      onOpenCover={trigger => openMediaViewer({ messageId: message.id, kind: 'cover', trigger })}
+                      onRetryLookup={() => void retryMedia()}
+                      retrying={mediaRetrying}
+                    />
                   )
                   : null}
 

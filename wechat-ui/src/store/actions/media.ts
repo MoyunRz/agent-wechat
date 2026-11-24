@@ -1,8 +1,10 @@
 // Media assets for messages: lookup, transfer requests, retries and the
 // per-message media state the bubbles render.
 
-import { wechatApi } from '../../api'
+import { WechatApiError, wechatApi } from '../../api'
 import { t } from '../../i18n'
+import { isChannelsMessage } from '../../media-domain'
+import { videoTaskHub } from '../../media-tasks'
 import type { LocalMessage, MediaAsset, MessageMedia } from '../../types'
 import {
   MEDIA_BATCH_DELAY,
@@ -18,6 +20,10 @@ import {
   timers,
 } from '../caches'
 import { getState, setMessages } from '../state'
+import { selectConnectionState } from './session'
+
+// Channels and manually retried assets must not start transfers during polling.
+const manualTransferOnly = new Set<string>()
 
 // Batch sizing lives with the other module constants; re-exported here because
 // this module owns the media loading loop.
@@ -34,7 +40,7 @@ export function isMediaMessage(message: LocalMessage): boolean {
     return false
   if (message.type === 3 || message.type === 34 || message.type === 43 || message.type === 47)
     return true
-  return message.type === 49 && message.appMessageType === 6
+  return (message.type === 49 && message.appMessageType === 6) || isChannelsMessage(message)
 }
 
 /** Collapses the asset states of one message into the state its bubble shows. */
@@ -109,7 +115,7 @@ export function scheduleMediaRetry(): void {
 /** Re-looks up pending media, bounded by the per-message retry budget. */
 export async function retryPendingMedia(): Promise<void> {
   const current = getState().session.account
-  if (!current || flags.disposed)
+  if (!current || flags.disposed || selectConnectionState() !== 'online')
     return
   const ids: string[] = []
   for (const entry of Object.values(getState().messages.mediaByMessage)) {
@@ -138,11 +144,24 @@ export async function retryPendingMedia(): Promise<void> {
     scheduleMediaRetry()
 }
 
+/** Structured lookup error code from a batch item; never a display sentence. */
+export function lookupErrorCode(error: MessageMedia['error'] | { code?: string } | null | undefined): string | null {
+  if (!error)
+    return null
+  if (typeof error === 'string')
+    return error.trim() || null
+  return error.code?.trim() || null
+}
+
 /** Looks up the media state of one batch of messages and updates their bubbles. */
-export async function lookupMediaBatch(accountId: string, messageIds: string[]): Promise<void> {
+export async function lookupMediaBatch(accountId: string, messageIds: string[], allowTransfer = true): Promise<void> {
   const ids = messageIds.filter(id => !mediaInFlight.has(id))
   if (ids.length === 0)
     return
+  if (!allowTransfer) {
+    for (const id of ids)
+      manualTransferOnly.add(id)
+  }
   for (const id of ids)
     mediaInFlight.add(id)
 
@@ -161,14 +180,16 @@ export async function lookupMediaBatch(accountId: string, messageIds: string[]):
         messageId: id,
         assets,
         state,
-        error: mediaErrorText(item?.error),
+        error: item ? lookupErrorCode(item.error) : 'lookup_failed',
+        errorStatus: null,
       })
-      if (state === 'pending') {
+      if (state === 'pending' && item && !item.error) {
         pendingFound = true
         // Videos only download the poster frame automatically; the full file
         // waits until the user presses play.
         const hasVideo = assets.some(asset => (asset.kind ?? '').toLowerCase().includes('video'))
-        void requestTransferOnce(accountId, id, hasVideo ? 'thumbnail' : 'best')
+        if (!manualTransferOnly.has(id) && selectConnectionState() === 'online')
+          void requestTransferOnce(accountId, id, hasVideo ? 'thumbnail' : 'best')
       }
       else {
         mediaRetryCounts.delete(id)
@@ -177,8 +198,25 @@ export async function lookupMediaBatch(accountId: string, messageIds: string[]):
     if (pendingFound)
       scheduleMediaRetry()
   }
-  catch {
-    // A failed lookup never blocks the message list; the next refresh retries.
+  catch (error) {
+    // A failed lookup never blocks the message list. Keep the structured code
+    // so the bubble can show the shared failure card instead of a raw error.
+    if (!flags.disposed && getState().session.account?.id === accountId) {
+      const apiError = error instanceof WechatApiError ? error : null
+      const status = apiError && apiError.status > 0 ? apiError.status : null
+      const code = apiError?.code?.trim()
+        || (status === null ? 'network_error' : '')
+        || (status === 403 ? 'forbidden' : status === 404 ? 'media_asset_not_found' : 'lookup_failed')
+      for (const id of ids) {
+        setMessageMedia({
+          messageId: id,
+          assets: getState().messages.mediaByMessage[id]?.assets.filter(asset => asset.state === 'available') ?? [],
+          state: 'missing',
+          error: code,
+          errorStatus: status,
+        })
+      }
+    }
   }
   finally {
     for (const id of ids)
@@ -186,16 +224,30 @@ export async function lookupMediaBatch(accountId: string, messageIds: string[]):
   }
 }
 
+/** Manually retries one lookup or one explicitly permitted asset transfer. */
+export async function retryMessageMedia(accountId: string, messageId: string, quality?: 'normal' | 'best'): Promise<void> {
+  if (selectConnectionState() !== 'online' || getState().session.account?.id !== accountId)
+    return
+  if (quality) {
+    const key = `${messageId}:${quality}`
+    mediaTransferRequested.delete(key)
+    await requestTransferOnce(accountId, messageId, quality)
+  }
+  await lookupMediaBatch(accountId, [messageId], false)
+}
+
 /** Looks up media for the messages that do not have a state yet, newest first. */
 export async function loadMediaForMessages(items: LocalMessage[]): Promise<void> {
   const current = getState().session.account
-  if (!current || flags.disposed || !current.authenticated)
+  if (!current || flags.disposed || selectConnectionState() !== 'online')
     return
 
   const ids: string[] = []
   const seen = new Set<string>()
   const known = getState().messages.mediaByMessage
   for (const item of items) {
+    if (isChannelsMessage(item))
+      manualTransferOnly.add(item.id)
     if (!isMediaMessage(item) || seen.has(item.id))
       continue
     if (known[item.id] || mediaInFlight.has(item.id))
@@ -217,10 +269,13 @@ export async function loadMediaForMessages(items: LocalMessage[]): Promise<void>
 /** Drops every media state and retry guard (sign-out, unmount). */
 export function clearMessageMedia(): void {
   timers.mediaRetry = clearTimer(timers.mediaRetry)
-  setMessages({ mediaByMessage: {} })
+  setMessages({ mediaByMessage: {}, mediaViewer: null })
   mediaInFlight.clear()
   mediaTransferRequested.clear()
   mediaRetryCounts.clear()
+  manualTransferOnly.clear()
+  // Saved video job IDs belong to the signed-in account; a sign-out drops them.
+  videoTaskHub.reset()
 }
 
 function sleep(ms: number): Promise<void> {

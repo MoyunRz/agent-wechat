@@ -3,6 +3,7 @@ import type {
   Contact,
   LocalMessage,
   LoginAttempt,
+  MediaViewerState,
   MessageMediaMap,
   RailView,
   StagedAttachment,
@@ -87,6 +88,8 @@ export interface MessagesState {
   draft: string
   attachments: StagedAttachment[]
   lightboxSrc: string | null
+  /** Built-in Channels cover/video viewer; null when closed. */
+  mediaViewer: MediaViewerState | null
   groupMembersLoading: boolean
   /** Bumped after a group detail request so mention permission re-renders. */
   groupDetailVersion: number
@@ -175,6 +178,7 @@ export const initialState: AppState = {
     draft: '',
     attachments: [],
     lightboxSrc: null,
+    mediaViewer: null,
     groupMembersLoading: false,
     groupDetailVersion: 0,
   },

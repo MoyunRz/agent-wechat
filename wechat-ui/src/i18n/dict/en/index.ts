@@ -9,6 +9,7 @@ import contactSearch from './contact-search.json'
 import contacts from './contacts.json'
 import desktop from './desktop.json'
 import login from './login.json'
+import media from './media.json'
 import members from './members.json'
 import messages from './messages.json'
 import rail from './rail.json'
@@ -27,6 +28,7 @@ const merged: Record<string, string> = {
   ...login,
   ...members,
   ...messages,
+  ...media,
   ...rail,
   ...settings,
   ...voice,

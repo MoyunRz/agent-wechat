@@ -5,6 +5,7 @@ import { previewText, threadName, threadNoNotify } from '../../format'
 import { t } from '../../i18n'
 import type { IncomingToast, UiState } from '../state'
 import type { ThemeMode, UiTheme } from '../../types'
+import type { MediaViewerState } from '../../types'
 import { TOAST_RECENT_WINDOW_MS, toastDelayTimers, toastTimers } from '../caches'
 import { getState, setMessages, setThreads, setUi } from '../state'
 import { loadThreads, selectThread } from './threads'
@@ -300,6 +301,16 @@ export function setLightboxSrc(lightboxSrc: string | null): void {
 
 export function closeLightbox(): void {
   setMessages({ lightboxSrc: null })
+}
+
+/** Opens the built-in Channels cover/video viewer. */
+export function openMediaViewer(viewer: MediaViewerState): void {
+  setMessages({ mediaViewer: viewer })
+}
+
+/** Closes the built-in media viewer; observing stops on unmount. */
+export function closeMediaViewer(): void {
+  setMessages({ mediaViewer: null })
 }
 
 /** Removes one toast card and its timer. */

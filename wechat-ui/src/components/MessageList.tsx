@@ -13,6 +13,7 @@ import {
   loadOlderMessages,
   registerMessageListHandle,
   selectActiveThread,
+  selectConnectionState,
   setLightboxSrc,
   startReply,
 } from '../store/actions'
@@ -61,6 +62,7 @@ export default function MessageList() {
   const highlightId = useStore(state => state.messages.highlightId)
   const thread = useStore(selectActiveThread)
   const account = useStore(state => state.session.account)
+  const online = useStore(selectConnectionState) === 'online'
 
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   const stickToBottom = useRef(true)
@@ -256,6 +258,7 @@ export default function MessageList() {
                     account={account}
                     media={mediaByMessage[message.id]}
                     groupPosition={groupPosition(index)}
+                    online={online}
                     dataMid={message.id}
                     className={highlightId === message.id ? 'message-flash' : undefined}
                     onReply={() => startReply(message)}

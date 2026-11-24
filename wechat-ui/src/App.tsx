@@ -18,6 +18,7 @@ import type { Contact } from './types'
 import {
   bootstrap,
   closeContactEditor,
+  closeMediaViewer,
   dismissToast,
   goBackToList,
   jumpToLatestMessage,
@@ -70,6 +71,7 @@ import GroupMembersPanel from './components/GroupMembersPanel'
 import Icon from './components/Icon'
 import LoadingDots from './components/LoadingDots'
 import LoginPanel from './components/LoginPanel'
+import MediaViewer from './components/MediaViewer'
 import MessageList from './components/MessageList'
 import ThreadAvatar from './components/ThreadAvatar'
 import ThreadList from './components/ThreadList'
@@ -90,6 +92,7 @@ export default function App() {
   const mobileChatOpen = useStore(selectMobileChatOpen)
   const detailsOpen = useStore(state => state.threads.detailsOpen)
   const membersOpen = useStore(state => state.threads.membersOpen)
+  const mediaViewer = useStore(state => state.messages.mediaViewer)
   const contactDialogOpen = useStore(state => state.threads.contactDialogOpen)
   const contactEditorId = useStore(state => state.ui.contactEditorId)
   const connectionState = useStore(selectConnectionState)
@@ -232,22 +235,53 @@ export default function App() {
     })
   }, [])
 
-  // Escape closes the topmost layer: the member directory first, then details.
+  /**
+   * Closing the viewer stops observing. Focus returns to the control that
+   * actually opened it (play, download or cover); only when that control is
+   * gone does it fall back to the conversation title.
+   */
+  const closeViewer = useCallback((): void => {
+    const opened = getState().messages.mediaViewer
+    closeMediaViewer()
+    window.requestAnimationFrame(() => {
+      if (opened) {
+        const selector = `${opened.messageId}:${opened.trigger}`
+        const trigger = Array.from(document.querySelectorAll<HTMLElement>('[data-media-trigger]'))
+          .find(element => element.dataset.mediaTrigger === selector)
+        if (trigger) {
+          trigger.focus({ preventScroll: true })
+          return
+        }
+        const cover = Array.from(document.querySelectorAll<HTMLElement>('[data-media-trigger]'))
+          .find(element => element.dataset.mediaTrigger === `${opened.messageId}:cover`)
+        if (cover) {
+          cover.focus({ preventScroll: true })
+          return
+        }
+      }
+      document.querySelector<HTMLElement>('.chat-title h2')?.focus({ preventScroll: true })
+    })
+  }, [])
+
+  // Escape closes the topmost layer: the media viewer first, then the member
+  // directory, then details.
   useEffect(() => {
-    if (!detailsOpen && !membersOpen)
+    if (!detailsOpen && !membersOpen && !mediaViewer)
       return undefined
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape')
         return
       event.preventDefault()
-      if (membersOpen)
+      if (mediaViewer)
+        closeViewer()
+      else if (membersOpen)
         closeMembers()
       else
         closeDetails()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [detailsOpen, membersOpen, closeDetails, closeMembers])
+  }, [detailsOpen, membersOpen, mediaViewer, closeDetails, closeMembers, closeViewer])
 
   // A conversation switch or a details close never leaves the directory open.
   useEffect(() => {
@@ -393,7 +427,7 @@ export default function App() {
                         />
                       </button>
                       <div className="chat-title">
-                        <h2>{threadName(activeThread)}</h2>
+                        <h2 tabIndex={-1}>{threadName(activeThread)}</h2>
                         <p>
                           {t(threadKindLabel(activeThread.kind, activeThread.peerId))}
                           {(activeThread.unreadCount ?? 0) > 0 ? ` · ${activeThread.unreadCount} ${t('条未读')}` : ''}
@@ -705,6 +739,8 @@ export default function App() {
               )}
 
               <MessageList />
+
+              {mediaViewer && <MediaViewer onClose={closeViewer} />}
 
               {lightboxSrc && (
                 <div className="lightbox" onClick={() => setLightboxSrc(null)}>

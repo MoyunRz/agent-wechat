@@ -258,6 +258,8 @@ export { scheduleMediaRetry } from './media'
 export { retryPendingMedia } from './media'
 /** Looks up the media state of one batch of messages. */
 export { lookupMediaBatch } from './media'
+/** Manually retries one message's media lookup and transfer guards once. */
+export { retryMessageMedia } from './media'
 /** Looks up media for the messages that do not have a state yet. */
 export { loadMediaForMessages } from './media'
 /** Drops every media state and retry guard. */
@@ -303,6 +305,10 @@ export { closeContactEditor } from './ui'
 export { setLightboxSrc } from './ui'
 /** Closes the image lightbox. */
 export { closeLightbox } from './ui'
+/** Opens the built-in Channels cover/video viewer. */
+export { openMediaViewer } from './ui'
+/** Closes the built-in media viewer; observing stops on unmount. */
+export { closeMediaViewer } from './ui'
 /** Removes one incoming toast card. */
 export { dismissToast } from './ui'
 /** Opens the conversation a toast card points at. */
