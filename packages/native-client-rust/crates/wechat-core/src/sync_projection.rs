@@ -167,8 +167,11 @@ fn identity(value: &str) -> Result<()> {
     }
     Ok(())
 }
+fn is_group_chat_id(peer: &str) -> bool {
+    peer.ends_with("@chatroom") || peer.ends_with("@im.chatroom")
+}
 fn envelope(message: &AddMessage) -> Result<(String, &[u8])> {
-    if message.from.ends_with("@chatroom") && !message.outgoing && message.message_type != 10000 {
+    if is_group_chat_id(&message.from) && !message.outgoing && message.message_type != 10000 {
         let end = message
             .content
             .windows(2)
@@ -177,7 +180,7 @@ fn envelope(message: &AddMessage) -> Result<(String, &[u8])> {
             .context("unsupported_group_sender_envelope")?;
         let sender = std::str::from_utf8(&message.content[..end])?;
         identity(sender)?;
-        if sender.ends_with("@chatroom") {
+        if is_group_chat_id(sender) {
             bail!("invalid_group_sender_envelope")
         }
         Ok((sender.into(), &message.content[end + 2..]))

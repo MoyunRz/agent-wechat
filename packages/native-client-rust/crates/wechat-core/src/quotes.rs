@@ -218,7 +218,7 @@ pub(crate) fn app_message(content: &str) -> Option<AppMessage> {
         sender_id: child(app, "refermsg")
             .and_then(|r| {
                 let from = child(r, "fromusr").and_then(leaf)?;
-                if from.ends_with("@chatroom") {
+                if from.ends_with("@chatroom") || from.ends_with("@im.chatroom") {
                     child(r, "chatusr").and_then(leaf)
                 } else {
                     Some(from)
@@ -366,7 +366,7 @@ pub(crate) fn message_app(msg: &wechat_profile::Message) -> Option<AppMessage> {
     if msg
         .peer
         .as_deref()
-        .is_some_and(|s| s.ends_with("@chatroom"))
+        .is_some_and(|s| s.ends_with("@chatroom") || s.ends_with("@im.chatroom"))
     {
         if let Some(sender) = &msg.sender {
             text = text.strip_prefix(&format!("{sender}:\n")).unwrap_or(text);
@@ -385,7 +385,7 @@ pub(crate) fn forwarded_body(msg: &wechat_profile::Message) -> Option<String> {
     let content = if msg
         .peer
         .as_deref()
-        .is_some_and(|s| s.ends_with("@chatroom"))
+        .is_some_and(|s| s.ends_with("@chatroom") || s.ends_with("@im.chatroom"))
     {
         msg.sender
             .as_ref()
@@ -412,6 +412,11 @@ mod tests {
         for (from, member, expected_sender) in [
             (
                 "room@chatroom",
+                "<chatusr>123456@openim</chatusr>",
+                "123456@openim",
+            ),
+            (
+                "wecom_room@im.chatroom",
                 "<chatusr>123456@openim</chatusr>",
                 "123456@openim",
             ),
