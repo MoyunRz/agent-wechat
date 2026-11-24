@@ -590,8 +590,9 @@ pub fn aged_runtime(key: &str) -> RuntimeRetention {
         "friend-attention-stage:projected:",
     ];
     // Once-only event receipts for one message, command, operation or minute.
-    const EVENT: [&str; 29] = [
+    const EVENT: [&str; 30] = [
         "message:",
+        "message-expanded:",
         "remote-thread-read:",
         "control-observed:",
         "control-no-local-effect:",
@@ -1984,6 +1985,7 @@ mod tests {
             ("contact-fields:legacy-mute", Keep),
             ("contact-pinning:r:u", Keep),
             ("event:message:id", Remove(RECEIPT_DAYS)),
+            ("event:message-expanded:id", Remove(RECEIPT_DAYS)),
             ("event:blocked-v2:b", Remove(RECEIPT_DAYS)),
             ("event:profile-recovery-pending", Keep),
             ("event:profile-wal-conversion:x", Keep),

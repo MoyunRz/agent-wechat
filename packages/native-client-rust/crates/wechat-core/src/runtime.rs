@@ -26,6 +26,8 @@ mod sync_projection;
 pub use metadata::MetadataAction;
 #[path = "actions.rs"]
 mod actions;
+#[path = "big_xml.rs"]
+pub(crate) mod big_xml;
 #[path = "bootstrap.rs"]
 mod bootstrap;
 #[path = "identity.rs"]
@@ -501,6 +503,7 @@ impl Core {
             let _ = core.repair_group_mutations(&account.id);
             let _ = core.repair_contact_mutations(&account.id);
             let _ = core.refresh_incoming_groups(&account.id, false);
+            let _ = core.refresh_big_xml(&account.id, false);
         }
         Ok(core)
     }
@@ -1842,7 +1845,22 @@ impl Core {
             )?;
 
             core.bind_call_authorization(&account, &state)?;
-            core.commit_sync_batch(&account, batch, "shortlink", "manual_or_fallback")
+            let result =
+                core.commit_sync_batch(&account, batch, "shortlink", "manual_or_fallback")?;
+            match core.refresh_big_xml_with_permit(
+                &account,
+                true,
+                Some(&mut permit),
+                Some(&fence),
+                desired.as_deref(),
+            ) {
+                Ok(_) => {}
+                Err(error) if session_auth::authentication_required(&error) => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+            Ok(result)
         })
         .await
     }
@@ -2543,6 +2561,7 @@ impl Core {
         self.repair_group_mutations(account)?;
         self.repair_contact_mutations(account)?;
         self.refresh_incoming_groups(account, false)?;
+        self.refresh_big_xml(account, false)?;
         if self.store.pending_sync(account)?.is_empty() {
             self.store.retry_blocked(account)?;
         }
@@ -2928,6 +2947,17 @@ impl Core {
                 }
                 core.refresh_contact_remarks(&account, true)?;
                 if core.store.pending_sync_count(&account)? == 0 {
+                    let _ = core.publish_profile_checkpoint(&account);
+                }
+                if core.refresh_big_xml_with_permit(
+                    &account,
+                    true,
+                    Some(&mut permit),
+                    Some(&fence),
+                    Some(b"connected"),
+                )? > 0
+                    && core.store.pending_sync_count(&account)? == 0
+                {
                     let _ = core.publish_profile_checkpoint(&account);
                 }
                 let expected = core

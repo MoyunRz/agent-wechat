@@ -167,6 +167,17 @@ impl Core {
                     let beat = permit
                         .transfer(&core, &owned, || connection.heartbeat(&mut state, &cursor))?;
                     core.save_push_state(&owned, &state, &expected, &active)?;
+                    if core.refresh_big_xml_with_permit(
+                        &owned,
+                        true,
+                        Some(&mut permit),
+                        Some(&active),
+                        Some(b"connected"),
+                    )? > 0
+                        && core.store.pending_sync_count(&owned)? == 0
+                    {
+                        core.publish_profile_checkpoint(&owned)?;
+                    }
                     Ok((connection, beat))
                 })
                 .await?;
@@ -230,6 +241,17 @@ impl Core {
                 core.save_push_state(&owned, &state, &expected, &active)?;
                 let continuation = batch.continuation;
                 core.commit_sync_batch(&owned, batch, "longlink", &trigger)?;
+                if core.refresh_big_xml_with_permit(
+                    &owned,
+                    true,
+                    Some(&mut permit),
+                    Some(&active),
+                    Some(b"connected"),
+                )? > 0
+                    && core.store.pending_sync_count(&owned)? == 0
+                {
+                    core.publish_profile_checkpoint(&owned)?;
+                }
                 Ok((connection, continuation))
             })
             .await?;
