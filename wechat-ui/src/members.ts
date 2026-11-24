@@ -108,6 +108,70 @@ export function isSelfMember(member: GroupMember, ownUsername: string | null | u
   return member.username === own || member.id === own
 }
 
+/** Key used by the contact directory cache (`username || id`). */
+export function memberSavedKey(member: GroupMember): string {
+  return member.username || member.id || ''
+}
+
+export type MemberRowAction = 'profile' | 'mention' | 'static'
+
+export type MemberRowFlags = {
+  self: boolean
+  /** Online and allowed to send; controls only the standalone @ button. */
+  sendAllowed: boolean
+  /** The member is in the saved contact directory. */
+  saved: boolean
+}
+
+/**
+ * What the row itself offers. A saved contact opens its profile card; the row
+ * never inserts a mention. `mention` means the row stays static and only
+ * carries the independent @ button; `static` means it has no action at all.
+ */
+export function memberRowAction(flags: MemberRowFlags): MemberRowAction {
+  if (flags.self)
+    return 'static'
+  if (flags.saved)
+    return 'profile'
+  if (flags.sendAllowed)
+    return 'mention'
+  return 'static'
+}
+
+/** The standalone @ button: never for the signed-in member or without send. */
+export function memberRowShowsMention(flags: MemberRowFlags): boolean {
+  return !flags.self && flags.sendAllowed
+}
+
+export type MentionEntry = {
+  option: MentionOption
+  member: GroupMember | null
+}
+
+/**
+ * Mention picker rows: @所有人 only without a query and only when permitted,
+ * then the merged cache/server members. The signed-in member never appears.
+ */
+export function buildMentionEntries(
+  members: GroupMember[],
+  query: string,
+  all: MentionOption | null,
+  ownUsername: string | null,
+): MentionEntry[] {
+  const entries: MentionEntry[] = []
+  if (!query.trim() && all)
+    entries.push({ option: all, member: null })
+  for (const member of members) {
+    if (!member?.id || isSelfMember(member, ownUsername))
+      continue
+    entries.push({
+      option: { id: member.id, label: memberMentionLabel(member) },
+      member,
+    })
+  }
+  return entries
+}
+
 /** Appends unseen members by id, keeping the existing order. */
 export function mergeMembers(existing: GroupMember[], incoming: GroupMember[]): GroupMember[] {
   const merged = existing.slice()

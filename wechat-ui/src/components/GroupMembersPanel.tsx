@@ -8,6 +8,9 @@ import {
   isSelfMember,
   memberMentionLabel,
   memberName,
+  memberRowAction,
+  memberRowShowsMention,
+  memberSavedKey,
   memberSecondaryIdentity,
   MemberDirectoryController,
   type MemberDirectoryState,
@@ -17,8 +20,10 @@ import {
   insertComposerMention,
   loadGroupMemberPage,
   markMembersReadDenied,
+  openContactEditor,
   selectGroupMemberSeed,
 } from '../store/actions'
+import { useStore } from '../store/hooks'
 import type { GroupMember, MentionOption } from '../types'
 import Icon from './Icon'
 import ThreadAvatar from './ThreadAvatar'
@@ -37,25 +42,34 @@ type GroupMembersPanelProps = {
   onInserted: () => void
 }
 
-/** One directory row; only sendable accounts get the inline mention action. */
+/**
+ * One directory row. A saved contact opens its profile card; the standalone @
+ * button inserts a mention and never sends. Unsaved members are static.
+ */
 function MemberRow({
   accountId,
   member,
   self,
-  canMention,
+  saved,
+  sendAllowed,
+  onProfile,
   onMention,
 }: {
   accountId: string
   member: GroupMember
   self: boolean
-  canMention: boolean
+  saved: boolean
+  sendAllowed: boolean
+  onProfile: (contactId: string) => void
   onMention: (option: MentionOption) => void
 }) {
   const t = useT()
   const name = memberName(member) || member.username
   const secondary = memberSecondaryIdentity(member, name)
   const label = memberMentionLabel(member)
-  const content = (
+  const action = memberRowAction({ self, sendAllowed, saved })
+  const showMention = memberRowShowsMention({ self, sendAllowed, saved })
+  const identity = (
     <>
       <ThreadAvatar
         accountId={accountId}
@@ -71,21 +85,37 @@ function MemberRow({
         </span>
         {secondary ? <span className="member-secondary">{secondary}</span> : null}
       </span>
-      {canMention && !self ? <span className="member-action" aria-hidden="true">@</span> : null}
     </>
   )
-  if (!canMention || self) {
-    return <div className="member-row is-static">{content}</div>
-  }
   return (
-    <button
-      type="button"
-      className="member-row"
-      aria-label={t('提及 {name}', { name })}
-      onClick={() => onMention({ id: member.id, label })}
-    >
-      {content}
-    </button>
+    <div className={action === 'profile' ? 'member-row has-profile' : 'member-row is-static'}>
+      {action === 'profile'
+        ? (
+          <button
+            type="button"
+            className="member-main"
+            title={t('联系人资料')}
+            aria-label={t('联系人资料')}
+            onClick={() => onProfile(memberSavedKey(member))}
+          >
+            {identity}
+          </button>
+        )
+        : <div className="member-main">{identity}</div>}
+      {showMention
+        ? (
+          <button
+            type="button"
+            className="member-action"
+            title={t('提及 {name}', { name })}
+            aria-label={t('提及 {name}', { name })}
+            onClick={() => onMention({ id: member.id, label })}
+          >
+            @
+          </button>
+        )
+        : null}
+    </div>
   )
 }
 
@@ -149,6 +179,7 @@ export default function GroupMembersPanel({
   onInserted,
 }: GroupMembersPanelProps) {
   const t = useT()
+  const friendNames = useStore(state => state.threads.friendNames)
   const [state, setState] = useState<MemberDirectoryState | null>(null)
   const setStateRef = useRef<(next: MemberDirectoryState) => void>(() => undefined)
   const [controller] = useState(() => new MemberDirectoryController({
@@ -211,6 +242,11 @@ export default function GroupMembersPanel({
   function handleMention(option: MentionOption): void {
     insertComposerMention(option)
     onInserted()
+  }
+
+  function handleProfile(contactId: string): void {
+    if (contactId)
+      openContactEditor(contactId)
   }
 
   const query = view.query
@@ -382,16 +418,21 @@ export default function GroupMembersPanel({
                         <span>{t('已加载 {n} 位成员', { n: items.length })}</span>
                       </p>
                       <div className="members-list">
-                        {items.map(member => (
-                          <MemberRow
-                            key={member.id}
-                            accountId={accountId}
-                            member={member}
-                            self={isSelfMember(member, ownUsername)}
-                            canMention={canMention}
-                            onMention={handleMention}
-                          />
-                        ))}
+                        {items.map((member) => {
+                          const self = isSelfMember(member, ownUsername)
+                          return (
+                            <MemberRow
+                              key={member.id}
+                              accountId={accountId}
+                              member={member}
+                              self={self}
+                              saved={!self && friendNames.has(memberSavedKey(member))}
+                              sendAllowed={canMention}
+                              onProfile={handleProfile}
+                              onMention={handleMention}
+                            />
+                          )
+                        })}
                       </div>
                       {view.pageError
                         ? (

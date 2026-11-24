@@ -208,10 +208,6 @@
   background: var(--panel-hover);
 }
 
-.mention-item.is-static {
-  cursor: default;
-}
-
 .mention-at {
   flex: 0 0 auto;
   color: var(--accent);
@@ -232,16 +228,6 @@
   background: var(--accent-soft);
   color: var(--accent-strong);
   font-size: 10px;
-}
-
-.mention-self {
-  flex: 0 0 auto;
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--panel-hover);
-  color: var(--text-soft);
-  font-size: 10px;
-  font-weight: 600;
 }
 
 .mention-status {

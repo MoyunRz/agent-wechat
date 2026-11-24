@@ -83,7 +83,8 @@
 .members-search-clear:focus-visible,
 .members-retry:focus-visible,
 .members-more:focus-visible,
-.member-row:focus-visible {
+.member-main:focus-visible,
+.member-action:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -176,7 +177,7 @@
 .member-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 4px;
   width: 100%;
   min-height: 48px;
   padding: 6px 8px;
@@ -188,11 +189,26 @@
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 
-button.member-row {
+.member-main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.member-main {
   cursor: pointer;
 }
 
-button.member-row:hover {
+.member-row.has-profile:hover {
   border-color: var(--border-strong);
   background: var(--panel-hover);
 }
@@ -244,19 +260,23 @@ button.member-row:hover {
 }
 
 .member-action {
+  display: grid;
   flex: 0 0 auto;
-  padding: 2px 7px;
-  border-radius: 7px;
+  place-items: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
   color: var(--accent);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
-  opacity: 0;
-  transition: opacity 0.15s ease, background 0.15s ease;
+  cursor: pointer;
+  transition: background 0.15s ease;
 }
 
-button.member-row:hover .member-action,
-button.member-row:focus-visible .member-action {
-  opacity: 1;
+.member-action:hover {
   background: var(--accent-soft);
 }
 
@@ -499,11 +519,6 @@ button.member-row:focus-visible .member-action {
 
   .member-row {
     min-height: 52px;
-  }
-
-  .member-action {
-    opacity: 1;
-    background: var(--accent-soft);
   }
 }
 

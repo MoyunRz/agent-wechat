@@ -9,9 +9,8 @@ import { EMOTICON_LIST } from '../emoticons'
 import { threadName } from '../format'
 import { useT } from '../i18n/useT'
 import {
+  buildMentionEntries,
   insertMentionToken,
-  isSelfMember,
-  memberMentionLabel,
   MemberDirectoryController,
   mentionCaretAfterTrigger,
   shouldSelectMentionOnEnter,
@@ -40,7 +39,7 @@ import {
 } from '../store/actions'
 import { useStore } from '../store/hooks'
 import { registerComposerView } from '../store/viewRefs'
-import type { GroupMember, MentionOption, StagedAttachment } from '../types'
+import type { MentionOption, StagedAttachment } from '../types'
 import Icon from './Icon'
 import LoadingDots from './LoadingDots'
 import type { IconName } from './Icon'
@@ -369,27 +368,16 @@ export default function Composer() {
   useEffect(() => {
     if (!mentionOpen)
       return
-    setMentionActive((current) => {
-      if (mentionEntries.length === 0)
-        return 0
-      if (mentionEntries[current]?.selectable)
-        return current
-      const first = mentionEntries.findIndex(entry => entry.selectable)
-      return first >= 0 ? first : 0
-    })
+    setMentionActive(current => mentionEntries.length === 0
+      ? 0
+      : Math.min(current, mentionEntries.length - 1))
   }, [mentionOpen, mentionState, mentionQuery, canMentionAll, account?.ownUsername])
 
   function moveMentionActive(delta: number): void {
-    if (mentionEntries.length === 0)
+    const count = mentionEntries.length
+    if (count === 0)
       return
-    let index = mentionActive
-    for (let step = 0; step < mentionEntries.length; step++) {
-      index = (index + delta + mentionEntries.length) % mentionEntries.length
-      if (mentionEntries[index]?.selectable) {
-        setMentionActive(index)
-        return
-      }
-    }
+    setMentionActive(current => (current + delta + count) % count)
   }
 
   /** Closing without inserting puts the caret back after the typed '@'. */
@@ -432,7 +420,7 @@ export default function Composer() {
         // Enter only inserts a mention while the picker is open; it never sends.
         event.preventDefault()
         const entry = mentionEntries[mentionActive]
-        if (entry?.selectable)
+        if (entry)
           selectMention(entry.option)
         else
           closeMention()
@@ -698,30 +686,22 @@ export default function Composer() {
                             {mentionEntries.length > 0
                               ? (
                                 <div className="mention-list scrollbar-thin" role="listbox" aria-label={t('可提及的成员')}>
-                                  {mentionEntries.map((entry, index) => entry.self
-                                    ? (
-                                      <div key={entry.option.id} className="mention-item is-static">
-                                        <span className="mention-at">@</span>
-                                        <span className="mention-label">{entry.option.label}</span>
-                                        <span className="mention-self">{t('我')}</span>
-                                      </div>
-                                    )
-                                    : (
-                                      <button
-                                        key={entry.option.id}
-                                        className={index === mentionActive ? 'mention-item active' : 'mention-item'}
-                                        type="button"
-                                        role="option"
-                                        aria-selected={index === mentionActive}
-                                        title={entry.option.all ? t('所有人') : entry.option.label}
-                                        onMouseDown={event => event.preventDefault()}
-                                        onClick={() => selectMention(entry.option)}
-                                      >
-                                        <span className="mention-at">@</span>
-                                        <span className="mention-label">{entry.option.label}</span>
-                                        {entry.option.all ? <span className="mention-tag">{t('全体成员')}</span> : null}
-                                      </button>
-                                    ))}
+                                  {mentionEntries.map((entry, index) => (
+                                    <button
+                                      key={entry.option.id}
+                                      className={index === mentionActive ? 'mention-item active' : 'mention-item'}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={index === mentionActive}
+                                      title={entry.option.all ? t('所有人') : entry.option.label}
+                                      onMouseDown={event => event.preventDefault()}
+                                      onClick={() => selectMention(entry.option)}
+                                    >
+                                      <span className="mention-at">@</span>
+                                      <span className="mention-label">{entry.option.label}</span>
+                                      {entry.option.all ? <span className="mention-tag">{t('全体成员')}</span> : null}
+                                    </button>
+                                  ))}
                                 </div>
                               )
                               : pickerSearching
@@ -853,39 +833,6 @@ export default function Composer() {
       </div>
     </footer>
   )
-}
-
-type MentionEntry = {
-  option: MentionOption
-  member: GroupMember | null
-  self: boolean
-  selectable: boolean
-}
-
-/**
- * Picker rows: @所有人 only without a query and only when permitted, then the
- * merged cache/server members. The signed-in member is shown with a badge but
- * cannot be mentioned.
- */
-function buildMentionEntries(
-  members: GroupMember[],
-  query: string,
-  all: MentionOption | null,
-  ownUsername: string | null,
-): MentionEntry[] {
-  const entries: MentionEntry[] = []
-  if (!query.trim() && all)
-    entries.push({ option: all, member: null, self: false, selectable: true })
-  for (const member of members) {
-    const self = isSelfMember(member, ownUsername)
-    entries.push({
-      option: { id: member.id, label: memberMentionLabel(member) },
-      member,
-      self,
-      selectable: !self,
-    })
-  }
-  return entries
 }
 
 function MentionStatus({

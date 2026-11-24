@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { GroupMember } from './types'
 import {
+  buildMentionEntries,
   classifyMemberError,
   filterMembers,
   insertMentionToken,
@@ -9,6 +10,9 @@ import {
   memberMentionLabel,
   memberName,
   memberRequestKey,
+  memberRowAction,
+  memberRowShowsMention,
+  memberSavedKey,
   memberSecondaryIdentity,
   memberTokenMatches,
   mergeMembers,
@@ -304,6 +308,63 @@ describe('pagination failure', () => {
     expect(classifyMemberError({ status: 404 })).toBe('notFound')
     expect(classifyMemberError({ code: 'not_found' })).toBe('notFound')
     expect(classifyMemberError(new Error('x'))).toBe('error')
+  })
+})
+
+describe('member row actions', () => {
+  it('opens the saved contact profile and keeps an independent mention button', () => {
+    const flags = { self: false, sendAllowed: true, saved: true }
+    expect(memberRowAction(flags)).toBe('profile')
+    expect(memberRowShowsMention(flags)).toBe(true)
+    expect(memberSavedKey(member({ username: 'wxid_alice', id: 'wxid_alice' }))).toBe('wxid_alice')
+  })
+
+  it('still opens the profile when sending is denied, without a mention button', () => {
+    const flags = { self: false, sendAllowed: false, saved: true }
+    expect(memberRowAction(flags)).toBe('profile')
+    expect(memberRowShowsMention(flags)).toBe(false)
+  })
+
+  it('leaves an unsaved member static with only the mention button', () => {
+    const flags = { self: false, sendAllowed: true, saved: false }
+    expect(memberRowAction(flags)).toBe('mention')
+    expect(memberRowShowsMention(flags)).toBe(true)
+  })
+
+  it('gives the signed-in member no profile and no mention action', () => {
+    for (const sendAllowed of [true, false]) {
+      for (const saved of [true, false]) {
+        const flags = { self: true, sendAllowed, saved }
+        expect(memberRowAction(flags)).toBe('static')
+        expect(memberRowShowsMention(flags)).toBe(false)
+      }
+    }
+  })
+})
+
+describe('mention picker entries', () => {
+  const all = { id: 'notify@all', label: '所有人', all: true }
+  const members = [
+    member({ id: 'wxid_me', username: 'wxid_me', displayName: 'Me' }),
+    member({ id: 'wxid_alice', username: 'wxid_alice', displayName: 'Alice' }),
+    member({ id: 'wxid_bob', username: 'wxid_bob', displayName: 'Bob' }),
+  ]
+
+  it('excludes the signed-in member from the candidates', () => {
+    const entries = buildMentionEntries(members, '', all, 'wxid_me')
+    expect(entries.map(entry => entry.option.id)).toEqual(['notify@all', 'wxid_alice', 'wxid_bob'])
+    expect(entries.some(entry => entry.option.label === 'Me')).toBe(false)
+  })
+
+  it('keeps @所有人 first without a query and drops it once a query is typed', () => {
+    expect(buildMentionEntries(members, '   ', all, null)[0]?.option.all).toBe(true)
+    expect(buildMentionEntries(members, 'Ali', all, null).some(entry => entry.option.all)).toBe(false)
+    expect(buildMentionEntries(members, '', null, null).some(entry => entry.option.all)).toBe(false)
+  })
+
+  it('keeps every other member in order', () => {
+    expect(buildMentionEntries(members, '', null, 'wxid_me').map(entry => entry.option.label))
+      .toEqual(['Alice', 'Bob'])
   })
 })
 
