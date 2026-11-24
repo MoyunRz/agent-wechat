@@ -22,9 +22,6 @@ import {
 import { getState, setMessages } from '../state'
 import { selectConnectionState } from './session'
 
-// Manually retried assets must not start transfers during polling.
-const manualTransferOnly = new Set<string>()
-
 // Batch sizing lives with the other module constants; re-exported here because
 // this module owns the media loading loop.
 export {
@@ -153,15 +150,15 @@ export function lookupErrorCode(error: MessageMedia['error'] | { code?: string }
   return error.code?.trim() || null
 }
 
-/** Looks up the media state of one batch of messages and updates their bubbles. */
+/**
+ * Looks up the media state of one batch of messages and updates their bubbles.
+ * `allowTransfer` applies to this lookup only; a manual retry that passes
+ * `false` leaves later automatic lookups free to request transfers.
+ */
 export async function lookupMediaBatch(accountId: string, messageIds: string[], allowTransfer = true): Promise<void> {
   const ids = messageIds.filter(id => !mediaInFlight.has(id))
   if (ids.length === 0)
     return
-  if (!allowTransfer) {
-    for (const id of ids)
-      manualTransferOnly.add(id)
-  }
   for (const id of ids)
     mediaInFlight.add(id)
 
@@ -188,7 +185,7 @@ export async function lookupMediaBatch(accountId: string, messageIds: string[], 
         // Videos only download the poster frame automatically; the full file
         // waits until the user presses play.
         const hasVideo = assets.some(asset => (asset.kind ?? '').toLowerCase().includes('video'))
-        if (!manualTransferOnly.has(id) && selectConnectionState() === 'online')
+        if (allowTransfer && selectConnectionState() === 'online')
           void requestTransferOnce(accountId, id, hasVideo ? 'thumbnail' : 'best')
       }
       else {
@@ -271,7 +268,6 @@ export function clearMessageMedia(): void {
   mediaInFlight.clear()
   mediaTransferRequested.clear()
   mediaRetryCounts.clear()
-  manualTransferOnly.clear()
   // Saved video job IDs belong to the signed-in account; a sign-out drops them.
   videoTaskHub.reset()
 }

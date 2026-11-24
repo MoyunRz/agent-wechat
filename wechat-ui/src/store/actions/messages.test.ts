@@ -71,6 +71,7 @@ import {
   lookupMediaBatch,
   mediaErrorText,
   resolveMediaState,
+  retryMessageMedia,
   revokeUrl,
   setMessageMedia,
 } from './media'
@@ -999,6 +1000,31 @@ describe('media helpers', () => {
       expect(transfer).toHaveBeenCalledWith('account-1', 'channels-1', 'best')
     })
 
+    it('keeps automatic cover loading after a manual lookup retry', async () => {
+      setSession({ account: account() })
+      vi.spyOn(wechatApi, 'lookupMedia').mockResolvedValue([
+        {
+          messageId: 'channels-1',
+          assets: [
+            { id: 'video-1', kind: 'video', variant: 'normal', state: 'pending' },
+            { id: 'cover-1', kind: 'image', variant: 'thumbnail', state: 'pending' },
+          ],
+        },
+      ])
+      const transfer = vi.spyOn(wechatApi, 'requestMediaTransfer').mockResolvedValue(mediaJob())
+
+      // A manual retry without a quality only looks up; it starts no transfer.
+      await retryMessageMedia('account-1', 'channels-1')
+      expect(transfer).not.toHaveBeenCalled()
+
+      // The next automatic lookup still requests the cover: the manual retry
+      // suppresses transfers for that call only, not for the message.
+      mediaTransferRequested.clear()
+      await lookupMediaBatch('account-1', ['channels-1'])
+      expect(transfer).toHaveBeenCalledTimes(1)
+      expect(transfer).toHaveBeenCalledWith('account-1', 'channels-1', 'thumbnail')
+    })
+
     it('leaves Channels messages eligible for later automatic lookups', async () => {
       setSession({ account: account() })
       vi.spyOn(wechatApi, 'lookupMedia').mockResolvedValue([
@@ -1012,7 +1038,7 @@ describe('media helpers', () => {
       await loadMediaForMessages([channelsMessage])
       expect(transfer).toHaveBeenCalledTimes(1)
 
-      // Only manually retried messages are held back, never Channels messages.
+      // Clearing the request guard lets the next lookup ask for the cover again.
       mediaTransferRequested.clear()
       await lookupMediaBatch('account-1', ['channels-1'])
       expect(transfer).toHaveBeenCalledTimes(2)
