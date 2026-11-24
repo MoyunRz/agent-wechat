@@ -169,18 +169,18 @@ export type MediaJob = {
   sourceId: string | null
   threadId: string | null
   /** Whether a failed download can be started again. */
-  retryable?: boolean | null
+  retryable: boolean
   /** Total bytes, when the daemon knows them. Null means progress is unknown. */
-  totalBytes?: number | null
+  totalBytes: number | null
   /** Bytes transferred so far. */
-  completedBytes?: number | null
+  completedBytes: number | null
   /** How many times the job has been started. */
   attempts?: number | null
   /** Job-specific outcome details; null until there is something to report. */
   result?: unknown
 }
 
-export type MediaAssetState = 'pending' | 'available' | 'expired' | 'unsupported' | 'failed'
+export type MediaAssetState = 'pending' | 'available' | 'expired' | 'unsupported'
 
 export type MediaAssetPreview = {
   contentUrl?: string | null

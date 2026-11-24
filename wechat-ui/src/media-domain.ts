@@ -269,12 +269,11 @@ export function mediaFailureFor(input: MediaFailureLookup): MediaReasonInfo | nu
     return { key: 'retry', title: '暂无法获取媒体', hint: '账号离线。', action: null }
   const asset = matching.find(asset => Boolean(asset.reason)
     || asset.state === 'expired'
-    || asset.state === 'unsupported'
-    || asset.state === 'failed') ?? null
+    || asset.state === 'unsupported') ?? null
   const reason = input.media?.error ?? asset?.reason ?? null
   const state = asset?.state ?? input.media?.state ?? null
   const status = input.media?.errorStatus ?? null
-  if (!reason && status === null && state !== 'unsupported' && state !== 'expired' && state !== 'failed')
+  if (!reason && status === null && state !== 'unsupported' && state !== 'expired')
     return null
   return classifyMediaReason({ reason, status, state, retryable: asset?.retryable })
 }

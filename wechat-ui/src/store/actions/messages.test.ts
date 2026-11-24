@@ -960,6 +960,9 @@ describe('media helpers', () => {
         serverMessageId: null,
         sourceId: null,
         threadId: null,
+        retryable: false,
+        totalBytes: null,
+        completedBytes: 0,
       }
     }
 

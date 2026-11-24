@@ -450,7 +450,7 @@ describe('V10 shared media failure reasons', () => {
     const failed = asset({
       id: 'voice-bad',
       kind: 'voice',
-      state: 'failed',
+      state: 'pending',
       reason: 'media_download_failed',
       retryable: true,
     })
@@ -466,14 +466,14 @@ describe('V10 shared media failure reasons', () => {
   it('keeps the retryable gate on voice failures', () => {
     const locked = mediaFailureFor({
       kind: 'voice',
-      assets: [asset({ id: 'voice-locked', kind: 'voice', state: 'failed', reason: 'media_download_failed', retryable: false })],
+      assets: [asset({ id: 'voice-locked', kind: 'voice', state: 'pending', reason: 'media_download_failed', retryable: false })],
       media: null,
       online: true,
       messageType: 34,
     })
     const allowed = mediaFailureFor({
       kind: 'voice',
-      assets: [asset({ id: 'voice-allowed', kind: 'voice', state: 'failed', reason: 'media_download_failed', retryable: true })],
+      assets: [asset({ id: 'voice-allowed', kind: 'voice', state: 'pending', reason: 'media_download_failed', retryable: true })],
       media: null,
       online: true,
       messageType: 34,
@@ -536,6 +536,18 @@ describe('V11 WeCom media failure reasons', () => {
     expect(classifyMediaReason({ reason: 'tp_media_encoding_refused' })).toMatchObject({
       key: 'wecom_encoding',
       title: '媒体编码不受支持',
+    })
+  })
+
+  it('maps an explicit unsupported asset with a WeCom reason to the address state', () => {
+    expect(classifyMediaReason({
+      state: 'unsupported',
+      reason: 'tp_media_dns_not_public',
+      retryable: false,
+    })).toMatchObject({
+      key: 'wecom_address',
+      title: '媒体地址不可用',
+      action: null,
     })
   })
 

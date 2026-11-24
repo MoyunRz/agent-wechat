@@ -50,7 +50,7 @@ export default function ChannelsCard({
         ? 'missing'
         : state === 'pending'
           ? 'loading'
-          : info.coverAsset.reason || state === 'expired' || state === 'unsupported' || state === 'failed'
+          : info.coverAsset.reason || state === 'expired' || state === 'unsupported'
             ? 'failed'
             : 'missing')
       return () => {

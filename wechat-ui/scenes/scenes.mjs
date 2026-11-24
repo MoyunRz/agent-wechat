@@ -271,16 +271,16 @@ export const scenes = [
           const assets = messageId === "scene-channels-video"
             ? [cover, { id: "video", kind: "video", variant: "normal", state: "pending" }]
             : messageId === "scene-channels-article" ? [cover]
-              : [{ id: "image", kind: "image", variant: "normal", state: "failed", reason: "tp_media_dns_not_public", retryable: false }];
+              : [{ id: "image", kind: "image", variant: "normal", state: "unsupported", reason: "tp_media_dns_not_public", retryable: false }];
           data.items.push({ messageId, assets, error: null });
         }
         await route.fulfill({ json: data });
       });
       await page.route("**/messages/scene-channels-video/media-transfers", route => route.fulfill({
-        json: { id: "scene-job", state: "running", phase: "downloading", completedBytes: 18 * 1024 ** 2, totalBytes: 30 * 1024 ** 2 },
+        json: { id: "scene-job", state: "running", phase: "downloading", retryable: true, completedBytes: 18 * 1024 ** 2, totalBytes: 30 * 1024 ** 2 },
       }));
       await page.route("**/jobs/scene-job", route => route.fulfill({
-        json: { id: "scene-job", state: "running", phase: "downloading", completedBytes: 18 * 1024 ** 2, totalBytes: 30 * 1024 ** 2 },
+        json: { id: "scene-job", state: "running", phase: "downloading", retryable: true, completedBytes: 18 * 1024 ** 2, totalBytes: 30 * 1024 ** 2 },
       }));
     },
     ready: async ({ page, expect }) => {
