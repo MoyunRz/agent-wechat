@@ -8,6 +8,7 @@ import composer from './composer.json'
 import contactSearch from './contact-search.json'
 import contacts from './contacts.json'
 import desktop from './desktop.json'
+import history from './history.json'
 import login from './login.json'
 import media from './media.json'
 import members from './members.json'
@@ -25,6 +26,7 @@ const merged: Record<string, string> = {
   ...contactSearch,
   ...contacts,
   ...desktop,
+  ...history,
   ...login,
   ...members,
   ...messages,
