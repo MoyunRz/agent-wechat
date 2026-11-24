@@ -69,6 +69,8 @@ function job(patch: Partial<MediaJob> = {}): MediaJob {
     retryable: false,
     completedBytes: 0,
     totalBytes: null,
+    attempts: 0,
+    result: null,
     ...patch,
   }
 }
@@ -199,7 +201,7 @@ describe('V06 video task state and sharing', () => {
     expect(videoTaskState(job({ totalBytes: null, completedBytes: 18_200_000 })).progress).toBeNull()
     expect(videoTaskState(job({ totalBytes: 0, completedBytes: 10 })).progress).toBeNull()
     expect(videoTaskState(job({ totalBytes: 10, completedBytes: 11 })).progress).toBeNull()
-    expect(videoTaskState(job({ totalBytes: 10, completedBytes: undefined })).progress).toBeNull()
+    expect(videoTaskState(job({ totalBytes: 10, completedBytes: Number.NaN })).progress).toBeNull()
     expect(videoTaskState(job({ totalBytes: 10, completedBytes: -1 })).progress).toBeNull()
   })
 

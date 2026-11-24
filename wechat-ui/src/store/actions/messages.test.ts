@@ -963,6 +963,8 @@ describe('media helpers', () => {
         retryable: false,
         totalBytes: null,
         completedBytes: 0,
+        attempts: 0,
+        result: null,
       }
     }
 

@@ -175,11 +175,11 @@ export type MediaJob = {
   /** Total bytes, when the daemon knows them. Null means progress is unknown. */
   totalBytes: number | null
   /** Bytes transferred so far. */
-  completedBytes: number | null
+  completedBytes: number
   /** How many times the job has been started. */
-  attempts?: number | null
+  attempts: number
   /** Job-specific outcome details; null until there is something to report. */
-  result?: unknown
+  result: unknown
 }
 
 export type MediaAssetState = 'pending' | 'available' | 'expired' | 'unsupported'
