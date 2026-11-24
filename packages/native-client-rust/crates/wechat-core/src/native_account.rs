@@ -407,9 +407,9 @@ impl crate::upstream::Upstream for BoundUpstream {
         // and nothing credential-bearing outlives the transfer. The page address comes first and
         // the ticket after it, as in the accepted native sequence.
         let mut renewed = false;
-        let ticket = loop {
-            match mirror(&self.client, state, |request| request.channels_ticket()) {
-                Ok(ticket) => break ticket,
+        let page = loop {
+            match mirror(&self.client, state, |request| request.channels_page(post)) {
+                Ok(page) => break page,
                 Err(error) if !renewed && crate::media::is_media_auth_rejected(&error) => {
                     *state = self.renew_session(state, "agent-wechat media")?;
                     renewed = true;
@@ -418,9 +418,9 @@ impl crate::upstream::Upstream for BoundUpstream {
             }
         };
         checkpoint()?;
-        let page = loop {
-            match mirror(&self.client, state, |request| request.channels_page(post)) {
-                Ok(page) => break page,
+        let ticket = loop {
+            match mirror(&self.client, state, |request| request.channels_ticket()) {
+                Ok(ticket) => break ticket,
                 Err(error) if !renewed && crate::media::is_media_auth_rejected(&error) => {
                     *state = self.renew_session(state, "agent-wechat media")?;
                     renewed = true;
