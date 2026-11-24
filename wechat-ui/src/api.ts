@@ -15,7 +15,6 @@ import type {
   MediaKind,
   MediaLookupItem,
   MediaLookupResponse,
-  MediaTransfer,
   Message,
   Operation,
   OwnedMediaSource,
@@ -660,8 +659,8 @@ export const wechatApi = {
     accountId: string,
     messageId: string,
     quality: 'best' | 'thumbnail' | 'normal' = 'best',
-  ): Promise<MediaTransfer> {
-    return jsonRequest<MediaTransfer>(
+  ): Promise<MediaJob> {
+    return jsonRequest<MediaJob>(
       `/accounts/${enc(accountId)}/messages/${enc(messageId)}/media-transfers`,
       'POST',
       { messageId, assetId: null, quality },

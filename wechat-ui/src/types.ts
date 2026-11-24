@@ -168,9 +168,19 @@ export type MediaJob = {
   serverMessageId: string | null
   sourceId: string | null
   threadId: string | null
+  /** Whether a failed download can be started again. */
+  retryable?: boolean | null
+  /** Bytes transferred so far. */
+  totalBytes?: number | null
+  /** Total bytes, when the daemon knows them. Null means progress is unknown. */
+  completedBytes?: number | null
+  /** How many times the job has been started. */
+  attempts?: number | null
+  /** Job-specific outcome details; null until there is something to report. */
+  result?: unknown
 }
 
-export type MediaAssetState = 'pending' | 'available' | 'expired' | 'unsupported'
+export type MediaAssetState = 'pending' | 'available' | 'expired' | 'unsupported' | 'failed'
 
 export type MediaAssetPreview = {
   contentUrl?: string | null
@@ -188,6 +198,20 @@ export type MediaAsset = {
   filename?: string | null
   contentUrl?: string | null
   preview?: MediaAssetPreview | null
+  /** Machine-readable explanation of the state, such as `media_expired`. */
+  reason?: string | null
+  /** Whether asking for this copy again can still succeed. */
+  retryable?: boolean | null
+  /** Which copy the cached bytes really are, once checked. */
+  actualVariant?: string | null
+  /** Size the sender advertised; different from the checked byte length. */
+  advertisedByteLength?: number | null
+  /** Unix seconds when WeChat's copy expires; null when it gave no expiry. */
+  expiresAt?: number | null
+  /** Job downloading this copy, when there is one. */
+  jobId?: string | null
+  /** SHA-256 of the cached bytes, as lowercase hex. */
+  sha256?: string | null
 }
 
 export type MediaLookupItem = {
@@ -214,10 +238,22 @@ export type MessageMedia = {
   messageId: string
   assets: MediaAsset[]
   state: MessageMediaState
+  /** Structured lookup error code, never shown raw. */
   error?: string | null
+  /** HTTP status of the lookup failure, when it had one. */
+  errorStatus?: number | null
 }
 
 export type MessageMediaMap = Record<string, MessageMedia>
+
+/** What opened the built-in media viewer, so focus can return to that control. */
+export type MediaViewerTrigger = 'play' | 'download' | 'cover' | 'cover-action'
+
+export type MediaViewerState = {
+  messageId: string
+  kind: 'cover' | 'video'
+  trigger: MediaViewerTrigger
+}
 
 export type QuoteReference = {
   serverId: string
@@ -236,6 +272,8 @@ export type LinkCard = {
   description: string | null
   url: string | null
   sourceName: string | null
+  /** Length of a Channels video in seconds; omitted for other cards. */
+  durationSeconds?: number | null
 }
 
 export type LocationCard = {
