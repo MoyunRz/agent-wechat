@@ -50,6 +50,19 @@ export type GroupMember = {
   displayName?: string | null
   roomDisplayName?: string | null
   mentionName?: string | null
+  classification?: unknown
+  nickname?: string | null
+  alias?: string | null
+}
+
+/** 群资料（只读）：canMentionAll 为 null 表示服务端旧版本没有给出该字段。 */
+export type GroupDetail = {
+  id: string
+  roomId: string
+  displayName?: string | null
+  ownerId?: string | null
+  administratorIds?: string[] | null
+  canMentionAll?: boolean | null
 }
 
 /** 发送文本携带的提及信息（仅群聊）；positions 为正文里的 UTF-16 区间。 */

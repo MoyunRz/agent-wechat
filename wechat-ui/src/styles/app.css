@@ -584,6 +584,56 @@
   color: var(--danger-text);
 }
 
+.details-hint.warn {
+  align-items: flex-start;
+  color: var(--warning-text);
+}
+
+.details-hint.warn svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+/* Group names wrap in the details head and profile card instead of clipping. */
+.chat-details.is-group .details-head span,
+.chat-details.is-group .profile-main strong {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.details-members-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-soft);
+  color: var(--text-soft);
+  font-size: 11.5px;
+  text-align: left;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.details-members-entry span {
+  flex: 1;
+  min-width: 0;
+}
+
+.details-members-entry:hover {
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+}
+
+.details-members-entry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .details-row {
   display: flex;
   align-items: flex-start;

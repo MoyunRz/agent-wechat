@@ -7,6 +7,7 @@ import type {
   ContactPrivacySettings,
   ContactRequest,
   ContactRequestPage,
+  GroupDetail,
   GroupMember,
   ListResponse,
   LoginAttempt,
@@ -705,20 +706,29 @@ export const wechatApi = {
     )
   },
 
-  /** 群成员列表（本地 catalog 读，带游标翻页）；用于 @ 提及选择器。 */
+  /** 群成员列表（本地 catalog 读，带游标翻页和可选的服端搜索）；用于成员目录和 @ 提及选择器。 */
   async listGroupMembers(
     accountId: string,
     roomId: string,
-    limit = 200,
+    limit = 50,
     cursor?: string | null,
+    search?: string,
   ): Promise<ListResponse<GroupMember>> {
     const params = new URLSearchParams({ limit: String(limit) })
     if (cursor)
       params.set('cursor', cursor)
+    const query = search?.trim()
+    if (query)
+      params.set('search', query)
     return request<ListResponse<GroupMember>>(
       `/accounts/${enc(accountId)}/groups/${enc(roomId)}/members?${params}`,
       { method: 'GET' },
     )
+  },
+
+  /** 群资料（只读）；用于判断当前账号是否可以 @所有人。 */
+  getGroup(accountId: string, roomId: string): Promise<GroupDetail> {
+    return request<GroupDetail>(`/accounts/${enc(accountId)}/groups/${enc(roomId)}`)
   },
 
   /** 全账号消息检索（daemon 端已按关键词过滤）；客户端再按会话过滤。 */

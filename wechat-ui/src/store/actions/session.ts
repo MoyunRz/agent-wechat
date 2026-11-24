@@ -10,6 +10,10 @@ import {
   clearTimer,
   counters,
   flags,
+  groupDetailCache,
+  groupDetailInFlight,
+  groupMemberCursors,
+  groupMembersCache,
   recentMessages,
   threadMessagesCache,
   timers,
@@ -74,6 +78,25 @@ export function selectConnectionState(state: AppState = getState()): 'online' | 
   if (!current)
     return 'offline'
   return connectionTone(current.connection, current.authenticated)
+}
+
+/**
+ * True after a send was refused with 403. The daemon exposes no readable send
+ * scope, so this is the only positive evidence that the account is read-only.
+ */
+export function selectSendDenied(state: AppState = getState()): boolean {
+  return state.session.sendDenied
+}
+
+/** True after a member request was refused with 403 (no read scope). */
+export function selectMembersReadDenied(state: AppState = getState()): boolean {
+  return state.session.membersReadDenied
+}
+
+/** Remembers that this account cannot read group members. */
+export function markMembersReadDenied(): void {
+  if (!getState().session.membersReadDenied)
+    setSession({ membersReadDenied: true })
 }
 
 /** Human label of the live event stream. */
@@ -311,12 +334,13 @@ export async function pollAccount(): Promise<void> {
 export function handleSignedOut(explicit = false): void {
   stopStream()
   stopFriendRequestPoll()
-  setSession({ loginAttempt: null, selfName: '' })
+  setSession({ loginAttempt: null, selfName: '', sendDenied: false, membersReadDenied: false })
   setThreads({
     items: [],
     activeThreadId: null,
     error: '',
     detailsOpen: false,
+    membersOpen: false,
     contactDialogOpen: false,
     friendNames: new Set(),
     contactNames: new Map(),
@@ -326,6 +350,10 @@ export function handleSignedOut(explicit = false): void {
   revokeAllLocalMedia()
   clearMessageMedia()
   threadMessagesCache.clear()
+  groupMembersCache.clear()
+  groupMemberCursors.clear()
+  groupDetailCache.clear()
+  groupDetailInFlight.clear()
   setMessages({
     replyTo: null,
     items: [],

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import brandLogoUrl from './assets/agent-wechat-logo.svg'
 import { hasHubAuth } from './api'
 import { formatListTime, threadKindLabel, threadName } from './format'
@@ -34,7 +34,9 @@ import {
   selectConnectionState,
   selectContactProfileName,
   selectDetailsPeerId,
+  selectMembersReadDenied,
   selectMobileChatOpen,
+  selectSendDenied,
   selectThread,
   threadSearchSender,
   threadSearchSnippet,
@@ -43,6 +45,7 @@ import {
   setContactDialogOpen,
   setDetailsOpen,
   setLightboxSrc,
+  setMembersOpen,
   setQrFailed,
   setRailView,
   setThreadSearchQuery,
@@ -63,6 +66,7 @@ import ContactRequestsPanel from './components/ContactRequestsPanel'
 import ContactSearchDialog from './components/ContactSearchDialog'
 import ContactsPanel from './components/ContactsPanel'
 import GlobalSearchDialog from './components/GlobalSearchDialog'
+import GroupMembersPanel from './components/GroupMembersPanel'
 import Icon from './components/Icon'
 import LoadingDots from './components/LoadingDots'
 import LoginPanel from './components/LoginPanel'
@@ -85,9 +89,12 @@ export default function App() {
   const isNarrow = useStore(state => state.threads.isNarrow)
   const mobileChatOpen = useStore(selectMobileChatOpen)
   const detailsOpen = useStore(state => state.threads.detailsOpen)
+  const membersOpen = useStore(state => state.threads.membersOpen)
   const contactDialogOpen = useStore(state => state.threads.contactDialogOpen)
   const contactEditorId = useStore(state => state.ui.contactEditorId)
   const connectionState = useStore(selectConnectionState)
+  const sendDenied = useStore(selectSendDenied)
+  const membersReadDenied = useStore(selectMembersReadDenied)
   const peerIsStranger = useStore(selectPeerIsStranger)
   const accountActionError = useStore(state => state.session.accountActionError)
   const threadsError = useStore(state => state.threads.error)
@@ -115,6 +122,8 @@ export default function App() {
   const loginError = useStore(state => state.session.loginError)
 
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const detailsButtonRef = useRef<HTMLButtonElement | null>(null)
+  const membersEntryRef = useRef<HTMLButtonElement | null>(null)
   const desktop = isDesktop()
   const desktopSession = useDesktopSession()
   const desktopHubId = desktopSession.session?.id ?? ''
@@ -208,6 +217,43 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [account?.id])
+
+  const closeDetails = useCallback((): void => {
+    setDetailsOpen(false)
+    // The trigger stays mounted, so return focus to the header button.
+    window.requestAnimationFrame(() => detailsButtonRef.current?.focus())
+  }, [])
+
+  const closeMembers = useCallback((): void => {
+    setMembersOpen(false)
+    window.requestAnimationFrame(() => {
+      const target = membersEntryRef.current ?? detailsButtonRef.current
+      target?.focus()
+    })
+  }, [])
+
+  // Escape closes the topmost layer: the member directory first, then details.
+  useEffect(() => {
+    if (!detailsOpen && !membersOpen)
+      return undefined
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape')
+        return
+      event.preventDefault()
+      if (membersOpen)
+        closeMembers()
+      else
+        closeDetails()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [detailsOpen, membersOpen, closeDetails, closeMembers])
+
+  // A conversation switch or a details close never leaves the directory open.
+  useEffect(() => {
+    if (!detailsOpen && membersOpen)
+      setMembersOpen(false)
+  }, [detailsOpen, membersOpen])
 
   const authenticated = hasHubAuth()
 
@@ -363,10 +409,16 @@ export default function App() {
                           <Icon name="search" size={16} />
                         </button>
                         <button
+                          ref={detailsButtonRef}
                           className={`icon-button${detailsOpen ? ' active' : ''}`}
                           type="button"
                           title={t('会话详情')}
-                          onClick={() => setDetailsOpen(!detailsOpen)}
+                          onClick={() => {
+                            if (detailsOpen)
+                              closeDetails()
+                            else
+                              setDetailsOpen(true)
+                          }}
                         >
                           <Icon name="panel" size={16} />
                         </button>
@@ -485,16 +537,16 @@ export default function App() {
                 ))}
               </div>
 
-              {detailsOpen && <div className="chat-details-backdrop" onClick={() => setDetailsOpen(false)} />}
+              {detailsOpen && <div className="chat-details-backdrop" onClick={closeDetails} />}
 
               {detailsOpen && activeThread && (
-                <section className="chat-details">
+                <section className={`chat-details${activeThread.kind === 'group' ? ' is-group' : ''}`}>
                   <header className="details-head">
                     <div>
                       <strong>{t('会话详情')}</strong>
                       <span>{threadName(activeThread)}</span>
                     </div>
-                    <button type="button" className="details-close" title={t('关闭')} onClick={() => setDetailsOpen(false)}>
+                    <button type="button" className="details-close" title={t('关闭')} onClick={closeDetails}>
                       <Icon name="close" size={14} />
                     </button>
                   </header>
@@ -520,6 +572,35 @@ export default function App() {
                           : <span className="profile-subtitle">{contactProfile?.username || detailsPeerId}</span>}
                       </div>
                     </div>
+
+                    {activeThread.kind === 'group' && (
+                      connectionState !== 'online'
+                        ? (
+                          <div className="details-hint warn">
+                            <Icon name="wifi-off" size={12} />
+                            {t('暂无法查看成员')} · {t('重新连接后可查看。')}
+                          </div>
+                        )
+                        : membersReadDenied
+                          ? (
+                            <div className="details-hint warn">
+                              <Icon name="lock" size={12} />
+                              {t('无法查看该群成员')} · {t('当前账号没有群成员读取权限。')}
+                            </div>
+                          )
+                          : (
+                            <button
+                              ref={membersEntryRef}
+                              type="button"
+                              className="details-members-entry"
+                              onClick={() => setMembersOpen(true)}
+                            >
+                              <Icon name="users" size={14} />
+                              <span>{t('查看成员')}</span>
+                              <Icon name="chevron-right" size={14} />
+                            </button>
+                          )
+                    )}
 
                     {activeThread.kind !== 'group' && activeThread.kind !== 'system' && (
                       contactProfileLoading
@@ -569,6 +650,20 @@ export default function App() {
                     </button>
                   </div>
                 </section>
+              )}
+
+              {membersOpen && activeThread && activeThread.kind === 'group' && (
+                <GroupMembersPanel
+                  key={`${account.id}:${activeThread.id}`}
+                  accountId={account.id}
+                  threadId={activeThread.id}
+                  groupName={threadName(activeThread)}
+                  ownUsername={account.ownUsername}
+                  online={connectionState === 'online'}
+                  sendDenied={sendDenied}
+                  onClose={closeMembers}
+                  onInserted={() => setMembersOpen(false)}
+                />
               )}
 
               {peerIsStranger && (

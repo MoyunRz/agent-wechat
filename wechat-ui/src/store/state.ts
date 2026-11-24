@@ -38,6 +38,10 @@ export interface SessionState {
   streamStatus: 'idle' | 'live' | 'reconnecting'
   manualRefreshing: boolean
   friendRequestCount: number
+  /** Set after a send is refused with 403: members stay readable, mentions do not. */
+  sendDenied: boolean
+  /** Set after a member request is refused with 403: the account cannot read members. */
+  membersReadDenied: boolean
 }
 
 export interface ThreadsState {
@@ -48,6 +52,8 @@ export interface ThreadsState {
   filterMode: ThreadFilter
   activeThreadId: string | null
   detailsOpen: boolean
+  /** Group member directory opened from the details panel. */
+  membersOpen: boolean
   /** Narrow (phone) layout: list and conversation panes are mutually exclusive. */
   isNarrow: boolean
   contactProfile: Contact | null
@@ -82,6 +88,8 @@ export interface MessagesState {
   attachments: StagedAttachment[]
   lightboxSrc: string | null
   groupMembersLoading: boolean
+  /** Bumped after a group detail request so mention permission re-renders. */
+  groupDetailVersion: number
 }
 
 export interface UiState {
@@ -125,6 +133,8 @@ export const initialState: AppState = {
     streamStatus: 'idle',
     manualRefreshing: false,
     friendRequestCount: 0,
+    sendDenied: false,
+    membersReadDenied: false,
   },
   threads: {
     items: [],
@@ -134,6 +144,7 @@ export const initialState: AppState = {
     filterMode: 'all',
     activeThreadId: null,
     detailsOpen: false,
+    membersOpen: false,
     isNarrow: false,
     contactProfile: null,
     contactProfileLoading: false,
@@ -165,6 +176,7 @@ export const initialState: AppState = {
     attachments: [],
     lightboxSrc: null,
     groupMembersLoading: false,
+    groupDetailVersion: 0,
   },
   ui: {
     themeId: 'blue',

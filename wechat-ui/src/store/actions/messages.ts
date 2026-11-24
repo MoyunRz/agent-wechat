@@ -5,8 +5,16 @@ import { wechatApi, WechatApiError } from '../../api'
 import { sendFailureMessage } from '../../errors'
 import { compareMessages, dayKey, threadName } from '../../format'
 import { getLocale, t } from '../../i18n'
+import {
+  MEMBER_PAGE_SIZE,
+  memberMentionLabel,
+  mergeMembers,
+  type MemberPage,
+  type MemberSeed,
+} from '../../members'
 import type {
   Contact,
+  GroupDetail,
   GroupMember,
   LocalMedia,
   LocalMessage,
@@ -26,6 +34,9 @@ import {
   clearTimer,
   counters,
   flags,
+  groupDetailCache,
+  groupDetailInFlight,
+  groupMemberCursors,
   groupMembersCache,
   handles,
   localMediaUrls,
@@ -182,7 +193,11 @@ export function ensureCacheAccountMatch(ownUsername: string | null | undefined):
   flags.cachedOwnUsername = ownUsername
   recentMessages.clear()
   threadMessagesCache.clear()
+  groupMembersCache.clear()
+  groupMemberCursors.clear()
+  groupDetailCache.clear()
   flags.lastDirectoryLoad = 0
+  setSession({ sendDenied: false, membersReadDenied: false })
   setThreads({
     items: [],
     contactNames: new Map(),
@@ -685,7 +700,41 @@ export function buildMentions(text: string, options: MentionOption[]): { userIds
   return { userIds, positions }
 }
 
-let mentionOptionsCache: { key: string, members: GroupMember[], locale: string, value: MentionOption[] } | null = null
+let mentionOptionsCache: { key: string, members: GroupMember[], includeAll: boolean, locale: string, value: MentionOption[] } | null = null
+
+/** Mentions picked from a server search page, remembered for the send scan. */
+const registeredMentionOptions = new Map<string, MentionOption>()
+
+/** Remembers a selected mention so buildMentions can resolve a search hit. */
+export function registerMentionOption(option: MentionOption): void {
+  registeredMentionOptions.set(option.label, option)
+}
+
+/** Drops remembered labels when the account or open conversation changes. */
+export function clearRegisteredMentionOptions(): void {
+  registeredMentionOptions.clear()
+}
+
+/** Inserts a mention into the open composer without sending it. */
+export function insertComposerMention(option: MentionOption): boolean {
+  const composer = handles.composer
+  if (!composer)
+    return false
+  composer.insertMention(option)
+  return true
+}
+
+function mentionOptionsForSend(): MentionOption[] {
+  const seen = new Set<string>()
+  const options: MentionOption[] = []
+  for (const option of [...selectMentionOptions(), ...registeredMentionOptions.values()]) {
+    if (seen.has(option.label))
+      continue
+    seen.add(option.label)
+    options.push(option)
+  }
+  return options
+}
 
 /** Mention picker entries for the open group conversation. */
 export function selectMentionOptions(state = getState()): MentionOption[] {
@@ -693,16 +742,41 @@ export function selectMentionOptions(state = getState()): MentionOption[] {
   if (!selectActiveThreadIsGroup(state) || !threadId)
     return EMPTY_MENTION_OPTIONS
   const members = groupMembersCache.get(threadId) ?? EMPTY_MEMBERS
+  // Null is an older server that does not report the permission: keep showing
+  // @所有人. Only an explicit false hides it.
+  const includeAll = groupDetailCache.get(threadId)?.canMentionAll !== false
   const locale = getLocale()
-  if (mentionOptionsCache && mentionOptionsCache.key === threadId && mentionOptionsCache.members === members && mentionOptionsCache.locale === locale)
+  if (mentionOptionsCache
+    && mentionOptionsCache.key === threadId
+    && mentionOptionsCache.members === members
+    && mentionOptionsCache.includeAll === includeAll
+    && mentionOptionsCache.locale === locale)
     return mentionOptionsCache.value
   const options = members.map((member) => {
-    const label = member.mentionName?.trim() || member.displayName?.trim() || member.username
+    const label = memberMentionLabel(member)
     return { id: member.id, label }
   })
-  const value: MentionOption[] = [{ id: 'notify@all', label: t('所有人'), all: true }, ...options]
-  mentionOptionsCache = { key: threadId, members, locale, value }
+  const value: MentionOption[] = includeAll
+    ? [{ id: 'notify@all', label: t('所有人'), all: true }, ...options]
+    : options
+  mentionOptionsCache = { key: threadId, members, includeAll, locale, value }
   return value
+}
+
+/** Whether @所有人 is offered; old servers that omit the field are treated as true. */
+export function selectCanMentionAll(state = getState()): boolean {
+  const threadId = state.threads.activeThreadId
+  if (!threadId)
+    return true
+  return groupDetailCache.get(threadId)?.canMentionAll !== false
+}
+
+/** Cached no-search member page used to paint the picker before a request. */
+export function selectGroupMemberSeed(roomId: string): MemberSeed | null {
+  const items = groupMembersCache.get(roomId)
+  if (!items)
+    return null
+  return { items, nextCursor: groupMemberCursors.get(roomId) ?? null }
 }
 
 /** True while the member list of the open group is still loading. */
@@ -713,7 +787,49 @@ export function selectMentionLoading(state = getState()): boolean {
     && Boolean(threadId) && !groupMembersCache.has(threadId ?? '')
 }
 
-/** Loads and caches the member list of a group conversation. */
+function rememberGroupMemberPage(roomId: string, items: GroupMember[], cursor: string | null): void {
+  if (!groupMembersCache.has(roomId) && groupMembersCache.size >= GROUP_MEMBERS_CACHE_LIMIT) {
+    const oldest = groupMembersCache.keys().next().value
+    if (oldest !== undefined) {
+      groupMembersCache.delete(oldest)
+      groupMemberCursors.delete(oldest)
+    }
+  }
+  groupMembersCache.set(roomId, items)
+  groupMemberCursors.set(roomId, cursor)
+}
+
+/**
+ * Loads one member page. No-search pages are remembered so the directory and
+ * the mention picker can page from the same cursor; search pages are not cached
+ * because they belong to one keyword.
+ */
+export async function loadGroupMemberPage(
+  accountId: string,
+  roomId: string,
+  query: string,
+  cursor: string | null,
+): Promise<MemberPage> {
+  const normalized = query.trim()
+  const response = await wechatApi.listGroupMembers(
+    accountId,
+    roomId,
+    MEMBER_PAGE_SIZE,
+    cursor,
+    normalized || undefined,
+  )
+  const page: MemberPage = {
+    items: (response.items ?? []).filter(item => Boolean(item?.id)),
+    nextCursor: response.nextCursor ?? null,
+  }
+  if (!normalized) {
+    const previous = cursor ? (groupMembersCache.get(roomId) ?? []) : []
+    rememberGroupMemberPage(roomId, cursor ? mergeMembers(previous, page.items) : page.items, page.nextCursor)
+  }
+  return page
+}
+
+/** Loads and caches the first member page of a group conversation. */
 export async function ensureGroupMembers(threadId: string): Promise<void> {
   const current = getState().session.account
   if (!current || !threadId.endsWith('@chatroom'))
@@ -723,30 +839,39 @@ export async function ensureGroupMembers(threadId: string): Promise<void> {
   setMessages({ groupMembersLoading: true })
   const requestId = ++counters.groupMembersRequest
   try {
-    const members: GroupMember[] = []
-    let cursor: string | null = null
-    for (let page = 0; page < 3; page++) {
-      const response = await wechatApi.listGroupMembers(current.id, threadId, 200, cursor)
-      members.push(...(response.items ?? []))
-      cursor = response.nextCursor ?? null
-      if (!cursor)
-        break
-    }
-    if (requestId === counters.groupMembersRequest) {
-      if (groupMembersCache.size >= GROUP_MEMBERS_CACHE_LIMIT) {
-        const oldest = groupMembersCache.keys().next().value
-        if (oldest !== undefined)
-          groupMembersCache.delete(oldest)
-      }
-      groupMembersCache.set(threadId, members)
-    }
+    await loadGroupMemberPage(current.id, threadId, '', null)
   }
   catch {
-    // A failed member load leaves the picker empty without blocking anything.
+    // A failed member load leaves the picker on the local seed.
   }
   finally {
     if (requestId === counters.groupMembersRequest)
       setMessages({ groupMembersLoading: false })
+  }
+}
+
+/** Reads the group profile once; `canMentionAll === false` hides @所有人. */
+export async function loadGroupDetail(roomId: string): Promise<GroupDetail | null> {
+  const current = getState().session.account
+  if (!current || !roomId.endsWith('@chatroom'))
+    return null
+  const cached = groupDetailCache.get(roomId)
+  if (cached)
+    return cached
+  if (groupDetailInFlight.has(roomId))
+    return null
+  groupDetailInFlight.add(roomId)
+  try {
+    const detail = await wechatApi.getGroup(current.id, roomId)
+    groupDetailCache.set(roomId, detail)
+    setMessages(state => ({ groupDetailVersion: state.groupDetailVersion + 1 }))
+    return detail
+  }
+  catch {
+    return null
+  }
+  finally {
+    groupDetailInFlight.delete(roomId)
   }
 }
 
@@ -784,7 +909,7 @@ async function sendTextMessage(current: { id: string, ownUsername: string | null
     : undefined
   setMessages({ replyTo: null })
   // Mentions only apply to group conversations and picker-inserted spans.
-  const mentions = buildMentions(text, selectMentionOptions())
+  const mentions = buildMentions(text, mentionOptionsForSend())
   try {
     const intent = await wechatApi.sendText(current.id, thread.id, text, { quote: quoted, mentions })
     pendingMessage.sendId = intent.id
@@ -809,6 +934,11 @@ async function sendTextMessage(current: { id: string, ownUsername: string | null
     pendingMessage.pending = false
     pendingMessage.sendState = 'failed'
     pendingMessage.sendError = errorText(error)
+    // The daemon has no readable send-scope field. A refused send is the first
+    // proof that this account may read but not write: member rows and the
+    // mention picker then hide their write actions for the session.
+    if (error instanceof WechatApiError && error.status === 403)
+      setSession({ sendDenied: true })
     touchMessages()
   }
 }

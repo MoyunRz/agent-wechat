@@ -3,7 +3,7 @@
 // handles and small per-page facts. Keeping this out of the store means
 // writing it never re-renders anything.
 
-import type { Contact, GroupMember, LocalMessage, Message, Thread } from '../types'
+import type { Contact, GroupDetail, GroupMember, LocalMessage, MentionOption, Message, Thread } from '../types'
 
 /** Conversation page size used by the thread list endpoint. */
 export const PAGE_SIZE = 50
@@ -56,6 +56,12 @@ export const threadMessagesCache = new Map<string, ThreadMessageCacheEntry>()
 export const recentMessages = new Map<string, PersistedMessageEntry>()
 /** Group member lists per conversation id. */
 export const groupMembersCache = new Map<string, GroupMember[]>()
+/** Next cursor of the cached no-search member page per conversation id. */
+export const groupMemberCursors = new Map<string, string | null>()
+/** Read-only group details (owner, administrators and mention permission). */
+export const groupDetailCache = new Map<string, GroupDetail>()
+/** Group detail requests already in flight, keyed by conversation id. */
+export const groupDetailInFlight = new Set<string>()
 /** Message ids with a media lookup in flight. */
 export const mediaInFlight = new Set<string>()
 /** Media transfers already requested, keyed by message id and quality. */
@@ -134,6 +140,8 @@ export interface MessageListHandle {
 
 export interface ComposerHandle {
   focus: () => void
+  /** Inserts a mention token into the draft without sending it. */
+  insertMention: (option: MentionOption) => void
 }
 
 export interface SearchFocusHandle {
@@ -205,6 +213,9 @@ export function resetCaches(): void {
   threadMessagesCache.clear()
   recentMessages.clear()
   groupMembersCache.clear()
+  groupMemberCursors.clear()
+  groupDetailCache.clear()
+  groupDetailInFlight.clear()
   mediaInFlight.clear()
   mediaTransferRequested.clear()
   mediaRetryCounts.clear()

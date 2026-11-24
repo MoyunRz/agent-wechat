@@ -67,6 +67,10 @@ export { errorText } from './session'
 export { isSignedIn } from './session'
 /** Connection tone ('online' | 'pending' | 'offline') of the current account. */
 export { selectConnectionState } from './session'
+/** True after a send was refused with 403 (read-only account). */
+export { selectSendDenied } from './session'
+/** True after a member request was refused with 403 (no read scope). */
+export { selectMembersReadDenied, markMembersReadDenied } from './session'
 /** Human label of the live event stream. */
 export { selectStreamLabel } from './session'
 
@@ -102,6 +106,8 @@ export { setThreadQuery } from './threads'
 export { setFilterMode } from './threads'
 /** Opens or closes the conversation details panel. */
 export { setDetailsOpen } from './threads'
+/** Opens or closes the group member directory from the details panel. */
+export { setMembersOpen } from './threads'
 /** Toggles the conversation details panel. */
 export { toggleDetails } from './threads'
 /** Loads the contact profile shown in the details panel. */
@@ -201,6 +207,20 @@ export { revokeAllLocalMedia } from './messages'
 export { buildMentions } from './messages'
 /** Loads and caches the member list of a group conversation. */
 export { ensureGroupMembers } from './messages'
+/** Loads one member page (search and cursor included) for the directory. */
+export { loadGroupMemberPage } from './messages'
+/** Cached member page used to paint the picker before a request. */
+export { selectGroupMemberSeed } from './messages'
+/** Reads the group profile once to decide whether @所有人 is offered. */
+export { loadGroupDetail } from './messages'
+/** True when the group profile allows mentioning everyone. */
+export { selectCanMentionAll } from './messages'
+/** Remembers a mention picked from a server page for the send scan. */
+export { registerMentionOption } from './messages'
+/** Drops remembered mention labels when the conversation changes. */
+export { clearRegisteredMentionOptions } from './messages'
+/** Inserts a mention into the open composer without sending. */
+export { insertComposerMention } from './messages'
 /** Mention picker entries for the open group conversation. */
 export { selectMentionOptions } from './messages'
 /** True while the member list of the open group is still loading. */

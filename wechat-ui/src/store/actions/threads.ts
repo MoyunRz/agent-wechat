@@ -273,7 +273,7 @@ export async function selectThread(thread: Thread): Promise<void> {
     return
   }
   thread.unreadCount = 0
-  setThreads({ activeThreadId: thread.id, detailsOpen: false })
+  setThreads({ activeThreadId: thread.id, detailsOpen: false, membersOpen: false })
   setMessages({
     unseenBelow: 0,
     replyTo: null,
@@ -374,7 +374,7 @@ export function markActiveThreadRead(): void {
   thread.unreadCount = 0
   touchThreads()
   markThreadRead(thread)
-  setThreads({ detailsOpen: false })
+  setThreads({ detailsOpen: false, membersOpen: false })
 }
 
 /** Opens the contact search dialog for a new conversation. */
@@ -614,7 +614,7 @@ export function markAllThreadsRead(): void {
 
 /** Returns to the conversation list (narrow layouts). */
 export function goBackToList(): void {
-  setThreads({ detailsOpen: false, activeThreadId: null })
+  setThreads({ detailsOpen: false, membersOpen: false, activeThreadId: null })
   setMessages({ searchOpen: false })
 }
 
@@ -635,12 +635,19 @@ export function setFilterMode(filterMode: ThreadFilter): void {
 
 /** Opens or closes the conversation details panel. */
 export function setDetailsOpen(open: boolean): void {
-  setThreads({ detailsOpen: open })
+  setThreads(open ? { detailsOpen: true } : { detailsOpen: false, membersOpen: false })
+}
+
+/** Opens or closes the group member directory inside the details panel. */
+export function setMembersOpen(open: boolean): void {
+  setThreads({ membersOpen: open })
 }
 
 /** Toggles the conversation details panel. */
 export function toggleDetails(): void {
-  setThreads(state => ({ detailsOpen: !state.detailsOpen }))
+  setThreads(state => (state.detailsOpen
+    ? { detailsOpen: false, membersOpen: false }
+    : { detailsOpen: true }))
 }
 
 /** Personal contacts only: official, business, system and group rows excluded. */
