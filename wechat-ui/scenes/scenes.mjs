@@ -5,6 +5,8 @@
 // A scene opens `route` (a name from routeTable) with the parameters `target`
 // returns, once `setup` has seeded the simulator. `ready` waits for the screen to
 // be complete using roles and text; `actions` reaches states no address expresses.
+// `beforeCapture` runs after the page has settled and before every screenshot, so
+// a scene can set a final scroll position that settling would otherwise undo.
 // Screenshots are named `<scene>@<viewport>`, which is how Argos matches them to the
 // baseline, so renaming a scene or a viewport shows up as removed plus added. Each
 // scene is also captured in every translation as `<scene>@<viewport>@<language>`
@@ -253,6 +255,19 @@ async function centerInMessageList(locator) {
   });
 }
 
+/** Lets the browser lay out and paint a scroll change before the next measurement. */
+function waitForFrames(page) {
+  return page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+}
+
+/** Top of the message composer, or null when the screen has none. */
+async function composerTop(page) {
+  const composer = page.locator(".composer");
+  if (await composer.count() === 0) return null;
+  const box = await composer.first().boundingBox();
+  return box ? box.y : null;
+}
+
 /**
  * Waits for the conversation's photos to decode. A photo that arrives after the
  * first render makes the timeline taller, so centering before it lands would be
@@ -261,7 +276,7 @@ async function centerInMessageList(locator) {
 async function settleMessageImages(page) {
   await page.waitForFunction(() => Boolean(document.querySelector(".message-scroll img.image-content")));
   await page.evaluate(() => Promise.all([...document.images].map(image => image.decode().catch(() => {}))));
-  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await waitForFrames(page);
 }
 
 /** A forwarded history card (V08): title plus one line from each forwarded sender. */
@@ -673,22 +688,33 @@ export const scenes = [
       expect(text).not.toContain("http");
       await bubble.scrollIntoViewIfNeeded();
     },
-    actions: async ({ page, expect }) => {
-      // Center the card so a tall wrapped layout is not captured against the
-      // viewport edge, then assert the whole card is on screen.
+    beforeCapture: async ({ page, expect }) => {
+      // Settling re-sticks the list to the bottom, so center the failed card again
+      // and check that the whole card is on screen above the composer.
       const card = page.locator('[data-mid="scene-wecom-media"] .media-failure');
       await expect(card).toBeVisible();
-      await card.evaluate(element => element.scrollIntoView({ block: "center" }));
+      await centerInMessageList(card);
+      await waitForFrames(page);
       await expect.poll(async () => {
         const box = await card.boundingBox();
         const viewport = page.viewportSize();
         if (!box || !viewport) return "missing";
-        if (box.y < 0 || box.y + box.height > viewport.height)
-          return `${Math.round(box.y)}..${Math.round(box.y + box.height)} of ${viewport.height}`;
+        const composer = await composerTop(page);
+        const bottomLimit = composer === null ? viewport.height : composer - 4;
+        if (box.y < 0 || box.y + box.height > viewport.height || box.y + box.height > bottomLimit)
+          return `${Math.round(box.y)}..${Math.round(box.y + box.height)} limit=${Math.round(bottomLimit)} viewport=${viewport.height}`;
         return "inside";
       }).toBe("inside");
-      await expect(card.getByText("Media address unavailable", { exact: true })).toBeVisible();
-      await expect(card.getByText("View it in WeChat on your phone.", { exact: true })).toBeVisible();
+      const box = await card.boundingBox();
+      const composer = await composerTop(page);
+      console.log(`[wecom-media-error] viewport=${JSON.stringify(page.viewportSize())} `
+        + `cardBox=${box ? [box.x, box.y, box.width, box.height].map(Math.round).join(",") : "missing"} `
+        + `composerTop=${composer === null ? "none" : Math.round(composer)}`);
+      // The capture runs in English and again in Chinese, so check the reason
+      // and hint in the language currently shown.
+      const chinese = await page.evaluate(() => document.documentElement.lang.startsWith("zh"));
+      await expect(card.getByText(chinese ? "媒体地址不可用" : "Media address unavailable", { exact: true })).toBeVisible();
+      await expect(card.getByText(chinese ? "请在手机微信查看。" : "View it in WeChat on your phone.", { exact: true })).toBeVisible();
     },
   },
   {
@@ -869,9 +895,13 @@ export const scenes = [
       await expect(block.getByRole("button")).toHaveCount(0);
       await expect(block.locator("img, video")).toHaveCount(0);
       expect(world.quoteMediaRequests).toEqual([]);
-      // Center the quote so the composer does not cover it on a phone.
+    },
+    beforeCapture: async ({ page }) => {
+      // Center the quote after settling, so the composer does not cover it on a phone.
+      const block = page.locator(".quote-block.channels-quote");
       await settleMessageImages(page);
       await centerInMessageList(block);
+      await waitForFrames(page);
     },
   },
   {
@@ -914,9 +944,13 @@ export const scenes = [
       expect(preview).toContain(HISTORY_QUOTE_LINES[0]);
       expect(preview).not.toContain(HISTORY_QUOTE_LINES[3]);
       await expect(block.getByRole("button", { name: "View chat history", exact: true })).toBeVisible();
-      // Center the quote so the composer does not cover it on a phone.
+    },
+    beforeCapture: async ({ page }) => {
+      // Center the quote after settling, so the composer does not cover it on a phone.
+      const block = page.locator(".quote-block.history-quote");
       await settleMessageImages(page);
       await centerInMessageList(block);
+      await waitForFrames(page);
     },
     actions: async ({ page, expect }) => {
       await page.getByRole("button", { name: "View chat history", exact: true }).click();

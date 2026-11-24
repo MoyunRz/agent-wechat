@@ -172,11 +172,16 @@ for (const scene of scenes) {
             await copyFile(png.path, join(outputRoot, "screenshots", `${name}.png`));
           }
         };
+        // A scene's last look at the page: settling can re-stick a message list to
+        // the bottom, so a scene that needs a particular scroll position sets it
+        // here, for the English capture and again after each translation.
         const name = `${scene.name}@${viewport}`;
+        await scene.beforeCapture?.({ page, expect, world });
         await capture(name);
         for (const language of TRANSLATIONS) {
           await translate(page, language.locale, language.name);
           await settle(page, requests, sim.avatarInitials);
+          await scene.beforeCapture?.({ page, expect, world });
           await capture(`${name}@${language.name}`);
         }
         expect(errors, "uncaught page errors").toEqual([]);
