@@ -27,17 +27,32 @@ export default function HistoryViewer({ onClose }: HistoryViewerProps) {
     return state.messages.items.find(item => item.id === open.messageId) ?? null
   })
 
-  const titleRef = useRef<HTMLHeadingElement | null>(null)
-  const bodyRef = useRef<HTMLDivElement | null>(null)
-  /** Scroll offset to keep while the same message updates its body. */
-  const scrollTopRef = useRef(0)
-
   const parsed = message
     ? parseHistorySource(message, viewer?.source ?? 'message')
     : null
   const content = parsed ? historyBodyText(parsed) : ''
   const readable = parsed ? canOpenHistoryViewer(parsed) : false
   const title = parsed?.title || t('群聊的聊天记录')
+
+  const titleRef = useRef<HTMLHeadingElement | null>(null)
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  /** Last offset the reader chose; layout-driven scroll events never write it. */
+  const scrollTopRef = useRef(0)
+  /** True from the commit that restores the anchor until the next frame. */
+  const restoringRef = useRef(false)
+  /** Identity and content of the previous render, used to capture the anchor. */
+  const viewerKey = `${viewer?.messageId ?? ''}\u0000${viewer?.source ?? ''}`
+  const previousKeyRef = useRef(viewerKey)
+  const previousContentRef = useRef(content)
+
+  // Read the reader's offset during render, before React commits the new body:
+  // the DOM still holds the position from before the update. A same-id content
+  // change keeps it; opening or switching records starts again at the top.
+  const pendingTop = previousKeyRef.current === viewerKey
+    && previousContentRef.current !== content
+    && bodyRef.current
+    ? bodyRef.current.scrollTop
+    : null
 
   // Opening focuses the title once. A same-id body update re-renders this
   // component but does not take focus again.
@@ -46,20 +61,29 @@ export default function HistoryViewer({ onClose }: HistoryViewerProps) {
   }, [viewer?.messageId, viewer?.source])
 
   // A newly opened record starts at its top; a same-id body update keeps the
-  // reader's current offset.
-  useLayoutEffect(() => {
-    scrollTopRef.current = 0
-  }, [viewer?.messageId, viewer?.source])
-
-  // The body grows or shrinks in place while the viewer stays open; keep the
-  // reader's scroll position and clamp it when the text got shorter.
+  // reader's offset and clamps it when the text got shorter. The flag is set
+  // before measuring so the scroll event the new layout emits is not recorded
+  // as a user scroll.
   useLayoutEffect(() => {
     const element = bodyRef.current
+    const reset = previousKeyRef.current !== viewerKey
+    previousKeyRef.current = viewerKey
+    previousContentRef.current = content
     if (!element)
       return
+    restoringRef.current = true
+    const top = reset ? 0 : pendingTop ?? scrollTopRef.current
+    scrollTopRef.current = top
     const max = Math.max(0, element.scrollHeight - element.clientHeight)
-    element.scrollTop = Math.min(scrollTopRef.current, max)
-  }, [content])
+    element.scrollTop = Math.min(top, max)
+    const frame = requestAnimationFrame(() => {
+      restoringRef.current = false
+    })
+    return () => cancelAnimationFrame(frame)
+    // `pendingTop` belongs to the render that captured it; listing it would
+    // apply the same measurement again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewerKey, content])
 
   if (!viewer)
     return null
@@ -93,6 +117,9 @@ export default function HistoryViewer({ onClose }: HistoryViewerProps) {
           tabIndex={0}
           aria-label={t('聊天记录正文')}
           onScroll={(event) => {
+            // Ignore the scroll event caused by the anchor restore itself.
+            if (restoringRef.current)
+              return
             scrollTopRef.current = event.currentTarget.scrollTop
           }}
         >
