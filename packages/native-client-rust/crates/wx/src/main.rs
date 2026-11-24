@@ -742,6 +742,9 @@ enum MemberCommand {
     List {
         /// Group ID from wx groups list.
         id: String,
+        /// Only list members whose ID, WeChat ID, nickname, remark or name in this group contains this text; repeat it with --cursor.
+        #[arg(long)]
+        search: Option<String>,
         /// Return at most this many items.
         #[arg(long)]
         limit: Option<usize>,

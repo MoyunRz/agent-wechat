@@ -2394,6 +2394,14 @@
       "NativeGroupMember": {
         "description": "A member of a group, as saved in the account's profile.",
         "properties": {
+          "alias": {
+            "default": null,
+            "description": "The custom WeChat ID the member chose, which they can change. Null when none is saved.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "classification": {
             "anyOf": [
               {
@@ -2422,6 +2430,14 @@
               "null"
             ]
           },
+          "nickname": {
+            "default": null,
+            "description": "The name the member chose for themselves. Null when none is saved.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "roomDisplayName": {
             "description": "The member's own display name in this group. Null when none is saved.",
             "type": [
@@ -2438,7 +2454,9 @@
           "id",
           "username",
           "displayName",
-          "roomDisplayName"
+          "roomDisplayName",
+          "nickname",
+          "alias"
         ],
         "type": "object"
       },

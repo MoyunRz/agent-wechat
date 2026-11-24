@@ -387,6 +387,14 @@ pub struct NativeGroupMember {
     pub display_name: Option<String>,
     /// The member's own display name in this group. Null when none is saved.
     pub room_display_name: Option<String>,
+    /// The name the member chose for themselves. Null when none is saved.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub nickname: Option<String>,
+    /// The custom WeChat ID the member chose, which they can change. Null when none is saved.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub alias: Option<String>,
     /// Name used for this member in mention text. It comes from their name in the group or their
     /// nickname, never from your private remark, and falls back to the username.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -925,6 +933,28 @@ mod tests {
         thread["muted"] = serde_json::json!("false");
         assert!(serde_json::from_value::<NativeThread>(thread).is_err());
         assert!(typescript().contains("muted?: boolean | null"));
+    }
+    #[test]
+    fn group_member_contract_reads_older_rows_that_carry_no_nickname_or_alias() {
+        let older = serde_json::json!({"id":"wxid_member","username":"wxid_member","displayName":"Serena","roomDisplayName":"Serena","mentionName":"Serena"});
+        let parsed: NativeGroupMember = serde_json::from_value(older).unwrap();
+        assert!(parsed.nickname.is_none());
+        assert!(parsed.alias.is_none());
+        let row = serde_json::to_value(parsed).unwrap();
+        assert_eq!(row["nickname"], Value::Null);
+        assert_eq!(row["alias"], Value::Null);
+        let full: NativeGroupMember = serde_json::from_value(serde_json::json!({
+            "id": "wxid_member",
+            "username": "wxid_member",
+            "displayName": "Serena",
+            "roomDisplayName": "Serena",
+            "nickname": "Serena",
+            "alias": "sreads42",
+            "mentionName": "Serena"
+        }))
+        .unwrap();
+        assert_eq!(full.nickname.as_deref(), Some("Serena"));
+        assert_eq!(full.alias.as_deref(), Some("sreads42"));
     }
     #[test]
     fn thread_pin_contract_preserves_unknown_and_requires_a_boolean_desired_state() {

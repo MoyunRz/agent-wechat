@@ -480,6 +480,7 @@ response NativeGroupMemberLookup | object | Result of looking up one person in a
 response NativeGroupMemberLookup.coverage | string, required | How the answer was obtained. It is currently always `cached`, meaning saved data only.
 response NativeGroupMemberLookup.groupId | string, required | ID of the group that was searched.
 response NativeGroupMemberLookup.member | object, required, nullable | The member's details when `state` is `present`, otherwise null.
+response NativeGroupMemberLookup.member.alias | string, required, nullable | The custom WeChat ID the member chose, which they can change. Null when none is saved.
 response NativeGroupMemberLookup.member.classification | object, nullable | What kind of peer this is, worked out from the saved profile each time it is read. Missing details do not mean the peer is an ordinary person or that you are not subscribed to it.
 response NativeGroupMemberLookup.member.classification.businessKind | string, required, nullable, values official_account|service_account|enterprise|enterprise_child|photo_account | Kind of business account, worked out from the numeric `businessType`.
 response NativeGroupMemberLookup.member.classification.businessType | integer, required, nullable, format int32 | Numeric service type saved for a business account: 0 official account, 1 service account, 2 enterprise, 3 enterprise child, 5 photo account. Null for other peers and when the saved values conflict.
@@ -500,6 +501,7 @@ response NativeGroupMemberLookup.member.classification.openIm.wordings[].text | 
 response NativeGroupMemberLookup.member.displayName | string, required, nullable | Name to show for the member: your remark, else their name in this group, else their nickname, else their username.
 response NativeGroupMemberLookup.member.id | string, required | Member ID. It is the same as `username`.
 response NativeGroupMemberLookup.member.mentionName | string, nullable | Name used for this member in mention text. It comes from their name in the group or their nickname, never from your private remark, and falls back to the username.
+response NativeGroupMemberLookup.member.nickname | string, required, nullable | The name the member chose for themselves. Null when none is saved.
 response NativeGroupMemberLookup.member.roomDisplayName | string, required, nullable | The member's own display name in this group. Null when none is saved.
 response NativeGroupMemberLookup.member.username | string, required | The member's WeChat username.
 response NativeGroupMemberLookup.state | string, required | `present` when the person is in the saved member list and `unconfirmed` when they are not. A missing row does not prove they left, because the saved list can be incomplete.
@@ -510,6 +512,7 @@ response NativeGroupMemberPage.coverage | any, required | Which saved databases 
 response NativeGroupMemberPage.items | array of object, required | The entries on this page, in list order.
 response NativeGroupMemberPage.items[] | object | One entry on a page: the resource itself, or a tombstone when the resource has been removed since the list was first read.
 response NativeGroupMemberPage.items[]<NativeGroupMember> | object | A member of a group, as saved in the account's profile.
+response NativeGroupMemberPage.items[]<NativeGroupMember>.alias | string, required, nullable | The custom WeChat ID the member chose, which they can change. Null when none is saved.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.classification | object, nullable | What kind of peer this is, worked out from the saved profile each time it is read. Missing details do not mean the peer is an ordinary person or that you are not subscribed to it.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.classification.businessKind | string, required, nullable, values official_account|service_account|enterprise|enterprise_child|photo_account | Kind of business account, worked out from the numeric `businessType`.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.classification.businessType | integer, required, nullable, format int32 | Numeric service type saved for a business account: 0 official account, 1 service account, 2 enterprise, 3 enterprise child, 5 photo account. Null for other peers and when the saved values conflict.
@@ -530,6 +533,7 @@ response NativeGroupMemberPage.items[]<NativeGroupMember>.classification.openIm.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.displayName | string, required, nullable | Name to show for the member: your remark, else their name in this group, else their nickname, else their username.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.id | string, required | Member ID. It is the same as `username`.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.mentionName | string, nullable | Name used for this member in mention text. It comes from their name in the group or their nickname, never from your private remark, and falls back to the username.
+response NativeGroupMemberPage.items[]<NativeGroupMember>.nickname | string, required, nullable | The name the member chose for themselves. Null when none is saved.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.roomDisplayName | string, required, nullable | The member's own display name in this group. Null when none is saved.
 response NativeGroupMemberPage.items[]<NativeGroupMember>.username | string, required | The member's WeChat username.
 response NativeGroupMemberPage.items[]<NativeTombstone> | object | Stands in for a resource that was in the list when it was first read but is no longer in the saved profile. It keeps the resource's place in the list.
