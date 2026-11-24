@@ -9,15 +9,30 @@ import { EMOTICON_LIST } from '../emoticons'
 import { threadName } from '../format'
 import { useT } from '../i18n/useT'
 import {
+  insertMentionToken,
+  isSelfMember,
+  memberMentionLabel,
+  MemberDirectoryController,
+  mentionCaretAfterTrigger,
+  shouldSelectMentionOnEnter,
+  type MemberDirectoryState,
+} from '../members'
+import {
   cancelReply,
-  ensureGroupMembers,
+  clearRegisteredMentionOptions,
+  loadGroupDetail,
+  loadGroupMemberPage,
+  markMembersReadDenied,
   registerComposerHandle,
+  registerMentionOption,
   removeAttachment,
   selectActiveThread,
   selectActiveThreadIsGroup,
+  selectCanMentionAll,
   selectConnectionState,
-  selectMentionLoading,
-  selectMentionOptions,
+  selectGroupMemberSeed,
+  selectMembersReadDenied,
+  selectSendDenied,
   selectReplyToDisplay,
   sendMessage,
   setDraft,
@@ -25,7 +40,7 @@ import {
 } from '../store/actions'
 import { useStore } from '../store/hooks'
 import { registerComposerView } from '../store/viewRefs'
-import type { MentionOption, StagedAttachment } from '../types'
+import type { GroupMember, MentionOption, StagedAttachment } from '../types'
 import Icon from './Icon'
 import LoadingDots from './LoadingDots'
 import type { IconName } from './Icon'
@@ -34,7 +49,6 @@ import '../styles/components/composer.css'
 const MAX_TEXTAREA_HEIGHT = 132
 /** Grace period after blur so a click on a mention entry still lands. */
 const MENTION_BLUR_DELAY = 150
-const MENTION_ITEMS_LIMIT = 50
 
 function iconFor(kind: StagedAttachment['kind']): IconName {
   switch (kind) {
@@ -53,15 +67,20 @@ export default function Composer() {
   const t = useT()
   const draft = useStore(state => state.messages.draft)
   const attachments = useStore(state => state.messages.attachments)
+  const account = useStore(state => state.session.account)
   const activeThread = useStore(selectActiveThread)
   const activeThreadId = useStore(state => state.threads.activeThreadId)
   const mentionAvailable = useStore(selectActiveThreadIsGroup)
-  const mentionOptions = useStore(selectMentionOptions)
-  const mentionLoading = useStore(selectMentionLoading)
+  const canMentionAll = useStore(selectCanMentionAll)
+  const sendDenied = useStore(selectSendDenied)
+  const membersReadDenied = useStore(selectMembersReadDenied)
   const replyTo = useStore(selectReplyToDisplay)
   const connectionState = useStore(selectConnectionState)
+  // Subscribe to group detail updates so a late canMentionAll=false hides @所有人.
+  useStore(state => state.messages.groupDetailVersion)
 
   const disabled = connectionState === 'offline'
+  const mentionsBlocked = sendDenied || membersReadDenied
   // The shell has no sending flag (the Vue shell never passed one either):
   // queued sends are shown on the optimistic bubble instead. The branch is kept
   // so the send button markup stays identical to the Vue component.
@@ -83,14 +102,84 @@ export default function Composer() {
   const [mentionQuery, setMentionQuery] = useState('')
   const [mentionTriggerStart, setMentionTriggerStart] = useState(-1)
   const [mentionActive, setMentionActive] = useState(0)
+  const [mentionState, setMentionState] = useState<MemberDirectoryState | null>(null)
+  const mentionControllerRef = useRef<MemberDirectoryController | null>(null)
+  const mentionControllerKeyRef = useRef('')
 
-  const mentionItems = buildMentionItems(mentionOptions, mentionQuery)
-
-  function closeMention(): void {
+  const closeMention = useCallback((): void => {
+    mentionControllerRef.current?.close()
     setMentionOpen(false)
     setMentionQuery('')
     setMentionTriggerStart(-1)
+    setMentionActive(0)
+  }, [])
+
+  function mentionController(threadId: string): MemberDirectoryController | null {
+    if (!account || !threadId)
+      return null
+    const key = `${account.id}:${threadId}`
+    if (mentionControllerRef.current && mentionControllerKeyRef.current === key)
+      return mentionControllerRef.current
+    mentionControllerRef.current?.close()
+    const controller = new MemberDirectoryController({
+      accountId: account.id,
+      roomId: threadId,
+      loadPage: request => loadGroupMemberPage(
+        request.accountId,
+        request.roomId,
+        request.query,
+        request.cursor,
+      ),
+      seed: selectGroupMemberSeed(threadId),
+      mergeSeedOnSearch: true,
+      onChange: (next) => {
+        if (next.phase === 'denied')
+          markMembersReadDenied()
+        setMentionState(next)
+      },
+    })
+    mentionControllerRef.current = controller
+    mentionControllerKeyRef.current = key
+    setMentionState(controller.getState())
+    return controller
   }
+
+  // A conversation switch closes the picker and invalidates its requests.
+  useEffect(() => {
+    closeMention()
+    clearRegisteredMentionOptions()
+    return () => {
+      mentionControllerRef.current?.close()
+      mentionControllerRef.current = null
+      mentionControllerKeyRef.current = ''
+    }
+  }, [account?.id, activeThreadId, closeMention])
+
+  // Going offline stops the picker's requests; reconnecting resumes them.
+  useEffect(() => {
+    if (!mentionOpen)
+      return
+    mentionControllerRef.current?.setOffline(connectionState !== 'online')
+  }, [connectionState, mentionOpen])
+
+  // Stable insertion API for the member directory (registered handle).
+  const insertStateRef = useRef({ draft, disabled, mentionAvailable, sendDenied, membersReadDenied, canMentionAll })
+  insertStateRef.current = { draft, disabled, mentionAvailable, sendDenied, membersReadDenied, canMentionAll }
+  const insertMention = useCallback((option: MentionOption): void => {
+    const current = insertStateRef.current
+    if (current.disabled || !current.mentionAvailable || current.sendDenied || current.membersReadDenied)
+      return
+    if (option.all && !current.canMentionAll)
+      return
+    const el = textareaRef.current
+    const caret = el?.selectionStart ?? current.draft.length
+    const result = insertMentionToken(current.draft, caret, option)
+    registerMentionOption(option)
+    pendingSelectionRef.current = result.caret
+    setDraft(result.text)
+    closeMention()
+    el?.focus()
+  }, [closeMention])
 
   function cancelMentionBlur(): void {
     if (mentionBlurTimer.current !== null) {
@@ -149,6 +238,23 @@ export default function Composer() {
     }
   }
 
+  /** Opens the controller for this group and seeds it from the local cache. */
+  function openMention(query: string, triggerStart: number): void {
+    const threadId = activeThreadId ?? ''
+    const controller = mentionController(threadId)
+    if (!controller)
+      return
+    controller.setSeed(selectGroupMemberSeed(threadId))
+    controller.open()
+    setMentionOpen(true)
+    setMentionQuery(query)
+    setMentionTriggerStart(triggerStart)
+    setMentionActive(0)
+    if (query)
+      controller.setQuery(query)
+    void loadGroupDetail(threadId)
+  }
+
   /**
    * Detects an '@keyword' fragment before the caret: it must follow the start
    * of the text or whitespace and must not contain the mention separator
@@ -156,8 +262,9 @@ export default function Composer() {
    */
   function detectMention(value?: string, caret?: number): void {
     cancelMentionBlur()
-    if (!mentionAvailable || disabled) {
-      closeMention()
+    if (!mentionAvailable || disabled || mentionsBlocked) {
+      if (mentionOpen)
+        closeMention()
       return
     }
     const el = textareaRef.current
@@ -168,13 +275,14 @@ export default function Composer() {
       closeMention()
       return
     }
-    const wasClosed = !mentionOpen
-    setMentionOpen(true)
+    const triggerStart = at - match[1].length - 1
+    if (!mentionOpen) {
+      openMention(match[1], triggerStart)
+      return
+    }
     setMentionQuery(match[1])
-    setMentionTriggerStart(at - match[1].length - 1)
-    setMentionActive(0)
-    if (wasClosed)
-      void ensureGroupMembers(activeThreadId ?? '')
+    setMentionTriggerStart(triggerStart)
+    mentionControllerRef.current?.setQuery(match[1])
   }
 
   function selectMention(option: MentionOption): void {
@@ -191,12 +299,13 @@ export default function Composer() {
     const token = `@${option.label}\u{2005}`
     pendingSelectionRef.current = start + token.length
     setDraft(value.slice(0, start) + token + value.slice(caret))
+    registerMentionOption(option)
     closeMention()
   }
 
   /** Toolbar @ button: inserts '@' at the caret and opens the picker. */
   function triggerMentionPicker(): void {
-    if (disabled || !mentionAvailable)
+    if (disabled || !mentionAvailable || mentionsBlocked)
       return
     cancelMentionBlur()
     const el = textareaRef.current
@@ -204,13 +313,10 @@ export default function Composer() {
     const caret = el?.selectionStart ?? value.length
     const previous = value[caret - 1] ?? ''
     const prefix = caret > 0 && !/\s/u.test(previous) ? ' ' : ''
-    pendingSelectionRef.current = caret + prefix.length + 1
+    const triggerStart = caret + prefix.length
+    pendingSelectionRef.current = triggerStart + 1
     setDraft(value.slice(0, caret) + prefix + '@' + value.slice(caret))
-    setMentionOpen(true)
-    setMentionQuery('')
-    setMentionTriggerStart(caret + prefix.length)
-    setMentionActive(0)
-    void ensureGroupMembers(activeThreadId ?? '')
+    openMention('', triggerStart)
   }
 
   function openFilePicker(): void {
@@ -253,36 +359,89 @@ export default function Composer() {
     detectMention(target.value, target.selectionStart ?? undefined)
   }
 
+  const mentionEntries = buildMentionEntries(
+    mentionState?.items ?? [],
+    mentionQuery,
+    canMentionAll ? { id: 'notify@all', label: t('所有人'), all: true } : null,
+    account?.ownUsername ?? null,
+  )
+
+  useEffect(() => {
+    if (!mentionOpen)
+      return
+    setMentionActive((current) => {
+      if (mentionEntries.length === 0)
+        return 0
+      if (mentionEntries[current]?.selectable)
+        return current
+      const first = mentionEntries.findIndex(entry => entry.selectable)
+      return first >= 0 ? first : 0
+    })
+  }, [mentionOpen, mentionState, mentionQuery, canMentionAll, account?.ownUsername])
+
+  function moveMentionActive(delta: number): void {
+    if (mentionEntries.length === 0)
+      return
+    let index = mentionActive
+    for (let step = 0; step < mentionEntries.length; step++) {
+      index = (index + delta + mentionEntries.length) % mentionEntries.length
+      if (mentionEntries[index]?.selectable) {
+        setMentionActive(index)
+        return
+      }
+    }
+  }
+
+  /** Closing without inserting puts the caret back after the typed '@'. */
+  function closeMentionRestoringCaret(): void {
+    const caret = mentionCaretAfterTrigger(mentionTriggerStart)
+    closeMention()
+    const el = textareaRef.current
+    if (el) {
+      el.focus()
+      el.selectionStart = caret
+      el.selectionEnd = caret
+    }
+  }
+
   function onKeydown(event: KeyboardEvent<HTMLTextAreaElement>): void {
     if (mentionOpen) {
       if (event.key === 'Escape') {
         event.preventDefault()
-        closeMention()
+        // The picker is the topmost layer; the shell must not close details.
+        event.stopPropagation()
+        closeMentionRestoringCaret()
         return
       }
-      if (event.key === 'ArrowDown' && mentionItems.length > 0) {
+      if (event.key === 'ArrowDown' && mentionEntries.length > 0) {
         event.preventDefault()
-        setMentionActive((mentionActive + 1) % mentionItems.length)
+        moveMentionActive(1)
         return
       }
-      if (event.key === 'ArrowUp' && mentionItems.length > 0) {
+      if (event.key === 'ArrowUp' && mentionEntries.length > 0) {
         event.preventDefault()
-        setMentionActive((mentionActive - 1 + mentionItems.length) % mentionItems.length)
+        moveMentionActive(-1)
         return
       }
-      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && !composingRef.current) {
-        const item = mentionItems[mentionActive]
-        if (item) {
-          event.preventDefault()
-          selectMention(item)
-          return
-        }
-        // Without a selectable entry, collapse the panel and let Enter send.
-        closeMention()
+      if (shouldSelectMentionOnEnter({
+        key: event.key,
+        shiftKey: event.shiftKey,
+        isComposing: event.nativeEvent.isComposing,
+        composing: composingRef.current,
+      })) {
+        // Enter only inserts a mention while the picker is open; it never sends.
+        event.preventDefault()
+        const entry = mentionEntries[mentionActive]
+        if (entry?.selectable)
+          selectMention(entry.option)
+        else
+          closeMention()
+        return
       }
     }
     if (event.key === 'Escape' && showEmoticons) {
       event.preventDefault()
+      event.stopPropagation()
       closeEmoticons()
       return
     }
@@ -316,9 +475,9 @@ export default function Composer() {
   }, [])
 
   useEffect(() => {
-    const handle = { focus }
+    const handle = { focus, insertMention }
     // Two registries exist: the view registry and the action handle that
-    // startReply and sendMessage read. Expose focus to both.
+    // startReply, sendMessage and the member directory read.
     registerComposerView(handle)
     registerComposerHandle(handle)
     return () => {
@@ -329,7 +488,58 @@ export default function Composer() {
         mentionBlurTimer.current = null
       }
     }
-  }, [focus])
+  }, [focus, insertMention])
+
+  const pickerPhase = mentionState?.phase ?? 'loading'
+  const pickerSearching = pickerPhase === 'loading' || pickerPhase === 'searching'
+  const pickerQueryActive = Boolean(mentionQuery.trim())
+  const pickerRetryable = pickerPhase === 'error' || pickerPhase === 'auth'
+  let pickerFailureView: {
+    icon: 'alert' | 'lock' | 'wifi-off'
+    tone: 'warn' | 'bad'
+    title: string
+    copy: string
+  } | null = null
+  if (pickerPhase === 'offline') {
+    pickerFailureView = {
+      icon: 'wifi-off',
+      tone: 'warn',
+      title: t('暂无法读取成员'),
+      copy: t('重新连接后再查看群成员。'),
+    }
+  }
+  else if (pickerPhase === 'denied') {
+    pickerFailureView = {
+      icon: 'lock',
+      tone: 'warn',
+      title: t('无法搜索群成员'),
+      copy: t('当前账号没有群成员读取权限。'),
+    }
+  }
+  else if (pickerPhase === 'notFound') {
+    pickerFailureView = {
+      icon: 'lock',
+      tone: 'warn',
+      title: t('无法查看该群成员'),
+      copy: t('群会话已不可访问。'),
+    }
+  }
+  else if (pickerPhase === 'auth') {
+    pickerFailureView = {
+      icon: 'alert',
+      tone: 'bad',
+      title: t('无法搜索群成员'),
+      copy: t('登录状态已失效，请重新登录。'),
+    }
+  }
+  else if (pickerPhase === 'error') {
+    pickerFailureView = {
+      icon: 'alert',
+      tone: 'bad',
+      title: t('群成员搜索失败'),
+      copy: t('请稍后重试。'),
+    }
+  }
 
   return (
     <footer className="composer">
@@ -417,34 +627,160 @@ export default function Composer() {
 
         {mentionOpen
           ? (
-            <div className="mention-panel">
-              {mentionLoading && mentionOptions.length === 0
-                ? (
-                  <div className="mention-empty">
-                    <LoadingDots />
-                    {t('成员加载中…')}
-                  </div>
-                )
-                : mentionItems.length === 0
-                  ? <div className="mention-empty">{t('没有匹配的成员')}</div>
-                  : (
-                    <div className="mention-list scrollbar-thin">
-                      {mentionItems.map((item, index) => (
-                        <button
-                          key={item.id}
-                          className={index === mentionActive ? 'mention-item active' : 'mention-item'}
-                          type="button"
-                          title={item.id}
-                          onMouseDown={event => event.preventDefault()}
-                          onClick={() => selectMention(item)}
-                        >
-                          <span className="mention-at">@</span>
-                          <span className="mention-label">{item.label}</span>
-                          {item.all ? <span className="mention-tag">{t('全体成员')}</span> : null}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+            <div className="mention-panel" role="dialog" aria-label={t('提及成员')}>
+              <div className="mention-head">
+                <strong>{t('提及成员')}</strong>
+                <button
+                  className="mention-close"
+                  type="button"
+                  title={t('关闭提及选择器')}
+                  aria-label={t('关闭提及选择器')}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={closeMentionRestoringCaret}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+              <div className="mention-body">
+                {membersReadDenied
+                  ? (
+                    <MentionStatus
+                      icon="lock"
+                      tone="warn"
+                      title={t('无法搜索群成员')}
+                      copy={t('当前账号没有群成员读取权限。')}
+                    />
+                  )
+                  : sendDenied
+                    ? (
+                      <MentionStatus
+                        icon="lock"
+                        tone="warn"
+                        title={t('当前账号没有发送权限')}
+                        copy={t('不能插入提及。')}
+                      />
+                    )
+                    : connectionState !== 'online'
+                      ? (
+                        <MentionStatus
+                          icon="wifi-off"
+                          tone="warn"
+                          title={t('暂无法读取成员')}
+                          copy={t('重新连接后再查看群成员。')}
+                        />
+                      )
+                      : pickerFailureView
+                        ? (
+                          <MentionStatus
+                            icon={pickerFailureView.icon}
+                            tone={pickerFailureView.tone}
+                            title={pickerFailureView.title}
+                            copy={pickerFailureView.copy}
+                            action={pickerRetryable
+                              ? { label: t('重试'), onClick: () => mentionControllerRef.current?.retry() }
+                              : undefined}
+                          />
+                        )
+                        : (
+                          <>
+                            {pickerSearching
+                              ? (
+                                <p className="mention-status-text" role="status">
+                                  {pickerQueryActive ? t('正在搜索群成员…') : t('正在读取群成员…')}
+                                </p>
+                              )
+                              : null}
+
+                            {!pickerQueryActive && mentionEntries.length > 0
+                              ? <p className="mention-meta"><span>{t('缓存成员')}</span></p>
+                              : null}
+
+                            {mentionEntries.length > 0
+                              ? (
+                                <div className="mention-list scrollbar-thin" role="listbox" aria-label={t('可提及的成员')}>
+                                  {mentionEntries.map((entry, index) => entry.self
+                                    ? (
+                                      <div key={entry.option.id} className="mention-item is-static">
+                                        <span className="mention-at">@</span>
+                                        <span className="mention-label">{entry.option.label}</span>
+                                        <span className="mention-self">{t('我')}</span>
+                                      </div>
+                                    )
+                                    : (
+                                      <button
+                                        key={entry.option.id}
+                                        className={index === mentionActive ? 'mention-item active' : 'mention-item'}
+                                        type="button"
+                                        role="option"
+                                        aria-selected={index === mentionActive}
+                                        title={entry.option.all ? t('所有人') : entry.option.label}
+                                        onMouseDown={event => event.preventDefault()}
+                                        onClick={() => selectMention(entry.option)}
+                                      >
+                                        <span className="mention-at">@</span>
+                                        <span className="mention-label">{entry.option.label}</span>
+                                        {entry.option.all ? <span className="mention-tag">{t('全体成员')}</span> : null}
+                                      </button>
+                                    ))}
+                                </div>
+                              )
+                              : pickerSearching
+                                ? (
+                                  <div className="mention-skeleton" aria-hidden="true">
+                                    {Array.from({ length: 2 }, (_, index) => (
+                                      <div key={index} className="mention-skeleton-row">
+                                        <span className="mention-skeleton-at" />
+                                        <span className="mention-skeleton-line" />
+                                      </div>
+                                    ))}
+                                  </div>
+                                )
+                                : (
+                                  <div className="mention-empty">
+                                    {pickerQueryActive ? t('未找到匹配成员') : t('暂无可显示的群成员')}
+                                  </div>
+                                )}
+
+                            {mentionState?.pageError
+                              ? (
+                                <MentionStatus
+                                  icon="alert"
+                                  tone="bad"
+                                  title={t('未能加载更多')}
+                                  copy={t('已显示的成员仍可查看。')}
+                                  action={{ label: t('重试'), onClick: () => mentionControllerRef.current?.retryPage() }}
+                                />
+                              )
+                              : mentionState?.loadingMore
+                                ? (
+                                  <div className="mention-page-more" role="status">
+                                    <p className="mention-status-text">{t('正在读取更多成员…')}</p>
+                                    <div
+                                      className="mention-progress"
+                                      role="progressbar"
+                                      aria-label={t('成员加载进度')}
+                                    >
+                                      <span className="indeterminate" />
+                                    </div>
+                                  </div>
+                                )
+                                : mentionState?.nextCursor && mentionEntries.length > 0
+                                  ? (
+                                    <button
+                                      type="button"
+                                      className="mention-load-more"
+                                      onMouseDown={event => event.preventDefault()}
+                                      onClick={() => mentionControllerRef.current?.loadMore()}
+                                    >
+                                      {t('加载更多')}
+                                    </button>
+                                  )
+                                  : mentionEntries.length > 0
+                                    ? <p className="mention-last">{t('已显示所有可用结果')}</p>
+                                    : null}
+                          </>
+                        )}
+              </div>
             </div>
           )
           : null}
@@ -488,8 +824,10 @@ export default function Composer() {
             <button
               className="tool-button"
               type="button"
-              title={mentionAvailable ? t('提及群成员') : t('群聊中可提及成员')}
-              disabled={disabled || !mentionAvailable}
+              title={mentionsBlocked
+                ? t('当前账号没有发送权限')
+                : mentionAvailable ? t('提及群成员') : t('群聊中可提及成员')}
+              disabled={disabled || !mentionAvailable || mentionsBlocked}
               onClick={triggerMentionPicker}
             >
               <Icon name="at" size={16} />
@@ -517,16 +855,72 @@ export default function Composer() {
   )
 }
 
-/** Filters the mention entries the way the Vue computed property did. */
-function buildMentionItems(options: MentionOption[], query: string): MentionOption[] {
-  const needle = query.trim().toLowerCase()
-  const all = options.filter(option => option.all)
-  const rest = options.filter(option => !option.all)
-  const matched = needle
-    ? rest.filter(option => option.label.toLowerCase().includes(needle) || option.id.toLowerCase().includes(needle))
-    : rest
-  const allMatched = needle
-    ? all.filter(option => option.label.toLowerCase().includes(needle))
-    : all
-  return [...allMatched, ...matched].slice(0, MENTION_ITEMS_LIMIT)
+type MentionEntry = {
+  option: MentionOption
+  member: GroupMember | null
+  self: boolean
+  selectable: boolean
+}
+
+/**
+ * Picker rows: @所有人 only without a query and only when permitted, then the
+ * merged cache/server members. The signed-in member is shown with a badge but
+ * cannot be mentioned.
+ */
+function buildMentionEntries(
+  members: GroupMember[],
+  query: string,
+  all: MentionOption | null,
+  ownUsername: string | null,
+): MentionEntry[] {
+  const entries: MentionEntry[] = []
+  if (!query.trim() && all)
+    entries.push({ option: all, member: null, self: false, selectable: true })
+  for (const member of members) {
+    const self = isSelfMember(member, ownUsername)
+    entries.push({
+      option: { id: member.id, label: memberMentionLabel(member) },
+      member,
+      self,
+      selectable: !self,
+    })
+  }
+  return entries
+}
+
+function MentionStatus({
+  icon,
+  tone,
+  title,
+  copy,
+  action,
+}: {
+  icon: 'alert' | 'lock' | 'wifi-off'
+  tone: 'warn' | 'bad'
+  title: string
+  copy: string
+  action?: { label: string, onClick: () => void }
+}) {
+  return (
+    <div className={`mention-status ${tone}`} role="status">
+      <Icon name={icon} size={15} />
+      <div className="mention-status-main">
+        <strong>{title}</strong>
+        <p>{copy}</p>
+        {action
+          ? (
+            <button
+              type="button"
+              className="mention-retry"
+              onMouseDown={event => event.preventDefault()}
+              onClick={action.onClick}
+            >
+              <Icon name="refresh" size={12} />
+              {action.label}
+            </button>
+          )
+          : null}
+      </div>
+    </div>
+  )
 }

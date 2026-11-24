@@ -105,12 +105,70 @@
   left: 8px;
   bottom: calc(100% + 10px);
   z-index: 30;
-  width: min(264px, calc(100vw - 120px));
+  display: flex;
+  flex-direction: column;
+  width: min(320px, calc(100vw - 20px));
+  max-height: min(420px, 62dvh);
   padding: 6px;
   border: 1px solid var(--border-strong);
   border-radius: 14px;
   background: var(--panel-elevated);
   box-shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+}
+
+.mention-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 2px 2px 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.mention-head strong {
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.mention-close {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-soft);
+}
+
+.mention-close:hover {
+  background: var(--panel-hover);
+  color: var(--text);
+}
+
+.mention-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.mention-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 2px 2px 5px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.mention-status-text {
+  margin: 2px 2px 6px;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .mention-empty {
@@ -126,7 +184,7 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-height: 216px;
+  max-height: min(240px, 36dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -150,6 +208,10 @@
   background: var(--panel-hover);
 }
 
+.mention-item.is-static {
+  cursor: default;
+}
+
 .mention-at {
   flex: 0 0 auto;
   color: var(--accent);
@@ -159,9 +221,7 @@
 .mention-label {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: 12px;
 }
 
@@ -172,6 +232,179 @@
   background: var(--accent-soft);
   color: var(--accent-strong);
   font-size: 10px;
+}
+
+.mention-self {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--panel-hover);
+  color: var(--text-soft);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.mention-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 2px 0 4px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-soft);
+}
+
+.mention-status > svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--accent);
+}
+
+.mention-status.warn {
+  border-color: color-mix(in srgb, var(--warning) 28%, transparent);
+  background: color-mix(in srgb, var(--warning) 7%, var(--panel));
+}
+
+.mention-status.warn > svg {
+  color: var(--warning);
+}
+
+.mention-status.bad {
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  background: color-mix(in srgb, var(--danger) 7%, var(--panel));
+}
+
+.mention-status.bad > svg {
+  color: var(--danger);
+}
+
+.mention-status-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.mention-status-main strong {
+  display: block;
+  font-size: 11.5px;
+}
+
+.mention-status-main p {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.mention-retry,
+.mention-load-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-top: 7px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.mention-retry:hover,
+.mention-load-more:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.mention-load-more {
+  width: 100%;
+  margin-top: 5px;
+}
+
+.mention-page-more {
+  padding-top: 5px;
+}
+
+.mention-progress {
+  height: 3px;
+  margin-top: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--panel-hover);
+}
+
+.mention-progress > span {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.mention-progress > span.indeterminate {
+  animation: mention-progress 1.2s ease-in-out infinite;
+}
+
+.mention-last {
+  margin: 6px 0 1px;
+  color: var(--muted);
+  font-size: 10.5px;
+  text-align: center;
+}
+
+.mention-skeleton {
+  display: grid;
+  gap: 3px;
+}
+
+.mention-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+}
+
+.mention-skeleton-at,
+.mention-skeleton-line {
+  display: block;
+  background: var(--panel-hover);
+  animation: mention-pulse 1.4s ease-in-out infinite;
+}
+
+.mention-skeleton-at {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  border-radius: 4px;
+}
+
+.mention-skeleton-line {
+  width: 45%;
+  height: 9px;
+  border-radius: 6px;
+}
+
+.mention-skeleton-row:nth-child(2n) .mention-skeleton-line {
+  width: 62%;
+}
+
+@keyframes mention-progress {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(350%); }
+}
+
+@keyframes mention-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mention-progress > span.indeterminate,
+  .mention-skeleton-at,
+  .mention-skeleton-line {
+    animation: none;
+  }
 }
 
 .tool-button.active {
@@ -445,7 +678,11 @@
 
 .tool-button:focus-visible,
 .staged-remove:focus-visible,
-.send-button:focus-visible {
+.send-button:focus-visible,
+.mention-item:focus-visible,
+.mention-close:focus-visible,
+.mention-retry:focus-visible,
+.mention-load-more:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }

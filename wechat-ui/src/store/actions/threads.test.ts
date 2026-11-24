@@ -635,7 +635,7 @@ describe('selectThread', () => {
       error: 'old error',
     })
     const focus = vi.fn()
-    registerComposerHandle({ focus })
+    registerComposerHandle({ focus, insertMention: vi.fn() })
     vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message({ id: 'fresh-1' })], nextCursor: 'next' })
 
     await selectThread(getState().threads.items[0])

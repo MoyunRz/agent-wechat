@@ -17,6 +17,8 @@ import {
   PERSISTED_MESSAGE_THREADS,
   THREAD_CACHE_LIMIT,
   flags,
+  groupDetailCache,
+  groupMemberCursors,
   groupMembersCache,
   localMediaUrls,
   recentMessages,
@@ -390,23 +392,38 @@ describe('mention picker', () => {
     expect(selectMentionLoading()).toBe(false)
   })
 
-  it('loads group members with cursor paging and skips cached or non-group rows', async () => {
+  it('loads the first group member page with the shared page size', async () => {
     const listSpy = vi.spyOn(wechatApi, 'listGroupMembers')
       .mockResolvedValueOnce({ items: [member({ id: 'wxid_a' })], nextCursor: 'page-2' })
-      .mockResolvedValueOnce({ items: [member({ id: 'wxid_b' })], nextCursor: null })
     setSession({ account: account() })
 
     await ensureGroupMembers('room@chatroom')
-    expect(listSpy).toHaveBeenCalledTimes(2)
-    expect(listSpy).toHaveBeenNthCalledWith(1, 'account-1', 'room@chatroom', 200, null)
-    expect(listSpy).toHaveBeenNthCalledWith(2, 'account-1', 'room@chatroom', 200, 'page-2')
-    expect(groupMembersCache.get('room@chatroom')?.map(item => item.id)).toEqual(['wxid_a', 'wxid_b'])
+    expect(listSpy).toHaveBeenCalledTimes(1)
+    expect(listSpy).toHaveBeenNthCalledWith(1, 'account-1', 'room@chatroom', 50, null, undefined)
+    expect(groupMembersCache.get('room@chatroom')?.map(item => item.id)).toEqual(['wxid_a'])
+    expect(groupMemberCursors.get('room@chatroom')).toBe('page-2')
     expect(getState().messages.groupMembersLoading).toBe(false)
 
     // A cached conversation and a direct conversation make no request.
     await ensureGroupMembers('room@chatroom')
     await ensureGroupMembers('thread-1')
-    expect(listSpy).toHaveBeenCalledTimes(2)
+    expect(listSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('hides @所有人 only when the group profile explicitly forbids it', () => {
+    const group = groupThread()
+    setThreads({ items: [group], activeThreadId: group.id })
+    groupMembersCache.set(group.id, [member({ id: 'wxid_a', displayName: 'Alice' })])
+
+    // No profile yet (older servers omit the field): keep the option.
+    expect(selectMentionOptions().some(option => option.all)).toBe(true)
+
+    groupDetailCache.set(group.id, { id: group.id, roomId: group.id, canMentionAll: true })
+    expect(selectMentionOptions().some(option => option.all)).toBe(true)
+
+    groupDetailCache.set(group.id, { id: group.id, roomId: group.id, canMentionAll: false })
+    expect(selectMentionOptions().some(option => option.all)).toBe(false)
+    groupDetailCache.delete(group.id)
   })
 
   it('evicts the oldest member list beyond the cache limit', async () => {
@@ -1219,7 +1236,7 @@ describe('reply quoting', () => {
 
   it('quotes only server-backed messages and focuses the composer', () => {
     const focus = vi.fn()
-    registerComposerHandle({ focus })
+    registerComposerHandle({ focus, insertMention: vi.fn() })
 
     startReply(message({ id: 'local', serverId: null }))
     expect(getState().messages.replyTo).toBeNull()

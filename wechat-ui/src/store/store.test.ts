@@ -139,10 +139,13 @@ describe('state slices', () => {
       streamStatus: 'idle',
       manualRefreshing: false,
       friendRequestCount: 0,
+      sendDenied: false,
+      membersReadDenied: false,
     })
     expect(state.threads.items).toEqual([])
     expect(state.threads.filterMode).toBe('all')
     expect(state.threads.activeThreadId).toBeNull()
+    expect(state.threads.membersOpen).toBe(false)
     expect(state.threads.contactNames).toBeInstanceOf(Map)
     expect(state.threads.friendNames).toBeInstanceOf(Set)
     expect(state.threads.allReadAt).toBe(0)
@@ -152,6 +155,7 @@ describe('state slices', () => {
     expect(state.messages.draft).toBe('')
     expect(state.messages.attachments).toEqual([])
     expect(state.messages.searchOpen).toBe(false)
+    expect(state.messages.groupDetailVersion).toBe(0)
     expect(state.ui).toEqual({
       themeId: 'blue',
       bubbleFontSize: DEFAULT_BUBBLE_FONT_SIZE,
