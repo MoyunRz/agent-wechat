@@ -1035,7 +1035,7 @@ export const scenes = [
     setup: standardWorld,
     target: () => ({ account: ACCOUNT.id }),
     ready: async ({ page, expect }) => {
-      await expect(page.locator(".contacts-panel h2")).toHaveText("Contacts");
+      await expect(page.getByRole("heading", { name: "Contacts", exact: true })).toBeVisible();
       await expect(contactRow(page, "Mei Chen")).toBeVisible();
       await expect(contactRow(page, "Daniel Park")).toBeVisible();
     },
