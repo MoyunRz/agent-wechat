@@ -77,6 +77,140 @@ const contactRow = (page, name) => page.locator(".contact-row").filter({ has: pa
  */
 const qr = (page) => [page.locator(".qr-frame img")];
 
+/**
+ * `standardWorld` plus the signed-in account's own username. The member
+ * directory marks the row of the account itself by that username.
+ */
+async function groupMemberWorld(sim) {
+  const world = await standardWorld(sim);
+  const account = await sim.client.account(ACCOUNT.id);
+  return { ...world, ownUsername: typeof account.ownUsername === "string" ? account.ownUsername : null };
+}
+
+/**
+ * Seven members for the Weekend trip directory: the signed-in account, the two
+ * saved contacts, and people outside the contact list. Only saved contacts open
+ * a profile card. Two of the others match a search for "Lin".
+ */
+function groupMemberFixtures(ownUsername) {
+  const self = ownUsername ?? "sim_main";
+  return [
+    { id: self, username: self, displayName: "Alex Morgan", roomDisplayName: "Alex" },
+    { id: "sim_mei", username: "sim_mei", displayName: "Mei Chen", roomDisplayName: "Mei C.", nickname: "meimei" },
+    { id: "sim_daniel", username: "sim_daniel", displayName: "Daniel Park", nickname: "dpark" },
+    { id: "sim_lin", username: "sim_lin", displayName: "Lin Xiaoyu", roomDisplayName: "Lin", nickname: "xiaoyu" },
+    { id: "sim_ailing", username: "sim_ailing", displayName: "Ailing Zhou", roomDisplayName: "Ailing", nickname: "zhou" },
+    { id: "sim_priya", username: "sim_priya", displayName: "Priya Nair", roomDisplayName: "Priya" },
+    { id: "sim_tomas", username: "sim_tomas", displayName: "Tomás Rivera", nickname: "tomas" },
+  ];
+}
+
+/** The fields the daemon's member search matches, joined for a local filter. */
+function memberSearchText(member) {
+  return [member.displayName, member.roomDisplayName, member.nickname, member.alias, member.mentionName, member.username]
+    .map((value) => value?.trim() ?? "")
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+}
+
+/** Serves the synthetic member directory, filtered by the same multi-word search the daemon applies. */
+async function mockGroupMembers(page, ownUsername) {
+  const members = groupMemberFixtures(ownUsername);
+  await page.route("**/v1/accounts/*/groups/*/members*", (route) => {
+    if (route.request().method() !== "GET")
+      return route.continue();
+    const search = new URL(route.request().url()).searchParams.get("search")?.trim().toLowerCase() ?? "";
+    const terms = search.split(/\s+/).filter(Boolean);
+    const items = terms.length
+      ? members.filter((member) => terms.every((term) => memberSearchText(member).includes(term)))
+      : members;
+    return route.fulfill({ json: { items, nextCursor: null } });
+  });
+}
+
+/** Opens the conversation details of a group and then its member directory. */
+async function openGroupMembers(page) {
+  await page.getByRole("button", { name: "Conversation details", exact: true }).click();
+  await page.getByRole("button", { name: "View members", exact: true }).click();
+  // The directory's title is translated from the same source string as a message
+  // label, so its accessible name is not stable across catalogues; the panel
+  // element itself is.
+  const panel = page.locator('section.members-panel[role="dialog"]');
+  await panel.waitFor();
+  return panel;
+}
+
+/** A synthetic WeCom image bubble and the media lookup that cannot fetch its address. */
+async function mockUnavailableMedia(page) {
+  await page.route(/\/threads\/[^/]+\/messages(?:\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const data = await response.json();
+    const photo = data.items.find(message => message.type === 3);
+    if (photo)
+      data.items.push({ ...photo, id: "scene-wecom-media", serverId: "9010020" });
+    await route.fulfill({ response, json: data });
+  });
+  await page.route("**/media/lookup", async (route) => {
+    const { messageIds } = route.request().postDataJSON();
+    const nativeIds = messageIds.filter(id => !id.startsWith("scene-"));
+    const response = nativeIds.length ? await route.fetch({ postData: { messageIds: nativeIds } }) : null;
+    if (response && !response.ok()) return route.fulfill({ response });
+    const data = response ? await response.json() : { items: [] };
+    for (const messageId of messageIds.filter(id => id.startsWith("scene-")))
+      data.items.push({
+        messageId,
+        assets: [{ id: "wecom", kind: "image", variant: "normal", state: "unsupported", reason: "tp_media_dns_not_public", retryable: false }],
+        error: null,
+      });
+    await route.fulfill({ json: data });
+  });
+}
+
+/** A Channels video card whose download is halfway through, served from synthetic assets. */
+async function mockChannelsVideo(page) {
+  const coverUrl = "/v1/scene-channels-cover";
+  const cover = { id: "cover", kind: "image", variant: "thumbnail", state: "available", contentUrl: coverUrl };
+  await page.route(`**${coverUrl}`, route => route.fulfill({
+    contentType: "image/svg+xml",
+    body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><rect width="320" height="180" fill="#9dd5df"/><path d="M0 156 100 43l72 93L232 65l88 91v24H0Z" fill="#39666a"/></svg>',
+  }));
+  await page.route(/\/threads\/[^/]+\/messages(?:\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const data = await response.json();
+    const photo = data.items.find(message => message.type === 3);
+    if (photo)
+      data.items.push({
+        ...photo,
+        id: "scene-channels-video",
+        serverId: "9010001",
+        type: 49,
+        appMessageType: 51,
+        link: { description: "A walk along the north trail after sunrise.", sourceName: "Trail journal", durationSeconds: 84 },
+      });
+    await route.fulfill({ response, json: data });
+  });
+  await page.route("**/media/lookup", async (route) => {
+    const { messageIds } = route.request().postDataJSON();
+    const nativeIds = messageIds.filter(id => !id.startsWith("scene-"));
+    const response = nativeIds.length ? await route.fetch({ postData: { messageIds: nativeIds } }) : null;
+    if (response && !response.ok()) return route.fulfill({ response });
+    const data = response ? await response.json() : { items: [] };
+    for (const messageId of messageIds.filter(id => id.startsWith("scene-")))
+      data.items.push({
+        messageId,
+        assets: [cover, { id: "video", kind: "video", variant: "normal", state: "pending" }],
+        error: null,
+      });
+    await route.fulfill({ json: data });
+  });
+  const job = { id: "scene-job", state: "running", phase: "downloading", retryable: true, completedBytes: 18 * 1024 ** 2, totalBytes: 30 * 1024 ** 2 };
+  await page.route("**/messages/scene-channels-video/media-transfers", route => route.fulfill({ json: job }));
+  await page.route("**/jobs/scene-job", route => route.fulfill({ json: job }));
+}
+
 /** Synthetic request conversations for visual review; never contact the live service. */
 const requestSceneRows = [
   { id: "fr_scene_casey", peerId: "sim_casey", displayName: "Casey Morgan", direction: "incoming", message: "Hello, we met at the book club.", updatedAt: 1700000800, version: "scene-incoming-v1", isContact: false, actionable: true, attention: true, state: "request_received", history: [{ serverId: "123", message: "Hello, we met at the book club.", createdAt: 1700000800, direction: "incoming" }] },
@@ -330,6 +464,130 @@ export const scenes = [
       await expect(page.getByText("Who is driving on Saturday?")).toBeVisible();
       await expect(page.getByText("I can take my car, it fits four")).toBeVisible();
       await expect(page.locator("img.image-content")).toHaveCount(1);
+    },
+  },
+  {
+    name: "group-members",
+    route: "chat",
+    description: "The group member directory, with the signed-in account marked and saved contacts opening their profile.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: groupMemberWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
+    prepare: async ({ page, world }) => { await mockGroupMembers(page, world.ownUsername); },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Weekend trip");
+    },
+    actions: async ({ page, expect }) => {
+      const panel = await openGroupMembers(page);
+      await expect(panel.locator(".members-meta")).toHaveText("7 members loaded");
+      await expect(panel.locator(".member-row")).toHaveCount(7);
+      for (const name of ["Alex Morgan", "Mei Chen", "Daniel Park", "Lin Xiaoyu", "Ailing Zhou", "Priya Nair", "Tomás Rivera"])
+        await expect(panel.getByText(name, { exact: true })).toBeVisible();
+      // The signed-in account carries the self badge and no row action.
+      const self = panel.locator(".member-row").filter({ hasText: "Alex Morgan" });
+      await expect(self.locator(".member-badge")).toHaveText("Me");
+      await expect(self.locator(".member-main").locator("button")).toHaveCount(0);
+      // Saved contacts open their profile card; other members only offer a mention.
+      const mei = panel.locator(".member-row").filter({ has: page.getByText("Mei Chen", { exact: true }) });
+      await expect(mei.getByRole("button", { name: "Contact details", exact: true })).toBeVisible();
+      const priya = panel.locator(".member-row").filter({ has: page.getByText("Priya Nair", { exact: true }) });
+      await expect(priya.getByRole("button", { name: "Contact details", exact: true })).toHaveCount(0);
+      await expect(priya.getByRole("button", { name: "Mention Priya Nair", exact: true })).toBeVisible();
+      await expect(panel.getByText("All available results shown")).toBeVisible();
+    },
+  },
+  {
+    name: "group-members-search",
+    route: "chat",
+    description: "A search in the group member directory, showing only the matching people outside the cached list.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: groupMemberWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
+    prepare: async ({ page, world }) => { await mockGroupMembers(page, world.ownUsername); },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Weekend trip");
+    },
+    actions: async ({ page, expect }) => {
+      const panel = await openGroupMembers(page);
+      await expect(panel.locator(".member-row")).toHaveCount(7);
+      const search = panel.getByRole("searchbox", { name: "Search group members" });
+      const searchRequest = () => page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname.endsWith("/members") && url.searchParams.get("search") === "Lin";
+      });
+      let request = searchRequest();
+      await search.fill("Lin");
+      await request;
+      await expect(panel.locator(".members-meta")).toHaveText("Search results");
+      await expect(panel.locator(".member-row")).toHaveCount(2);
+      await expect(panel.getByText("Lin Xiaoyu", { exact: true })).toBeVisible();
+      await expect(panel.getByText("Ailing Zhou", { exact: true })).toBeVisible();
+      await expect(panel.getByText("7 members loaded")).toHaveCount(0);
+      // Clearing the field restores the full list without another request.
+      await panel.getByRole("button", { name: "Clear search", exact: true }).click();
+      await expect(panel.locator(".members-meta")).toHaveText("7 members loaded");
+      await expect(panel.locator(".member-row")).toHaveCount(7);
+      // Search again so the captured state is the filtered one.
+      request = searchRequest();
+      await search.fill("Lin");
+      await request;
+      await expect(panel.locator(".member-row")).toHaveCount(2);
+      await expect(panel.locator(".members-meta")).toHaveText("Search results");
+    },
+  },
+  {
+    name: "channels-video-player",
+    route: "chat",
+    description: "The Channels video viewer while its download is halfway, showing the progress bar and byte counts.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => { await mockChannelsVideo(page); },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
+      const card = page.locator('[data-mid="scene-channels-video"]');
+      await expect(card.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+      await expect(card.getByText("01:24", { exact: true })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      const card = page.locator('[data-mid="scene-channels-video"]');
+      const play = card.getByRole("button", { name: "Play", exact: true });
+      const viewer = page.getByRole("dialog", { name: "Channels video" });
+      await play.click();
+      await expect(viewer).toBeVisible();
+      await expect(viewer.getByText("Fetching video", { exact: true })).toBeVisible();
+      await expect(viewer.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "60");
+      await expect(viewer.getByText("18 MB / 30 MB", { exact: true })).toBeVisible();
+      // Closing removes the viewer and its scrim, and returns focus to the card.
+      await page.keyboard.press("Escape");
+      await expect(viewer).toHaveCount(0);
+      await expect(page.locator(".media-viewer-scrim")).toHaveCount(0);
+      await expect(play).toBeFocused();
+      // Reopen so the captured state is the running download.
+      await play.click();
+      await expect(viewer).toBeVisible();
+      await expect(viewer.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "60");
+    },
+  },
+  {
+    name: "wecom-media-error",
+    route: "chat",
+    description: "A WeCom image whose media address cannot be fetched, showing the structured reason without the raw address.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => { await mockUnavailableMedia(page); },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
+      const bubble = page.locator('[data-mid="scene-wecom-media"]');
+      await expect(bubble.getByText("Media address unavailable", { exact: true })).toBeVisible();
+      await expect(bubble.getByText("View it in WeChat on your phone.", { exact: true })).toBeVisible();
+      // Only the structured reason is rendered: no raw error code, XML or address.
+      const text = await bubble.innerText();
+      expect(text).not.toContain("tp_media_dns_not_public");
+      expect(text).not.toContain("<");
+      expect(text).not.toContain("http");
+      await bubble.scrollIntoViewIfNeeded();
     },
   },
   {

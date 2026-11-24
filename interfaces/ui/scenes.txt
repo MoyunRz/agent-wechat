@@ -7,6 +7,7 @@ scene add-contact | route /{server}/{account}/new-chat, viewports desktop+narrow
 scene ai-chat | route /{server}/{account}/chats, viewports desktop+narrow | The AI chat panel, opened from the rail, with no service configured yet.
 scene ai-sessions | route /{server}/{account}/chats, viewports narrow | The AI session list on a phone, with the new-conversation button and the archived section.
 scene ai-settings | route /{server}/{account}/chats, viewports narrow | The AI service settings dialog on a phone, with its model and reasoning selects.
+scene channels-video-player | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | The Channels video viewer while its download is halfway, showing the progress bar and byte counts.
 scene chat-filters | route /{server}/{account}/chats, viewports desktop+compact | The conversation filter tabs, the collapsed service categories and their unread badges.
 scene chat-info | route /{server}/{account}/chats/{thread}/info, viewports desktop+narrow | Details of a group conversation with its cached members and conversation flags.
 scene chat-list | route /{server}/{account}/chats, viewports desktop+narrow | The inbox with its filter tabs and unread badges, and the welcome pane beside it.
@@ -21,6 +22,8 @@ scene friend-request-needs-review | route /{server}/{account}/contacts/requests,
 scene friend-request-review | route /{server}/{account}/contacts/requests, viewports desktop+narrow | One request opened from the inbox, with its greeting, history and accept action.
 scene friend-requests | route /{server}/{account}/contacts/requests, viewports desktop+narrow | The friend-request inbox with received and sent requests and its direction tabs.
 scene group-chat | route /{server}/{account}/chats/{thread}, viewports desktop | A group conversation where each message names its sender, ending in a photo.
+scene group-members | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | The group member directory, with the signed-in account marked and saved contacts opening their profile.
+scene group-members-search | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | A search in the group member directory, showing only the matching people outside the cached list.
 scene image-lightbox | route /{server}/{account}/chats/{thread}/media/{message}, viewports desktop+narrow | The photo viewer opened over a conversation, on the photo Mei sent.
 scene login-qr | route /{server}/{account}/login, viewports desktop+narrow | Sign-in screen of an account that is not signed in, showing the QR code to scan.
 scene message-deep-link | route /{server}/{account}/chats/{thread}/message/{message}, viewports desktop | A conversation opened at one message, which is scrolled into view.
@@ -29,3 +32,4 @@ scene omni-search | route /{server}/{account}/chats, viewports desktop | The ⌘
 scene quoted-replies | route /{server}/{account}/chats/{thread}, viewports desktop+narrow | Quoted replies show the author name supplied with the quote above the quoted excerpt.
 scene settings | route /{server}/{account}/settings, viewports desktop+narrow | The settings popover that opens from its button in the rail.
 scene settings-category | route /{server}/{account}/settings, viewports narrow | A settings category opened from the directory on a phone, covering the tab bar.
+scene wecom-media-error | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | A WeCom image whose media address cannot be fetched, showing the structured reason without the raw address.
