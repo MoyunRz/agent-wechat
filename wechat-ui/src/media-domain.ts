@@ -163,6 +163,39 @@ export function classifyMediaReason(input: MediaReasonInput): MediaReasonInfo | 
   return null
 }
 
+/**
+ * Whether a failed byte read can be tried again.
+ *
+ * A network failure is retryable even when it carries no HTTP status. A
+ * permission or missing response is not: asking again returns the same answer.
+ * Any other structured reason keeps its own retry permission, and without one
+ * it stays non-retryable so the card never claims a retry it cannot offer.
+ */
+export function loadFailureRetryable(input: MediaReasonInput): boolean {
+  const reason = input.reason?.trim().toLowerCase() ?? ''
+  const status = typeof input.status === 'number' ? input.status : null
+
+  if (status === 403 || status === 404 || reason === 'auth_required')
+    return false
+  if (MISSING_REASONS.has(reason) || PERMISSION_REASONS.has(reason))
+    return false
+  if (status === 0 || status === 408 || status === 429 || (status !== null && status >= 500))
+    return true
+  if (NETWORK_REASONS.has(reason))
+    return true
+  if (status === null && !reason)
+    return true
+  return input.retryable === true
+}
+
+/**
+ * A manual retry bumps the load attempt so the read effect runs again even when
+ * every source URL stays the same.
+ */
+export function nextMediaLoadAttempt(current: number): number {
+  return Number.isSafeInteger(current) && current >= 0 ? current + 1 : 1
+}
+
 /** Media kinds a chat bubble can render from the daemon's asset list. */
 export type MediaRenderKind = 'image' | 'voice' | 'video' | 'file'
 

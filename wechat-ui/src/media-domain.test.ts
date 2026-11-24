@@ -5,7 +5,9 @@ import {
   classifyChannelsCard,
   classifyMediaReason,
   formatDuration,
+  loadFailureRetryable,
   mediaFailureFor,
+  nextMediaLoadAttempt,
   videoTaskState,
 } from './media-domain'
 import type { LocalMessage, MediaAsset, MediaJob, MessageMedia } from './types'
@@ -479,6 +481,41 @@ describe('V10 shared media failure reasons', () => {
     expect(locked?.key).toBe('retry')
     expect(locked?.action).toBeNull()
     expect(allowed?.action).toBe('retry')
+  })
+})
+
+describe('F2 retryable media reads', () => {
+  it('treats network failures as retryable and permission or missing answers as final', () => {
+    expect(loadFailureRetryable({ status: 0 })).toBe(true)
+    expect(loadFailureRetryable({ status: 500 })).toBe(true)
+    expect(loadFailureRetryable({ status: 408 })).toBe(true)
+    expect(loadFailureRetryable({ status: 429 })).toBe(true)
+    expect(loadFailureRetryable({ reason: 'network_error' })).toBe(true)
+    expect(loadFailureRetryable({ status: 403 })).toBe(false)
+    expect(loadFailureRetryable({ status: 404 })).toBe(false)
+    expect(loadFailureRetryable({ status: 401, reason: 'auth_required' })).toBe(false)
+    expect(loadFailureRetryable({ reason: 'forbidden' })).toBe(false)
+  })
+
+  it('treats an unknown failure without a status as retryable', () => {
+    expect(loadFailureRetryable({ status: null })).toBe(true)
+  })
+
+  it('keeps an explicit retry permission for other structured reasons', () => {
+    expect(loadFailureRetryable({ reason: 'worker_interrupted', retryable: true })).toBe(true)
+    expect(loadFailureRetryable({ reason: 'media_integrity_failed', retryable: false })).toBe(false)
+  })
+
+  it('gives a retryable read failure a card with a retry action', () => {
+    const failure = classifyMediaReason({ reason: 'network_error', status: 0, retryable: true })
+    expect(failure).toMatchObject({ key: 'retry', action: 'retry' })
+    expect(classifyMediaReason({ status: 403, retryable: false })?.action).toBeNull()
+  })
+
+  it('advances the load attempt so a manual retry reads the same URL again', () => {
+    expect(nextMediaLoadAttempt(0)).toBe(1)
+    expect(nextMediaLoadAttempt(4)).toBe(5)
+    expect(nextMediaLoadAttempt(-1)).toBe(1)
   })
 })
 

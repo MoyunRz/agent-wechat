@@ -6,12 +6,15 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { WechatApiError, wechatApi } from '../api'
 import { splitEmoticonSegments } from '../emoticons'
+import { isNetworkError } from '../errors'
 import { formatClock, isOwnMessage, messageText, messageTypeLabel, threadName } from '../format'
 import { useT } from '../i18n/useT'
 import {
   classifyMediaReason,
   isChannelsMessage,
+  loadFailureRetryable,
   mediaFailureFor,
+  nextMediaLoadAttempt,
   pickMediaAsset,
   type MediaReasonInfo,
   type MediaRenderKind,
@@ -307,6 +310,9 @@ export default function MessageBubble({
   const [videoPlayState, setVideoPlayState] = useState<'idle' | 'loading' | 'ready' | 'failed' | 'waiting'>('idle')
   const [mediaRetrying, setMediaRetrying] = useState(false)
   const [mediaRetryFocus, setMediaRetryFocus] = useState(false)
+  // Bumped by a manual retry so the read effect runs again even when the
+  // content URL did not change.
+  const [mediaLoadAttempt, setMediaLoadAttempt] = useState(0)
 
   useEffect(() => {
     if (!mediaRetryFocus)
@@ -326,6 +332,7 @@ export default function MessageBubble({
     }
     finally {
       setMediaRetrying(false)
+      setMediaLoadAttempt(current => nextMediaLoadAttempt(current))
       setMediaRetryFocus(true)
     }
   }
@@ -371,10 +378,14 @@ export default function MessageBubble({
       if (seq !== mediaLoadSeq.current)
         return
       setSlotUrl(slot, null, false)
-      if (slot === 'image' || slot === 'video' || slot === 'file') {
-        const failure = error instanceof WechatApiError
-          ? classifyMediaReason({ reason: error.code, status: error.status })
-          : null
+      if (slot === 'image' || slot === 'voice' || slot === 'video' || slot === 'file') {
+        const status = error instanceof WechatApiError ? error.status : null
+        const reason = error instanceof WechatApiError
+          ? error.code
+          : (isNetworkError(error) ? 'network_error' : '')
+        // The card claims a retry only when this read can actually be retried.
+        const retryable = loadFailureRetryable({ status, reason })
+        const failure = classifyMediaReason({ reason, status, retryable })
         if (failure)
           setMediaReadFailure(previous => ({ ...previous, [slot]: failure }))
       }
@@ -395,9 +406,10 @@ export default function MessageBubble({
     void loadMediaObjectUrl('file', fileContentUrl, seq)
     void loadMediaObjectUrl('poster', posterContentUrl, seq)
     void loadMediaObjectUrl('video', readyVideoContentUrl, seq, false)
-    // The Vue watcher tracked exactly these five source URLs.
+    // The Vue watcher tracked exactly these five source URLs. A manual retry
+    // also bumps `mediaLoadAttempt` so unchanged URLs are read again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageContentUrl, voiceContentUrl, fileContentUrl, posterContentUrl, readyVideoContentUrl])
+  }, [imageContentUrl, voiceContentUrl, fileContentUrl, posterContentUrl, readyVideoContentUrl, mediaLoadAttempt])
 
   useEffect(() => () => {
     mediaLoadSeq.current += 1
