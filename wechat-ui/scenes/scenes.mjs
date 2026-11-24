@@ -589,6 +589,23 @@ export const scenes = [
       expect(text).not.toContain("http");
       await bubble.scrollIntoViewIfNeeded();
     },
+    actions: async ({ page, expect }) => {
+      // Center the card so a tall wrapped layout is not captured against the
+      // viewport edge, then assert the whole card is on screen.
+      const card = page.locator('[data-mid="scene-wecom-media"] .media-failure');
+      await expect(card).toBeVisible();
+      await card.evaluate(element => element.scrollIntoView({ block: "center" }));
+      await expect.poll(async () => {
+        const box = await card.boundingBox();
+        const viewport = page.viewportSize();
+        if (!box || !viewport) return "missing";
+        if (box.y < 0 || box.y + box.height > viewport.height)
+          return `${Math.round(box.y)}..${Math.round(box.y + box.height)} of ${viewport.height}`;
+        return "inside";
+      }).toBe("inside");
+      await expect(card.getByText("Media address unavailable", { exact: true })).toBeVisible();
+      await expect(card.getByText("View it in WeChat on your phone.", { exact: true })).toBeVisible();
+    },
   },
   {
     name: "quoted-replies",
