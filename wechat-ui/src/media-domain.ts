@@ -163,6 +163,89 @@ export function classifyMediaReason(input: MediaReasonInput): MediaReasonInfo | 
   return null
 }
 
+/** Media kinds a chat bubble can render from the daemon's asset list. */
+export type MediaRenderKind = 'image' | 'voice' | 'video' | 'file'
+
+/** True when the asset's declared kind or content type serves a render kind. */
+function assetMatchesKind(asset: MediaAsset, kind: MediaRenderKind): boolean {
+  const text = `${asset.kind ?? ''} ${asset.contentType ?? ''}`.toLowerCase()
+  switch (kind) {
+    case 'image':
+      return text.includes('image') || text.includes('sticker')
+    case 'voice':
+      return text.includes('audio') || text.includes('voice')
+    case 'video':
+      return text.includes('video')
+    default:
+      return text.includes('file') || text.includes('document') || Boolean(asset.filename?.trim())
+  }
+}
+
+function assetRank(asset: MediaAsset): number {
+  const variant = (asset.variant ?? '').toLowerCase()
+  if (variant.includes('standard'))
+    return 0
+  if (variant.includes('best') || variant.includes('original') || variant.includes('source') || variant.includes('full'))
+    return 1
+  if (variant.includes('thumb') || variant.includes('preview') || variant.includes('small'))
+    return 3
+  return 2
+}
+
+/** Picks the best available asset of one render kind, like the Vue computed. */
+export function pickMediaAsset(assets: MediaAsset[], kind: MediaRenderKind): MediaAsset | null {
+  const available = assets
+    .filter(asset => asset.state === 'available' && Boolean(asset.contentUrl?.trim()))
+    .slice()
+    .sort((a, b) => assetRank(a) - assetRank(b))
+  if (available.length === 0)
+    return null
+
+  const matched = available.filter(asset => assetMatchesKind(asset, kind))
+  if (matched.length > 0)
+    return matched[0]
+
+  // The upstream may omit kind/contentType; a single generic asset still works.
+  const generic = available.filter(asset => !asset.kind && !asset.contentType)
+  return generic[0] ?? null
+}
+
+export type MediaFailureLookup = {
+  kind: MediaRenderKind
+  assets: MediaAsset[]
+  media: MessageMedia | null | undefined
+  /** Connection is online; offline cards offer no network action. */
+  online: boolean
+  /** Message type; a sticker (47) stays readable from cache while offline. */
+  messageType: number
+  /** Failure already observed while reading the chosen copy in this bubble. */
+  readFailure?: MediaReasonInfo | null
+}
+
+/**
+ * Structured failure of the copy a bubble renders, or null when there is
+ * nothing to report. A matching available asset always wins so valid cached
+ * bytes never show a failure card. Every render kind, voice included, goes
+ * through the same mapping and its retryable gate.
+ */
+export function mediaFailureFor(input: MediaFailureLookup): MediaReasonInfo | null {
+  const matching = input.assets.filter(asset => assetMatchesKind(asset, input.kind))
+  if (pickMediaAsset(input.assets, input.kind))
+    return input.readFailure ?? null
+  if (!input.online && input.messageType !== 47)
+    return { key: 'retry', title: '暂无法获取媒体', hint: '账号离线。', action: null }
+  const asset = matching.find(asset => Boolean(asset.reason)
+    || asset.state === 'expired'
+    || asset.state === 'unsupported'
+    || asset.state === 'failed') ?? null
+  const reason = input.media?.error ?? asset?.reason ?? null
+  const state = asset?.state ?? input.media?.state ?? null
+  const status = input.media?.errorStatus ?? null
+  if (!reason && status === null && state !== 'unsupported' && state !== 'expired' && state !== 'failed')
+    return null
+  return classifyMediaReason({ reason, status, state, retryable: asset?.retryable })
+}
+
 /** True for a Channels (视频号) message: subtype 51 with its card payload. */
 export function isChannelsMessage(message: Pick<LocalMessage, 'appMessageType' | 'link'>): boolean {
   return message.appMessageType === 51 && Boolean(message.link)

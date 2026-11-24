@@ -5,6 +5,7 @@ import {
   classifyChannelsCard,
   classifyMediaReason,
   formatDuration,
+  mediaFailureFor,
   videoTaskState,
 } from './media-domain'
 import type { LocalMessage, MediaAsset, MediaJob, MessageMedia } from './types'
@@ -398,6 +399,86 @@ describe('V10 shared media failure reasons', () => {
       title: '校验失败',
       hint: '文件校验未通过，可重试获取。',
     })
+  })
+
+  it('renders a failed voice copy through the same mapping as other media', () => {
+    const voice = asset({
+      id: 'voice-1',
+      kind: 'voice',
+      contentType: 'audio/silk',
+      state: 'expired',
+      reason: 'media_expired',
+      retryable: true,
+    })
+    const image = asset({
+      id: 'image-1',
+      kind: 'image',
+      contentType: 'image/jpeg',
+      state: 'expired',
+      reason: 'media_expired',
+      retryable: true,
+    })
+    const voiceFailure = mediaFailureFor({
+      kind: 'voice',
+      assets: [voice],
+      media: media([voice], { state: 'expired' }),
+      online: true,
+      messageType: 34,
+    })
+    const imageFailure = mediaFailureFor({
+      kind: 'image',
+      assets: [image],
+      media: media([image], { state: 'expired' }),
+      online: true,
+      messageType: 3,
+    })
+    expect(voiceFailure?.key).toBe('expired')
+    expect(voiceFailure?.action).toBe('refetch')
+    expect(voiceFailure).toEqual(imageFailure)
+  })
+
+  it('keeps a playable voice copy ahead of a failed one', () => {
+    const playable = asset({
+      id: 'voice-ok',
+      kind: 'voice',
+      contentType: 'audio/silk',
+      state: 'available',
+      contentUrl: '/v1/media/voice-ok',
+    })
+    const failed = asset({
+      id: 'voice-bad',
+      kind: 'voice',
+      state: 'failed',
+      reason: 'media_download_failed',
+      retryable: true,
+    })
+    expect(mediaFailureFor({
+      kind: 'voice',
+      assets: [failed, playable],
+      media: media([failed, playable], { state: 'available' }),
+      online: true,
+      messageType: 34,
+    })).toBeNull()
+  })
+
+  it('keeps the retryable gate on voice failures', () => {
+    const locked = mediaFailureFor({
+      kind: 'voice',
+      assets: [asset({ id: 'voice-locked', kind: 'voice', state: 'failed', reason: 'media_download_failed', retryable: false })],
+      media: null,
+      online: true,
+      messageType: 34,
+    })
+    const allowed = mediaFailureFor({
+      kind: 'voice',
+      assets: [asset({ id: 'voice-allowed', kind: 'voice', state: 'failed', reason: 'media_download_failed', retryable: true })],
+      media: null,
+      online: true,
+      messageType: 34,
+    })
+    expect(locked?.key).toBe('retry')
+    expect(locked?.action).toBeNull()
+    expect(allowed?.action).toBe('retry')
   })
 })
 

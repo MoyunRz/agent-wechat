@@ -11,7 +11,10 @@ import { useT } from '../i18n/useT'
 import {
   classifyMediaReason,
   isChannelsMessage,
+  mediaFailureFor,
+  pickMediaAsset,
   type MediaReasonInfo,
+  type MediaRenderKind,
   type VideoTaskController,
 } from '../media-domain'
 import { openVideoTask } from '../media-tasks'
@@ -21,7 +24,6 @@ import type {
   AccountSummary,
   LinkCard,
   LocalMessage,
-  MediaAsset,
   MessageMedia,
   Thread,
 } from '../types'
@@ -36,8 +38,6 @@ import '../styles/components/messages.css'
 // Version placeholder WeChat puts in some forwarded card titles; the real title
 // then lives in the description field.
 const LINK_TITLE_PLACEHOLDER = '当前微信版本不支持展示该内容，请升级至最新版本。'
-
-type MediaRenderKind = 'image' | 'voice' | 'video' | 'file'
 
 /** Object-URL slots of one bubble: image, voice, file, video poster and video. */
 type MediaSlot = 'image' | 'voice' | 'file' | 'poster' | 'video'
@@ -58,49 +58,6 @@ export type MessageBubbleProps = {
   dataMid?: string
   onReply?: () => void
   onPreview?: (src: string) => void
-}
-
-function assetMatches(asset: MediaAsset, kind: MediaRenderKind): boolean {
-  const text = `${asset.kind ?? ''} ${asset.contentType ?? ''}`.toLowerCase()
-  switch (kind) {
-    case 'image':
-      return text.includes('image') || text.includes('sticker')
-    case 'voice':
-      return text.includes('audio') || text.includes('voice')
-    case 'video':
-      return text.includes('video')
-    default:
-      return text.includes('file') || text.includes('document') || Boolean(asset.filename?.trim())
-  }
-}
-
-function assetRank(asset: MediaAsset): number {
-  const variant = (asset.variant ?? '').toLowerCase()
-  if (variant.includes('standard'))
-    return 0
-  if (variant.includes('best') || variant.includes('original') || variant.includes('source') || variant.includes('full'))
-    return 1
-  if (variant.includes('thumb') || variant.includes('preview') || variant.includes('small'))
-    return 3
-  return 2
-}
-
-/** Picks the best available asset of one render kind, like the Vue computed. */
-function pickAsset(assets: MediaAsset[], kind: MediaRenderKind): MediaAsset | null {
-  const available = assets
-    .filter(asset => asset.state === 'available' && Boolean(asset.contentUrl?.trim()))
-    .slice()
-    .sort((a, b) => assetRank(a) - assetRank(b))
-  if (available.length === 0)
-    return null
-
-  const matched = available.filter(asset => assetMatches(asset, kind))
-  if (matched.length > 0)
-    return matched[0]
-
-  // The upstream may omit kind/contentType; a single generic asset still works.
-  const generic = available.filter(asset => !asset.kind && !asset.contentType)
-  return generic[0] ?? null
 }
 
 function sizeLabel(bytes: number): string {
@@ -276,10 +233,10 @@ export default function MessageBubble({
   })()
 
   const mediaAssets = media?.assets ?? []
-  const imageAsset = mediaKind === 'image' ? pickAsset(mediaAssets, 'image') : null
-  const voiceAsset = mediaKind === 'voice' ? pickAsset(mediaAssets, 'voice') : null
-  const videoAsset = mediaKind === 'video' ? pickAsset(mediaAssets, 'video') : null
-  const fileAsset = mediaKind === 'file' ? pickAsset(mediaAssets, 'file') : null
+  const imageAsset = mediaKind === 'image' ? pickMediaAsset(mediaAssets, 'image') : null
+  const voiceAsset = mediaKind === 'voice' ? pickMediaAsset(mediaAssets, 'voice') : null
+  const videoAsset = mediaKind === 'video' ? pickMediaAsset(mediaAssets, 'video') : null
+  const fileAsset = mediaKind === 'file' ? pickMediaAsset(mediaAssets, 'file') : null
 
   const videoAttachment = mediaKind === 'video'
     ? (mediaAssets.find(asset =>
@@ -319,21 +276,14 @@ export default function MessageBubble({
    * asset always wins so valid cached bytes never show a failure card.
    */
   function failureFor(renderKind: MediaRenderKind): MediaReasonInfo | null {
-    const matching = mediaAssets.filter(asset => assetMatches(asset, renderKind))
-    if (pickAsset(mediaAssets, renderKind))
-      return mediaReadFailure[renderKind] ?? null
-    if (!online && message.type !== 47)
-      return { key: 'retry', title: '暂无法获取媒体', hint: '账号离线。', action: null }
-    const asset = matching.find(asset => Boolean(asset.reason)
-      || asset.state === 'expired'
-      || asset.state === 'unsupported'
-      || asset.state === 'failed') ?? null
-    const reason = media?.error ?? asset?.reason ?? null
-    const state = asset?.state ?? media?.state ?? null
-    const status = media?.errorStatus ?? null
-    if (!reason && status === null && state !== 'unsupported' && state !== 'expired' && state !== 'failed')
-      return null
-    return classifyMediaReason({ reason, status, state, retryable: asset?.retryable })
+    return mediaFailureFor({
+      kind: renderKind,
+      assets: mediaAssets,
+      media,
+      online,
+      messageType: message.type,
+      readFailure: mediaReadFailure[renderKind] ?? null,
+    })
   }
 
   const imageFailure = mediaKind === 'image' ? failureFor('image') : null
@@ -562,6 +512,9 @@ export default function MessageBubble({
     : message.localMedia
       ? t('无法读取语音')
       : mediaStateLabel || t('语音暂不可用')
+  // A playable voice copy always wins; the shared card only replaces the
+  // waveform when the copy this bubble renders has a structured failure.
+  const voiceFailure = mediaKind === 'voice' && !voiceSrc ? failureFor('voice') : null
 
   const isImage = message.localMedia?.kind === 'image' || mediaKind === 'image'
   const imageSrc = message.localMedia?.kind === 'image'
@@ -774,11 +727,22 @@ export default function MessageBubble({
               <div className={own ? 'voice-line own' : 'voice-line'}>
                 <div className={['bubble', 'voice-bubble', own ? 'own' : '', message.pending ? 'pending' : '', message.sendError ? 'error' : '', groupedBubble ? 'grouped-bubble' : ''].filter(Boolean).join(' ')}>
                   <div className="voice-row">
-                    <VoiceBubble
-                      src={voiceSrc}
-                      own={own}
-                      stateLabel={voiceStateLabel}
-                    />
+                    {voiceFailure
+                      ? (
+                        <MediaFailure
+                          info={voiceFailure}
+                          titleRef={failureTitleRef}
+                          retrying={mediaRetrying}
+                          onRetry={() => void retryMedia('best')}
+                        />
+                      )
+                      : (
+                        <VoiceBubble
+                          src={voiceSrc}
+                          own={own}
+                          stateLabel={voiceStateLabel}
+                        />
+                      )}
                   </div>
                   {meta}
                 </div>
