@@ -347,6 +347,13 @@ export const scenes = [
       await expect(details.locator(".details-profile strong")).toHaveText("Weekend trip");
       await expect(details.getByText("Conversation type")).toBeVisible();
     },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "View members" }).click();
+      const members = page.getByRole("dialog", { name: "Group members" });
+      await expect(members).toBeVisible();
+      await expect(members.getByRole("searchbox", { name: "Search group members" })).toBeFocused();
+      await expect(members.getByText("Weekend trip", { exact: true })).toBeVisible();
+    },
     // The conversation ID of a group is random.
     mask: (page) => [page.locator(".chat-details code")],
   },
