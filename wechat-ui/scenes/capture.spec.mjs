@@ -150,7 +150,9 @@ for (const scene of scenes) {
         const requests = trackRequests(page);
         const sim = seeder(stack);
         const world = await scene.setup(sim);
-        await scene.prepare?.({ page });
+        // `prepare` runs before the page opens, so it also receives the identifiers
+        // `setup` returned when a request it intercepts depends on them.
+        await scene.prepare?.({ page, world });
         const route = { name: scene.route, server: stack.hub.serverId, ...scene.target(world) };
         await page.goto(sceneUrl(ui, stack, route));
         await page.waitForSelector(".app-shell, .desktop-connect", { state: "attached" });
