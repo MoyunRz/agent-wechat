@@ -211,6 +211,90 @@ async function mockChannelsVideo(page) {
   await page.route("**/jobs/scene-job", route => route.fulfill({ json: job }));
 }
 
+/**
+ * Appends one synthetic message to the conversation a scene opens. The loader
+ * sorts by `createdAt`, so the appended row needs a later stamp than the world's
+ * last message to land at the bottom of the timeline.
+ */
+async function mockAppendedMessage(page, overrides) {
+  await page.route(/\/threads\/[^/]+\/messages(?:\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const data = await response.json();
+    const base = data.items[data.items.length - 1];
+    data.items.push({
+      ...base,
+      serverId: null,
+      link: undefined,
+      location: undefined,
+      friendRequest: undefined,
+      quote: undefined,
+      ...overrides,
+    });
+    await route.fulfill({ response, json: data });
+  });
+}
+
+/**
+ * Centers an element in the conversation's scroller. `scrollIntoView` lands
+ * short in this list: its content box uses `justify-content: flex-end`, so the
+ * browser's own centering leaves the element under the composer. The visible
+ * offset follows from the scroller's own scrollTop instead.
+ */
+async function centerInMessageList(locator) {
+  await locator.evaluate((element) => {
+    const scroller = element.closest(".message-scroll");
+    if (!scroller) return;
+    const elementBox = element.getBoundingClientRect();
+    const scrollerBox = scroller.getBoundingClientRect();
+    const top = scroller.scrollTop + elementBox.top - scrollerBox.top
+      - (scroller.clientHeight - elementBox.height) / 2;
+    scroller.scrollTop = Math.max(0, top);
+  });
+}
+
+/**
+ * Waits for the conversation's photos to decode. A photo that arrives after the
+ * first render makes the timeline taller, so centering before it lands would be
+ * undone by the growth.
+ */
+async function settleMessageImages(page) {
+  await page.waitForFunction(() => Boolean(document.querySelector(".message-scroll img.image-content")));
+  await page.evaluate(() => Promise.all([...document.images].map(image => image.decode().catch(() => {}))));
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+}
+
+/** A forwarded history card (V08): title plus one line from each forwarded sender. */
+const HISTORY_TITLE = "周末山路计划";
+const HISTORY_CARD_BODY = `[Chat History] ${HISTORY_TITLE}\n林澈：集合点改到北坡入口。\n夏以南：第二队从山脊线走。\n许舟：我更新接驳车时间。`;
+const HISTORY_CARD_PREVIEW = "林澈：集合点改到北坡入口。\n夏以南：第二队从山脊线走。\n许舟：我更新接驳车时间。";
+
+/** The viewer record (V09): enough distinct lines to scroll on every viewport. */
+const HISTORY_VIEWER_LINES = Array.from({ length: 62 }, (_, index) => {
+  const line = String(index + 1).padStart(2, "0");
+  return `林澈：第 ${line} 段山路记录，北坡入口集合后沿山脊线前进，手台保持开机。`;
+});
+const HISTORY_VIEWER_BODY = `[Chat History] ${HISTORY_TITLE}\n${HISTORY_VIEWER_LINES.join("\n")}`;
+const HISTORY_VIEWER_ADDED_LINES = Array.from({ length: 24 }, (_, index) => {
+  const line = String(HISTORY_VIEWER_LINES.length + index + 1).padStart(2, "0");
+  return `夏以南：追加第 ${line} 段山路记录，第二队已到达山脊线。`;
+});
+/** Same id, longer body: the reader's offset must survive the update. */
+const HISTORY_VIEWER_LONGER_BODY = `${HISTORY_VIEWER_BODY}\n${HISTORY_VIEWER_ADDED_LINES.join("\n")}`;
+const HISTORY_VIEWER_NEW_LINE = HISTORY_VIEWER_ADDED_LINES[0];
+/** The reader's own scroll offset, applied before the same-id update (V09). */
+const HISTORY_VIEWER_SCROLL_TOP = 240;
+
+/** A forwarded history quote (V13): more than 280 characters over more than three lines. */
+const HISTORY_QUOTE_LINES = Array.from({ length: 8 }, (_, index) => {
+  const line = String(index + 1).padStart(2, "0");
+  return `林澈：第 ${line} 段转发记录，北坡入口集合后第二队从山脊线走，第一队沿旧路缓慢前进。`;
+});
+const HISTORY_QUOTE_BODY = `[Chat History] ${HISTORY_TITLE}\n${HISTORY_QUOTE_LINES.join("\n")}`;
+
+/** The stamp that places every injected row after the world's own messages. */
+const SCENE_MESSAGE_TIME = "2023-11-14T22:25:00Z";
+
 /** Synthetic request conversations for visual review; never contact the live service. */
 const requestSceneRows = [
   { id: "fr_scene_casey", peerId: "sim_casey", displayName: "Casey Morgan", direction: "incoming", message: "Hello, we met at the book club.", updatedAt: 1700000800, version: "scene-incoming-v1", isContact: false, actionable: true, attention: true, state: "request_received", history: [{ serverId: "123", message: "Hello, we met at the book club.", createdAt: 1700000800, direction: "incoming" }] },
@@ -639,6 +723,210 @@ export const scenes = [
       await expect(authors).toHaveCount(3);
       for (const author of ["Example Member", "Mei Chen", "Daniel Park"])
         await expect(authors.filter({ hasText: new RegExp(`^${author}$`) })).toHaveCount(1);
+    },
+  },
+  {
+    name: "chat-history-card",
+    route: "chat",
+    description: "A forwarded chat history in the timeline, showing its title, a three-line preview and the button that opens the record.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await mockAppendedMessage(page, {
+        id: "scene-history-card",
+        type: 49,
+        appMessageType: 19,
+        senderId: "sim_mei",
+        direction: "incoming",
+        body: HISTORY_CARD_BODY,
+        createdAt: SCENE_MESSAGE_TIME,
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
+      const card = page.locator(".history-card");
+      await expect(card).toHaveCount(1);
+      await expect(card.locator(".history-card-title")).toHaveText(HISTORY_TITLE);
+      // The preview is the server's first three readable lines, in order.
+      expect(await card.locator(".history-card-preview").textContent()).toBe(HISTORY_CARD_PREVIEW);
+      await expect(card.getByRole("button", { name: "View chat history", exact: true })).toBeVisible();
+      // The raw marker body is replaced by the card, never shown beside it.
+      expect(await page.locator("body").innerText()).not.toContain("[Chat History]");
+      // Center the card so the composer does not cover its open button on a phone.
+      await settleMessageImages(page);
+      await centerInMessageList(card);
+    },
+  },
+  {
+    name: "chat-history-viewer",
+    route: "chat",
+    description: "The forwarded chat history viewer reading a long record at the reader's scroll position after the message body changed.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await mockAppendedMessage(page, {
+        id: "scene-history-viewer",
+        type: 49,
+        appMessageType: 19,
+        senderId: "sim_mei",
+        direction: "incoming",
+        body: HISTORY_VIEWER_BODY,
+        createdAt: SCENE_MESSAGE_TIME,
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
+      await expect(page.locator('[data-mid="scene-history-viewer"] .history-card')).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.locator('[data-mid="scene-history-viewer"] .history-card-open').click();
+      const viewer = page.getByRole("dialog", { name: "Chat history" });
+      await expect(viewer).toBeVisible();
+      await expect(viewer.locator(".media-viewer-title span")).toHaveText(`Forwarded from · ${HISTORY_TITLE}`);
+      // Every forwarded line, in the server's order.
+      expect(await viewer.locator(".history-text").textContent()).toBe(HISTORY_VIEWER_LINES.join("\n"));
+
+      const body = viewer.locator(".history-viewer-body");
+      await body.evaluate((element, top) => {
+        element.scrollTop = top;
+        element.dispatchEvent(new Event("scroll"));
+      }, HISTORY_VIEWER_SCROLL_TOP);
+      await expect.poll(() => body.evaluate(element => element.scrollTop)).toBe(HISTORY_VIEWER_SCROLL_TOP);
+      const before = await body.evaluate(element => element.scrollTop);
+
+      // Update the already-open message in place through the dev server's store
+      // module, the way a same-id server update rewrites the loaded body.
+      await page.evaluate(async ({ id, nextBody }) => {
+        const mod = await import("/src/store/state.ts");
+        const state = mod.getState();
+        mod.setMessages({
+          items: state.messages.items.map(message => (message.id === id ? { ...message, body: nextBody } : message)),
+        });
+      }, { id: "scene-history-viewer", nextBody: HISTORY_VIEWER_LONGER_BODY });
+
+      await expect.poll(async () => (await viewer.locator(".history-text").textContent())?.includes(HISTORY_VIEWER_NEW_LINE))
+        .toBe(true);
+      await expect.poll(() => body.evaluate(element => element.scrollTop)).toBe(HISTORY_VIEWER_SCROLL_TOP);
+      const after = await body.evaluate(element => element.scrollTop);
+      // Local evidence for the rework report; the assertion above is the gate.
+      console.log(`[chat-history-viewer] scrollTop before=${before} after=${after}`);
+
+      const text = await page.locator("body").innerText();
+      expect(text).not.toContain("完整原文");
+      expect(text.toLowerCase()).not.toContain("complete original");
+    },
+  },
+  {
+    name: "channels-quoted-card",
+    route: "chat",
+    description: "A reply quoting a Channels video, showing the sender, publisher and description text without any media controls.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page, world }) => {
+      // Nothing on this path may fetch media for the quoted card.
+      const mediaRequests = [];
+      page.on("request", (request) => {
+        const url = request.url();
+        if (url.includes("scene-channels-quote"))
+          mediaRequests.push(url);
+        if (url.endsWith("/media/lookup") && (request.postData() ?? "").includes("scene-channels-quote"))
+          mediaRequests.push(url);
+      });
+      world.quoteMediaRequests = mediaRequests;
+      await mockAppendedMessage(page, {
+        id: "scene-channels-quote",
+        type: 49,
+        appMessageType: 57,
+        senderId: "sim_mei",
+        direction: "incoming",
+        body: "这段讨论可以参考。",
+        createdAt: SCENE_MESSAGE_TIME,
+        quote: {
+          type: 49,
+          state: "embedded",
+          serverId: "scene-quoted",
+          senderName: "林澈",
+          embeddedText: "[Channels video] Trail journal: A walk along the north trail.",
+          embeddedLink: {
+            title: "A walk along the north trail",
+            description: "Sunrise on the ridge",
+            sourceName: "Trail journal",
+            url: null,
+          },
+        },
+      });
+    },
+    ready: async ({ page, expect, world }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
+      const block = page.locator(".quote-block.channels-quote");
+      await expect(block).toHaveCount(1);
+      await expect(block.locator(".quote-sender")).toHaveText("林澈 · Trail journal");
+      await expect(block.locator(".quote-text")).toHaveText("Sunrise on the ridge");
+      // The quote carries no cover, player or download action.
+      await expect(block.getByRole("button")).toHaveCount(0);
+      await expect(block.locator("img, video")).toHaveCount(0);
+      expect(world.quoteMediaRequests).toEqual([]);
+      // Center the quote so the composer does not cover it on a phone.
+      await settleMessageImages(page);
+      await centerInMessageList(block);
+    },
+  },
+  {
+    name: "chat-history-quote",
+    route: "chat",
+    description: "A reply quoting a forwarded chat history, showing a shortened preview and the button that opens the full record.",
+    viewports: ["desktop", "narrow", "compact"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await mockAppendedMessage(page, {
+        id: "scene-history-quote",
+        type: 49,
+        appMessageType: 57,
+        senderId: "sim_mei",
+        direction: "incoming",
+        body: "这段讨论可以参考。",
+        createdAt: SCENE_MESSAGE_TIME,
+        quote: {
+          type: 19,
+          state: "embedded",
+          serverId: "scene-quote-history",
+          senderName: "林澈",
+          embeddedText: HISTORY_QUOTE_BODY,
+        },
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
+      const block = page.locator(".quote-block.history-quote");
+      await expect(block).toHaveCount(1);
+      await expect(block.locator(".quote-sender")).toHaveText("林澈");
+      const preview = (await block.locator(".quote-text").textContent()) ?? "";
+      // The source is longer than the clamp; the bubble keeps at most three
+      // lines and marks the cut with one ellipsis.
+      expect(Array.from(HISTORY_QUOTE_BODY).length).toBeGreaterThan(280);
+      expect(HISTORY_QUOTE_LINES.length).toBeGreaterThan(3);
+      expect(preview.endsWith("…")).toBe(true);
+      expect(preview.split("\n").length).toBeLessThanOrEqual(3);
+      expect(preview).toContain(HISTORY_QUOTE_LINES[0]);
+      expect(preview).not.toContain(HISTORY_QUOTE_LINES[3]);
+      await expect(block.getByRole("button", { name: "View chat history", exact: true })).toBeVisible();
+      // Center the quote so the composer does not cover it on a phone.
+      await settleMessageImages(page);
+      await centerInMessageList(block);
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "View chat history", exact: true }).click();
+      const viewer = page.getByRole("dialog", { name: "Chat history" });
+      await expect(viewer).toBeVisible();
+      // The viewer shows the whole record, not the clamped bubble preview.
+      expect(await viewer.locator(".history-text").textContent()).toBe(HISTORY_QUOTE_LINES.join("\n"));
+      await page.keyboard.press("Escape");
+      await expect(viewer).toHaveCount(0);
+      await expect(page.locator(".quote-block.history-quote")).toBeVisible();
     },
   },
   {
