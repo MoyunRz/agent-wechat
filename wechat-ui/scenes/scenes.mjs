@@ -239,11 +239,84 @@ export const scenes = [
     viewports: ["desktop", "narrow"],
     setup: standardWorld,
     target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      const coverUrl = "/v1/scene-channels-cover";
+      const cover = { id: "cover", kind: "image", variant: "thumbnail", state: "available", contentUrl: coverUrl };
+      await page.route(`**${coverUrl}`, route => route.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><rect width="320" height="180" fill="#9dd5df"/><path d="M0 156 100 43l72 93L232 65l88 91v24H0Z" fill="#39666a"/></svg>',
+      }));
+      await page.route(/\/threads\/[^/]+\/messages(?:\?.*)?$/, async route => {
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const data = await response.json();
+        const photo = data.items.find(message => message.type === 3);
+        if (photo) {
+          const link = { description: "A walk along the north trail after sunrise.", sourceName: "Trail journal" };
+          data.items.push(
+            { ...photo, id: "scene-channels-video", serverId: "9010001", type: 49, appMessageType: 51, link: { ...link, durationSeconds: 84 } },
+            { ...photo, id: "scene-channels-article", serverId: "9010002", type: 49, appMessageType: 51, link: { ...link, description: "Notes and photos from the trail." } },
+            { ...photo, id: "scene-media-failure", serverId: "9010003" },
+          );
+        }
+        await route.fulfill({ response, json: data });
+      });
+      await page.route("**/media/lookup", async route => {
+        const { messageIds } = route.request().postDataJSON();
+        const nativeIds = messageIds.filter(id => !id.startsWith("scene-"));
+        const response = nativeIds.length ? await route.fetch({ postData: { messageIds: nativeIds } }) : null;
+        if (response && !response.ok()) return route.fulfill({ response });
+        const data = response ? await response.json() : { items: [] };
+        for (const messageId of messageIds.filter(id => id.startsWith("scene-"))) {
+          const assets = messageId === "scene-channels-video"
+            ? [cover, { id: "video", kind: "video", variant: "normal", state: "pending" }]
+            : messageId === "scene-channels-article" ? [cover]
+              : [{ id: "image", kind: "image", variant: "normal", state: "failed", reason: "tp_media_dns_not_public", retryable: false }];
+          data.items.push({ messageId, assets, error: null });
+        }
+        await route.fulfill({ json: data });
+      });
+      await page.route("**/messages/scene-channels-video/media-transfers", route => route.fulfill({
+        json: { id: "scene-job", state: "running", phase: "downloading", completedBytes: 18 * 1024 ** 2, totalBytes: 30 * 1024 ** 2 },
+      }));
+      await page.route("**/jobs/scene-job", route => route.fulfill({
+        json: { id: "scene-job", state: "running", phase: "downloading", completedBytes: 18 * 1024 ** 2, totalBytes: 30 * 1024 ** 2 },
+      }));
+    },
     ready: async ({ page, expect }) => {
       await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
-      await expect(page.getByText("I booked the place near the station")).toBeVisible();
-      await expect(page.getByText("Yes, noon works. Where should we meet?")).toBeVisible();
+      await expect(page.getByText("I booked the place near the station")).toBeAttached();
       await expect(page.locator("img.image-content")).toHaveCount(1);
+      await expect(page.getByText("Media address unavailable", { exact: true })).toBeVisible();
+      await expect(page.getByText("01:24", { exact: true })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      const card = page.locator('[data-mid="scene-channels-video"]');
+      const article = page.locator('[data-mid="scene-channels-article"]');
+      const play = card.getByRole("button", { name: "Play", exact: true });
+      const download = card.getByRole("button", { name: "Download", exact: true });
+      const cover = card.getByRole("button", { name: "View cover", exact: true });
+      let transfers = 0;
+      page.on("request", request => {
+        if (request.url().endsWith("/messages/scene-channels-video/media-transfers")) transfers++;
+      });
+      await expect(article.getByRole("button", { name: "Play", exact: true })).toHaveCount(0);
+      await expect(article.getByRole("button", { name: "Download", exact: true })).toHaveCount(0);
+      await cover.click();
+      await expect(page.getByRole("dialog", { name: "Channels cover" }).locator("img")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(cover).toBeFocused();
+      expect(transfers).toBe(0);
+      await play.click();
+      const viewer = page.getByRole("dialog", { name: "Channels video" });
+      await expect(viewer.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "60");
+      await page.keyboard.press("Escape");
+      await expect(play).toBeFocused();
+      await download.click();
+      await expect(viewer.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "60");
+      await page.keyboard.press("Escape");
+      await expect(download).toBeFocused();
+      expect(transfers).toBe(1);
     },
   },
   {
