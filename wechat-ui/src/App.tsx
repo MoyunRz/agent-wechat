@@ -63,6 +63,7 @@ import {
   startEngine,
 } from './store/actions'
 import { useStore } from './store/hooks'
+import { loadSupport, recoverStaleSupport } from './support'
 import AppRail from './components/AppRail'
 import Composer from './components/Composer'
 import ContactDetailCard from './components/ContactDetailCard'
@@ -77,12 +78,16 @@ import LoadingDots from './components/LoadingDots'
 import LoginPanel from './components/LoginPanel'
 import MediaViewer from './components/MediaViewer'
 import MessageList from './components/MessageList'
+import SupportMarkButton from './components/SupportMarkButton'
 import ThreadAvatar from './components/ThreadAvatar'
 import ThreadList from './components/ThreadList'
 
 // The AI panel is only reachable from the rail, so it stays out of the initial
 // bundle.
 const AiChatPanel = lazy(() => import('./components/AiChatPanel'))
+
+// Same for the support workbench: the rail is its only entry point.
+const SupportWorkbench = lazy(() => import('./components/SupportWorkbench'))
 
 export default function App() {
   const t = useT()
@@ -164,6 +169,17 @@ export default function App() {
         dispose()
     }
   }, [desktop, desktopHubId])
+
+  // Support state is stored per account in localStorage. Read it as soon as an
+  // account is known, so the rail badge is correct before the workbench opens.
+  useEffect(() => {
+    if (!account?.id)
+      return
+    loadSupport(account.id)
+    // A reload leaves no generation or send poll running; recover those
+    // records once before the workbench is opened.
+    recoverStaleSupport(account.id)
+  }, [account?.id])
 
   // Keep the notification service pointed at what the window is showing, and
   // open the conversation a notification was clicked for.
@@ -483,12 +499,14 @@ export default function App() {
   return (
     <div className="app-shell-wrap">
       <DesktopUpdateBanner />
-      <div className={`app-shell${isNarrow ? ' is-narrow' : ''}${mobileChatOpen ? ' chat-open' : ''}${railView === 'ai' ? ' ai-open' : ''}`}>
+      <div className={`app-shell${isNarrow ? ' is-narrow' : ''}${mobileChatOpen ? ' chat-open' : ''}${railView === 'ai' ? ' ai-open' : ''}${railView === 'support' ? ' support-open' : ''}`}>
         <AppRail />
 
-      {railView === 'ai'
-        ? <Suspense fallback={<div className="shell-pending"><LoadingDots /></div>}><AiChatPanel account={account} /></Suspense>
-        : (
+      {railView === 'support'
+        ? <Suspense fallback={<div className="shell-pending"><LoadingDots /></div>}><SupportWorkbench account={account} /></Suspense>
+        : railView === 'ai'
+          ? <Suspense fallback={<div className="shell-pending"><LoadingDots /></div>}><AiChatPanel account={account} /></Suspense>
+          : (
           <>
             <div className="rail-slot" hidden={railView !== 'chats'}><ThreadList /></div>
             <div className="rail-slot" hidden={railView !== 'contacts'}><ContactsPanel /></div>
@@ -534,6 +552,7 @@ export default function App() {
                         </p>
                       </div>
                       <div className="chat-actions">
+                        <SupportMarkButton account={account} thread={activeThread} />
                         <button
                           className={`icon-button${searchOpen ? ' active' : ''}`}
                           type="button"

@@ -31,6 +31,7 @@ import {
   sleep,
 } from './actions/session'
 import { sendRestriction } from '../send-restrictions'
+import { noteSupportIncoming } from '../support'
 import {
   loadContactDirectory,
   loadContactProfile,
@@ -229,6 +230,13 @@ export function handleStreamEvent(event: WechatEvent): void {
     // covers media completion, edits and read receipts on old messages and is
     // replayed when a page reloads or a conversation opens.
     const isNewMessage = kind === 'message.committed' && isFreshEvent(event.createdAt)
+    // A fresh incoming message in a marked support thread starts waiting for a
+    // human. This runs beside the unread logic and never changes it.
+    if (isNewMessage && threadId && event.data.direction === 'incoming') {
+      const accountId = getState().session.account?.id
+      if (accountId)
+        noteSupportIncoming(accountId, threadId, String(event.data.messageId ?? ''))
+    }
     const state = getState()
     if (threadId && threadId !== state.threads.activeThreadId) {
       const thread = state.threads.items.find(item => item.id === threadId)

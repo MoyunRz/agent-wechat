@@ -13,6 +13,8 @@ import {
   setSettingsOpen as setSettingsOpenAction,
 } from '../store/actions'
 import { useStore } from '../store/hooks'
+import { pendingCount } from '../support'
+import { useSupport } from '../support-store'
 import Icon from './Icon'
 import ThreadAvatar from './ThreadAvatar'
 import AccountMenu from './settings/AccountMenu'
@@ -40,6 +42,9 @@ export default function AppRail() {
   const friendRequestCount = useStore(state => state.session.friendRequestCount)
   const accountRefreshing = useStore(state => state.session.manualRefreshing)
   const loggingOut = useStore(state => state.session.loggingOut)
+  // Support state is per account and lives outside the store; the hook keeps
+  // the badge current even while the workbench is closed.
+  const support = useSupport(account?.id ?? '')
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const settingsOpen = useStore(state => state.ui.settingsOpen)
@@ -54,6 +59,7 @@ export default function AppRail() {
   // The WeChat nickname is preferred; the account slot alias is never shown.
   const accountLabel = selfName.trim() || t('微信')
   const tone = connectionTone(account.connection, account.authenticated)
+  const supportPending = pendingCount(support)
 
   function toggleAccountMenu(): void {
     setSettingsOpen(false)
@@ -148,6 +154,19 @@ export default function AppRail() {
         >
           <Icon name="gpt" size={20} />
           <span className="rail-label">{t('AI 对话')}</span>
+        </button>
+        <button
+          type="button"
+          data-view="support"
+          className={`rail-button${view === 'support' ? ' active' : ''}`}
+          title={t('AI 客服')}
+          onClick={() => setRailView('support')}
+        >
+          <Icon name="headset" size={22} />
+          <span className="rail-label">{t('AI 客服')}</span>
+          {supportPending > 0 && view !== 'support' && (
+            <span className="rail-badge">{badgeText(supportPending)}</span>
+          )}
         </button>
       </div>
 

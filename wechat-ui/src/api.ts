@@ -336,6 +336,7 @@ export const wechatApi = {
   async aiChatCompletions(
     accountId: string,
     body: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<Response> {
     const response = await fetchWithTransport(apiUrl(`/accounts/${enc(accountId)}/ai/chat/completions`), {
       cache: 'no-store',
@@ -343,6 +344,7 @@ export const wechatApi = {
       method: 'POST',
       headers: { ...authHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal,
     })
     if (!response.ok)
       throw await readError(response)

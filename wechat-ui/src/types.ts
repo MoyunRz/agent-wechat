@@ -1,6 +1,6 @@
 export type ThreadFilter = 'all' | 'unread' | 'direct' | 'groups' | 'mini' | 'official'
 
-export type RailView = 'chats' | 'contacts' | 'requests' | 'ai'
+export type RailView = 'chats' | 'contacts' | 'requests' | 'ai' | 'support'
 
 export type ThemeMode = 'dark' | 'light'
 
