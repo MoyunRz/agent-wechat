@@ -15,6 +15,7 @@ import members from './members.json'
 import messages from './messages.json'
 import rail from './rail.json'
 import settings from './settings.json'
+import support from './support.json'
 import voice from './voice.json'
 
 const merged: Record<string, string> = {
@@ -33,6 +34,7 @@ const merged: Record<string, string> = {
   ...media,
   ...rail,
   ...settings,
+  ...support,
   ...voice,
 }
 

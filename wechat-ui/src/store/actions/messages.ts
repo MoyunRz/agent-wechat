@@ -951,7 +951,7 @@ async function sendTextMessage(current: { id: string, ownUsername: string | null
         rememberSendFailure({ code: intent.errorCode, state: intent.state })
     }
     else {
-      void pollSend(pendingMessage, intent.id)
+      void pollSend(pendingMessage, intent.id, current.id)
     }
     touchMessages()
   }
@@ -1118,7 +1118,7 @@ export async function sendMessage(): Promise<void> {
   handles.composer?.focus()
 }
 
-async function pollSend(local: LocalMessage, sendId: string): Promise<void> {
+async function pollSend(local: LocalMessage, sendId: string, accountId: string): Promise<void> {
   for (let attempt = 0; attempt < 40; attempt++) {
     if (flags.disposed || local.sendError)
       return
@@ -1129,7 +1129,7 @@ async function pollSend(local: LocalMessage, sendId: string): Promise<void> {
     // and then back off, balancing state freshness against query cost.
     await sleep(attempt < 5 ? 150 : 700)
     try {
-      const intent = await wechatApi.getSend(sendId)
+      const intent = await wechatApi.getSend(accountId, sendId)
       local.sendState = intent.state
       local.serverId = intent.serverId
       touchMessages()

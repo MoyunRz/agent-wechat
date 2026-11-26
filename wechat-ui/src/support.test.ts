@@ -177,6 +177,7 @@ describe('support storage (D1: every write merges)', () => {
       draft: '',
       draftState: 'idle',
       draftError: '',
+      draftFailure: '',
       updatedAt: 0,
     })
     expect(loaded.threads.bad).toBeUndefined()
@@ -300,8 +301,49 @@ describe('AI draft outcomes (D2: failure stays AI + pending)', () => {
     expect(failed.pendingSince).not.toBeNull()
     expect(failed.draftState).toBe('failed')
     expect(failed.draftError).toBe('AI 生成失败')
+    expect(failed.draftFailure).toBe('generation')
     expect(supportStatus(failed)).toBe('pending')
     expect(canReturnToAi(failed)).toBe(false)
+  })
+
+  it('stores a structured timeout kind independent of the localized text', () => {
+    const human = takeoverThread(noteIncoming(markThread(null, 'thread-1'), 'msg-2'))
+    const failed = draftFailed(human, '任意本地化文案', 'timeout')
+
+    expect(failed.mode).toBe('ai')
+    expect(failed.pendingSince).not.toBeNull()
+    expect(failed.draftState).toBe('failed')
+    expect(failed.draftError).toBe('任意本地化文案')
+    expect(failed.draftFailure).toBe('timeout')
+    expect(supportStatus(failed)).toBe('pending')
+  })
+
+  it('clears the failure kind when the draft or send moves on', () => {
+    const failed = draftFailed(markThread(null, 'thread-1'), '失败', 'timeout')
+
+    expect(draftStarted(failed).draftFailure).toBe('')
+    expect(draftDeltaDone(failed, '草稿').draftFailure).toBe('')
+    expect(draftStopped(failed, '半截').draftFailure).toBe('')
+    expect(draftNeedsReview(failed, '待确认').draftFailure).toBe('')
+    expect(draftSendFailed(failed, '发送失败').draftFailure).toBe('')
+    expect(draftSent(failed).draftFailure).toBe('')
+  })
+
+  it('defaults an old stored record without the failure kind to an empty value', () => {
+    window.localStorage.setItem(
+      supportStorageKey(ACCOUNT),
+      JSON.stringify({
+        version: 1,
+        defaultPrompt: '',
+        threads: {
+          legacy: { marked: true, mode: 'ai', draftState: 'failed', draftError: 'AI 响应超时' },
+        },
+      }),
+    )
+
+    const record = loadSupport(ACCOUNT).threads.legacy
+    expect(record.draftFailure).toBe('')
+    expect(record.draftState).toBe('failed')
   })
 
   it('a stored human record turns into AI + pending after a failure', () => {

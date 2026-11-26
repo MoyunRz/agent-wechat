@@ -4,11 +4,20 @@
 // support store. Prompt edits go through `updateSupportAccount`, so a later
 // thread write cannot drop them (R2 verification D1).
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { wechatApi, type AiConfig } from '../api'
 import { useT } from '../i18n/useT'
 import { updateSupportAccount } from '../support'
 import Icon from './Icon'
+
+const FOCUSABLE = [
+  'button:not([disabled])',
+  '[href]',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
 
 const REASONING_OPTIONS: Array<{ value: string, label: string }> = [
   { value: '', label: '默认' },
@@ -40,6 +49,10 @@ export default function SupportConfigDrawer({
   onSaved,
 }: SupportConfigDrawerProps) {
   const t = useT()
+  const dialogRef = useRef<HTMLElement | null>(null)
+  // Re-renders must not re-run the focus effect or pull focus back to the top.
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
   const [baseUrl, setBaseUrl] = useState(config?.baseUrl ?? '')
   const [apiKey, setApiKey] = useState('')
   const [models, setModels] = useState<string[]>([...(config?.models ?? [])])
@@ -64,13 +77,44 @@ export default function SupportConfigDrawer({
   }, [config])
 
   useEffect(() => {
+    // Focus starts on the drawer itself, Tab wraps inside it and Escape closes
+    // it; the caller returns focus to the button that opened the drawer.
+    const node = dialogRef.current
+    const frame = window.requestAnimationFrame(() => node?.focus())
+
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.key === 'Escape')
-        onClose()
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        closeRef.current()
+        return
+      }
+      if (event.key !== 'Tab' || !node)
+        return
+      const focusable = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE))
+      if (!focusable.length) {
+        event.preventDefault()
+        node.focus()
+        return
+      }
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      const active = document.activeElement
+      if (event.shiftKey && (active === first || active === node)) {
+        event.preventDefault()
+        last.focus()
+      }
+      else if (!event.shiftKey && active === last) {
+        event.preventDefault()
+        first.focus()
+      }
     }
+
     document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [onClose])
+    return () => {
+      window.cancelAnimationFrame(frame)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [])
 
   function addModel(): void {
     const name = newModel.trim()
@@ -159,10 +203,12 @@ export default function SupportConfigDrawer({
       }}
     >
       <aside
+        ref={dialogRef}
         className="support-drawer"
         role="dialog"
         aria-modal="true"
         aria-label={t('AI 服务配置')}
+        tabIndex={-1}
       >
         <header className="support-drawer-head">
           <div>

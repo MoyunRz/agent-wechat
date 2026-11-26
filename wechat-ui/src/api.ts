@@ -757,8 +757,8 @@ export const wechatApi = {
     )
   },
 
-  getSend(sendId: string): Promise<SendIntent> {
-    return request<SendIntent>(`/sends/${enc(sendId)}`)
+  getSend(accountId: string, sendId: string): Promise<SendIntent> {
+    return request<SendIntent>(`/accounts/${enc(accountId)}/sends/${enc(sendId)}`)
   },
 
   markThreadRead(accountId: string, threadId: string, expectedVersion: string): Promise<{ version?: string }> {

@@ -14,8 +14,11 @@
 // the account-level prompt whenever a thread update lands (R2 verification D1).
 
 import type { AccountSummary, Message, Thread } from './types'
+import { t } from './i18n'
 
 export type SupportMode = 'ai' | 'human'
+
+export type SupportDraftFailure = 'timeout' | 'generation' | ''
 
 export type SupportDraftState
   = | 'idle'
@@ -41,6 +44,8 @@ export type SupportThreadRecord = {
   draft: string
   draftState: SupportDraftState
   draftError: string
+  /** Why the last generation failed; drives the queue summary without text matching. */
+  draftFailure: SupportDraftFailure
   updatedAt: number
 }
 
@@ -89,9 +94,7 @@ export const SUPPORT_FIRST_TOKEN_TIMEOUT_MS = 20_000
 export const SUPPORT_TOTAL_TIMEOUT_MS = 120_000
 
 /** Built-in fallback used when neither the account nor the thread sets a prompt. */
-export const DEFAULT_SUPPORT_PROMPT
-  = '你是一名耐心、专业的微信客服助手。请根据对话历史，用简洁、礼貌的中文回答客户的问题；'
-    + '不确定的信息不要编造，必要时说明会转交人工处理。只输出要发送给客户的回复正文。'
+export const DEFAULT_SUPPORT_PROMPT = '你是一名耐心、专业的微信客服助手。请根据对话历史，用简洁、礼貌的中文回答客户的问题；不确定的信息不要编造，必要时说明会转交人工处理。只输出要发送给客户的回复正文。'
 
 /** Context window defaults from the phase-one contract, §3.1. */
 export const SUPPORT_CONTEXT_MAX_MESSAGES = 20
@@ -133,6 +136,10 @@ function isDraftState(value: unknown): value is SupportDraftState {
   return typeof value === 'string' && (DRAFT_STATES as readonly string[]).includes(value)
 }
 
+function isDraftFailure(value: unknown): value is SupportDraftFailure {
+  return value === 'timeout' || value === 'generation'
+}
+
 /** A thread record with every field present and no assumptions about the input. */
 export function normalizeSupportThread(raw: unknown): SupportThreadRecord {
   const source = isRecord(raw) ? raw : {}
@@ -154,6 +161,8 @@ export function normalizeSupportThread(raw: unknown): SupportThreadRecord {
     draft: typeof source.draft === 'string' ? source.draft : '',
     draftState: isDraftState(source.draftState) ? source.draftState : 'idle',
     draftError: typeof source.draftError === 'string' ? source.draftError : '',
+    // Records written before this field existed simply have no failure kind.
+    draftFailure: isDraftFailure(source.draftFailure) ? source.draftFailure : '',
     updatedAt: typeof source.updatedAt === 'number' && Number.isFinite(source.updatedAt)
       ? source.updatedAt
       : 0,
@@ -241,6 +250,30 @@ export function subscribeSupport(listener: () => void): () => void {
   return () => {
     listeners.delete(listener)
   }
+}
+
+const messageListeners = new Set<(accountId: string, threadId: string) => void>()
+
+/**
+ * Subscribe to committed messages that may belong to an open support chat. The
+ * workbench uses this to refresh only its own conversation, without touching
+ * the main message store.
+ */
+export function subscribeSupportMessage(
+  listener: (accountId: string, threadId: string) => void,
+): () => void {
+  messageListeners.add(listener)
+  return () => {
+    messageListeners.delete(listener)
+  }
+}
+
+/** Report a committed message; callers filter by account and conversation. */
+export function emitSupportMessage(accountId: string, threadId: string): void {
+  if (!accountId || !threadId)
+    return
+  for (const listener of messageListeners)
+    listener(accountId, threadId)
 }
 
 /**
@@ -379,6 +412,7 @@ export function markThread(
     draft: '',
     draftState: 'idle',
     draftError: '',
+    draftFailure: '',
     updatedAt: Date.now(),
   }
 }
@@ -394,6 +428,7 @@ export function unmarkThread(_record: SupportThreadRecord): SupportThreadRecord 
     draft: '',
     draftState: 'idle',
     draftError: '',
+    draftFailure: '',
     updatedAt: Date.now(),
   }
 }
@@ -410,6 +445,7 @@ export function takeoverThread(record: SupportThreadRecord): SupportThreadRecord
     pendingSince: null,
     draftState: hasDraft ? record.draftState : 'idle',
     draftError: hasDraft ? record.draftError : '',
+    draftFailure: hasDraft ? record.draftFailure : '',
     updatedAt: Date.now(),
   }
 }
@@ -455,6 +491,7 @@ export function draftStarted(record: SupportThreadRecord): SupportThreadRecord {
     draft: '',
     draftState: 'streaming',
     draftError: '',
+    draftFailure: '',
     pendingSince: null,
     updatedAt: Date.now(),
   }
@@ -473,6 +510,7 @@ export function draftDeltaDone(record: SupportThreadRecord, draft?: string): Sup
     draft: draft ?? record.draft,
     draftState: 'ready',
     draftError: '',
+    draftFailure: '',
     pendingSince: Date.now(),
     updatedAt: Date.now(),
   }
@@ -484,6 +522,7 @@ export function draftStopped(record: SupportThreadRecord, draft?: string): Suppo
     ...record,
     draft: draft ?? record.draft,
     draftState: 'stopped',
+    draftFailure: '',
     pendingSince: Date.now(),
     updatedAt: Date.now(),
   }
@@ -493,12 +532,17 @@ export function draftStopped(record: SupportThreadRecord, draft?: string): Suppo
  * Failure and timeout always leave the thread in AI mode and waiting for a
  * human. A previous human takeover never survives an AI failure (R2 D2).
  */
-export function draftFailed(record: SupportThreadRecord, error = ''): SupportThreadRecord {
+export function draftFailed(
+  record: SupportThreadRecord,
+  error = '',
+  failure: Exclude<SupportDraftFailure, ''> = 'generation',
+): SupportThreadRecord {
   return {
     ...record,
     mode: 'ai',
     draftState: 'failed',
     draftError: error,
+    draftFailure: failure,
     pendingSince: Date.now(),
     updatedAt: Date.now(),
   }
@@ -511,6 +555,7 @@ export function draftSending(record: SupportThreadRecord): SupportThreadRecord {
     mode: 'human',
     draftState: 'sending',
     draftError: '',
+    draftFailure: '',
     pendingSince: null,
     updatedAt: Date.now(),
   }
@@ -524,6 +569,7 @@ export function draftSent(record: SupportThreadRecord): SupportThreadRecord {
     draft: '',
     draftState: 'sent',
     draftError: '',
+    draftFailure: '',
     pendingSince: null,
     updatedAt: Date.now(),
   }
@@ -536,6 +582,7 @@ export function draftNeedsReview(record: SupportThreadRecord, error = ''): Suppo
     mode: 'human',
     draftState: 'needs_review',
     draftError: error,
+    draftFailure: '',
     pendingSince: null,
     updatedAt: Date.now(),
   }
@@ -556,6 +603,7 @@ export function draftSendFailed(
     mode,
     draftState: 'send_failed',
     draftError: error,
+    draftFailure: '',
     pendingSince: mode === 'ai' ? Date.now() : null,
     updatedAt: Date.now(),
   }
@@ -571,6 +619,7 @@ export function draftSendCancelled(
     mode,
     draftState: 'cancelled',
     draftError: '',
+    draftFailure: '',
     pendingSince: mode === 'ai' ? Date.now() : null,
     updatedAt: Date.now(),
   }
@@ -630,7 +679,7 @@ export function effectivePrompt(
   if (override)
     return override
   const fallback = account?.defaultPrompt?.trim()
-  return fallback || DEFAULT_SUPPORT_PROMPT
+  return fallback || t(DEFAULT_SUPPORT_PROMPT)
 }
 
 // ---- prompt context -----------------------------------------------------

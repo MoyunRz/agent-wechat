@@ -46,6 +46,7 @@ import {
   removeSupportThread,
   returnToAi,
   supportStatus,
+  subscribeSupportMessage,
   takeoverThread,
   updateSupportThread,
   type SupportDraftState,
@@ -130,7 +131,7 @@ type Translate = (source: string) => string
 function statusSummary(row: QueueRow, t: Translate): string {
   if (row.status === 'pending') {
     if (row.record.draftState === 'failed') {
-      return row.record.draftError === t('AI 响应超时')
+      return row.record.draftFailure === 'timeout'
         ? t('AI 响应超时 · 已转待人工')
         : t('AI 生成失败 · 已转待人工')
     }
@@ -215,9 +216,11 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   const firstRowRef = useRef<HTMLButtonElement | null>(null)
   const emptyGuideRef = useRef<HTMLButtonElement | null>(null)
   const unmarkTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const configTriggerRef = useRef<HTMLButtonElement | null>(null)
   const chatBodyRef = useRef<HTMLDivElement | null>(null)
   const draftInputRef = useRef<HTMLTextAreaElement | null>(null)
   const selectedIdRef = useRef<string | null>(null)
+  const pendingChatRefreshRef = useRef<Set<string>>(new Set())
   const accountIdRef = useRef(account.id)
   accountIdRef.current = account.id
 
@@ -473,6 +476,22 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
     }
   }, [account.id])
 
+  // A committed message in the open conversation refreshes this workbench's
+  // own list. Events that arrive together are coalesced into one refresh, and
+  // only the selected conversation is touched.
+  useEffect(() => subscribeSupportMessage((accountId, threadId) => {
+    if (accountId !== account.id || threadId !== selectedIdRef.current)
+      return
+    if (pendingChatRefreshRef.current.has(threadId))
+      return
+    pendingChatRefreshRef.current.add(threadId)
+    void Promise.resolve().then(() => {
+      pendingChatRefreshRef.current.delete(threadId)
+      if (selectedIdRef.current === threadId)
+        void refreshChat(threadId)
+    })
+  }), [account.id, refreshChat])
+
   function selectRow(threadId: string): void {
     setSelectedId(threadId)
     setMobileDetail(true)
@@ -508,6 +527,13 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   function closeUnmarkDialog(): void {
     setUnmarkOpen(false)
     window.requestAnimationFrame(() => unmarkTriggerRef.current?.focus())
+  }
+
+  /** Close the drawer and return focus to the button that opened it. Escape,
+   *  the close button and the backdrop all use this path. */
+  function closeConfig(): void {
+    setConfigOpen(false)
+    window.requestAnimationFrame(() => configTriggerRef.current?.focus())
   }
 
   function confirmUnmark(): void {
@@ -684,7 +710,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
       if (!latest)
         return
       if (abortReasonRef.current === 'timeout') {
-        updateSupportThread(accountId, threadId, draftFailed(latest, t('AI 响应超时')))
+        updateSupportThread(accountId, threadId, draftFailed(latest, t('AI 响应超时'), 'timeout'))
       }
       else if (abortReasonRef.current === 'user' || abortReasonRef.current === 'switch') {
         updateSupportThread(accountId, threadId, draftStopped(latest, accumulated))
@@ -697,7 +723,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
         updateSupportThread(accountId, threadId, { draftState: 'idle', draftError: '' })
       }
       else {
-        updateSupportThread(accountId, threadId, draftFailed(latest, t('AI 生成失败')))
+        updateSupportThread(accountId, threadId, draftFailed(latest, t('AI 生成失败'), 'generation'))
       }
     }
     finally {
@@ -736,13 +762,13 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
     })
   }
 
-  async function pollSend(sendId: string): Promise<SendIntent | null> {
+  async function pollSend(sendId: string, accountId: string): Promise<SendIntent | null> {
     let last: SendIntent | null = null
     for (let attempt = 0; attempt < SEND_POLL_ATTEMPTS; attempt += 1) {
       // Same rhythm as the chat send: tight at first, then back off.
       await sleep(attempt < 5 ? 150 : 700)
       try {
-        last = await wechatApi.getSend(sendId)
+        last = await wechatApi.getSend(accountId, sendId)
       }
       catch {
         continue
@@ -774,7 +800,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
       const intent = await wechatApi.sendText(accountId, threadId, text)
       let final = intent
       if (!TERMINAL_SEND_STATES.has(intent.state)) {
-        const polled = await pollSend(intent.id)
+        const polled = await pollSend(intent.id, accountId)
         if (polled)
           final = polled
       }
@@ -883,6 +909,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
         </div>
         <div className="support-head-actions">
           <button
+            ref={configTriggerRef}
             type="button"
             className="support-config-button"
             title={t('客服配置')}
@@ -1204,7 +1231,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
                   <div className="support-prompt-body">
                     <div className="support-prompt-label">{t('账号默认（在配置页编辑）')}</div>
                     <pre className="support-prompt-text">
-                      {support.defaultPrompt.trim() || DEFAULT_SUPPORT_PROMPT}
+                      {support.defaultPrompt.trim() || t(DEFAULT_SUPPORT_PROMPT)}
                     </pre>
                     <label className="support-prompt-label" htmlFor="support-prompt-override">
                       {t('会话覆盖（留空使用账号默认）')}
@@ -1277,7 +1304,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
           defaultPrompt={support.defaultPrompt}
           loadError={configStatus === 'error' ? configError : ''}
           loading={configStatus === 'loading'}
-          onClose={() => setConfigOpen(false)}
+          onClose={closeConfig}
           onReload={loadAiConfig}
           onSaved={loadAiConfig}
         />

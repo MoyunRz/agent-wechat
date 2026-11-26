@@ -7,8 +7,11 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { wechatApi, type AiConfig } from '../api'
 import { initialState, store } from '../store/state'
-import { loadSupport, updateSupportThread } from '../support'
-import type { AccountSummary, Thread } from '../types'
+import { emitSupportMessage, loadSupport, updateSupportThread } from '../support'
+import en from '../i18n/dict/en/index'
+import zh from '../i18n/dict/zh/index'
+import { installDictionaries, setLocale } from '../i18n'
+import type { AccountSummary, Message, Thread } from '../types'
 import SupportWorkbench from './SupportWorkbench'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -79,6 +82,7 @@ describe('SupportWorkbench AI gating', () => {
     root = null
     container.remove()
     vi.restoreAllMocks()
+    setLocale('zh')
   })
 
   async function mount(): Promise<void> {
@@ -174,5 +178,99 @@ describe('SupportWorkbench AI gating', () => {
     const regenerate = buttonByText(container, '重新生成')
     expect(regenerate).toBeTruthy()
     expect(regenerate?.disabled).toBe(false)
+  })
+
+  it('refreshes the selected chat when a support message is committed', async () => {
+    updateSupportThread(ACCOUNT, THREAD, { marked: true, mode: 'ai' })
+    await mount()
+    await selectThread()
+
+    vi.mocked(wechatApi.listMessages).mockClear()
+    const incoming: Message = {
+      id: 'msg-new',
+      accountId: ACCOUNT,
+      threadId: THREAD,
+      serverId: null,
+      senderId: 'peer-1',
+      type: 1,
+      direction: 'incoming',
+      body: '新消息内容',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      version: 'v2',
+    }
+    vi.mocked(wechatApi.listMessages).mockResolvedValue({ items: [incoming] })
+
+    await act(async () => {
+      emitSupportMessage(ACCOUNT, THREAD)
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    expect(wechatApi.listMessages).toHaveBeenCalledWith(ACCOUNT, THREAD, 50)
+    expect(container.textContent).toContain('新消息内容')
+
+    // A message for another account or conversation does not refresh this one.
+    vi.mocked(wechatApi.listMessages).mockClear()
+    await act(async () => {
+      emitSupportMessage('other-account', THREAD)
+      emitSupportMessage(ACCOUNT, 'other-thread')
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(wechatApi.listMessages).not.toHaveBeenCalled()
+  })
+
+  it('drives the failure summary from the structured kind in English', async () => {
+    installDictionaries({ en, zh })
+    setLocale('en')
+    vi.mocked(wechatApi.getAiConfig).mockResolvedValue(config({
+      baseUrl: 'https://api.example.com/v1',
+      models: ['m'],
+      model: 'm',
+      keyConfigured: true,
+    }))
+    updateSupportThread(ACCOUNT, THREAD, {
+      marked: true,
+      mode: 'ai',
+      draftState: 'failed',
+      draftError: 'AI response timed out',
+      draftFailure: 'timeout',
+      pendingSince: Date.now(),
+    })
+    await mount()
+    await selectThread()
+
+    expect(container.textContent).toContain('AI response timed out · moved to an agent')
+    expect(container.textContent).not.toContain('AI 生成失败 · 已转待人工')
+    // Switching language does not change the structured decision.
+    expect(loadSupport(ACCOUNT).threads[THREAD].draftFailure).toBe('timeout')
+  })
+
+  it('focuses the config drawer and returns focus to the config button on Escape', async () => {
+    await mount()
+    const configButton = container.querySelector<HTMLButtonElement>('.support-config-button')
+    if (!configButton)
+      throw new Error('config button did not render')
+
+    await act(async () => {
+      configButton.click()
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')
+    expect(dialog).toBeTruthy()
+    expect(dialog?.contains(document.activeElement)).toBe(true)
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.activeElement).toBe(configButton)
   })
 })

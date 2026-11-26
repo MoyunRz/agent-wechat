@@ -31,7 +31,7 @@ import {
   sleep,
 } from './actions/session'
 import { sendRestriction } from '../send-restrictions'
-import { noteSupportIncoming } from '../support'
+import { emitSupportMessage, noteSupportIncoming } from '../support'
 import {
   loadContactDirectory,
   loadContactProfile,
@@ -236,6 +236,14 @@ export function handleStreamEvent(event: WechatEvent): void {
       const accountId = getState().session.account?.id
       if (accountId)
         noteSupportIncoming(accountId, threadId, String(event.data.messageId ?? ''))
+    }
+    // The support workbench keeps its own read-only list; tell it about every
+    // committed message so an open conversation can refresh itself. This is
+    // independent of the unread and badge logic below.
+    if (isNewMessage && threadId) {
+      const accountId = getState().session.account?.id
+      if (accountId)
+        emitSupportMessage(accountId, threadId)
     }
     const state = getState()
     if (threadId && threadId !== state.threads.activeThreadId) {
