@@ -7,9 +7,28 @@
 
 /* The settings popover is 5% wider to fit the longer setting labels. The
    compound selector keeps the override independent of stylesheet order now
-   that the scoped styles are global. */
+   that the scoped styles are global.
+   It is also fixed rather than absolute: the panel is portaled to document.body
+   so that hiding `.app-rail` for a phone conversation cannot hide it too, which
+   also puts it outside `.app-shell`, where the `.app-shell.is-narrow
+   .settings-popover` rule in rail.css used to place it. Nothing moves — the rail
+   spans the viewport's height at its left edge, so its bottom and left offsets
+   are the same offsets from the viewport. */
 .rail-popover.settings-popover {
+  position: fixed;
   width: 271px;
+}
+
+/* The phone half of that rail rule, against the viewport: the tab bar is 50px
+   plus the safe area and the popover opens 8px above it. (Nothing sets `top`
+   here; the rail rule needed `top: auto` only for the account popover.) */
+@media (max-width: 768px) {
+  .rail-popover.settings-popover {
+    right: 8px;
+    bottom: calc(58px + env(safe-area-inset-bottom));
+    left: 8px;
+    width: auto;
+  }
 }
 
 .settings-head {

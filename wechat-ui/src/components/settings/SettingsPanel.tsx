@@ -4,6 +4,7 @@
 // settings survive closing and reopening it.
 
 import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useT } from '../../i18n/useT'
 import { clearSettingsCategory } from '../../store/actions'
 import { useStore } from '../../store/hooks'
@@ -99,7 +100,12 @@ export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
     }
   }
 
-  return (
+  // Both layers render at the document body. A phone hides `.app-rail` while an
+  // AI or support conversation is open (app.css, support.css), and as a rail
+  // child the panel would be hidden with it: the deep links from those views
+  // would appear to do nothing. As a body child it is placed by `position:
+  // fixed`, so the rail's own box no longer matters.
+  return createPortal(
     <>
       {popover.mounted && (
         <section className="rail-popover settings-popover" data-phase={phaseAttribute(popover.phase)}>
@@ -182,6 +188,7 @@ export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
           )}
         </div>
       )}
-    </>
+    </>,
+    document.body,
   )
 }

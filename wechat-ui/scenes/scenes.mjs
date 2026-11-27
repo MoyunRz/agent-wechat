@@ -1316,6 +1316,60 @@ export const scenes = [
     },
   },
   {
+    name: "ai-settings-detail",
+    route: "chats",
+    description: "The AI settings form opened from an open conversation, a phone screen that hides the navigation rail.",
+    viewports: ["narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    ready: async ({ page, expect }) => {
+      await expect(page.locator(".thread-sidebar")).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.locator('.rail-button[data-view="ai"]').click();
+      const panel = page.locator(".ai-page");
+      await expect(panel).toBeVisible();
+      // An open conversation takes the whole screen and the rail is hidden, so
+      // the settings layers must not be inside it: a child of a hidden element
+      // measures 0x0 and the reader sees nothing after pressing the gear.
+      await panel.locator(".ai-new-session").click();
+      await expect(panel).toHaveClass(/is-mobile-chat/);
+      await expect(page.locator(".app-rail")).toBeHidden();
+      await panel.locator(".ai-head .ai-icon-button").click();
+      const size = async (locator) => {
+        const box = await locator.boundingBox();
+        expect(box).not.toBeNull();
+        const viewport = page.viewportSize();
+        expect(box.width).toBeGreaterThan(0);
+        expect(box.height).toBeGreaterThan(0);
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.y).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual((viewport?.width ?? 0) + 1);
+        expect(box.y + box.height).toBeLessThanOrEqual((viewport?.height ?? 0) + 1);
+      };
+      const overlay = page.locator(".settings-overlay");
+      await expect(overlay).toBeVisible();
+      await size(overlay);
+      const form = page.locator(".settings-modal .ai-settings-form");
+      await expect(form).toBeVisible();
+      await size(form);
+      // Escape closes the modal and leaves the directory open, focused on the
+      // row that opened it, so the setting can be found again.
+      await page.keyboard.press("Escape");
+      await expect(overlay).toBeHidden();
+      const popover = page.locator(".settings-popover");
+      await expect(popover).toBeVisible();
+      await size(popover);
+      await expect
+        .poll(() => page.evaluate(() => document.activeElement?.textContent ?? ""))
+        .toContain("AI settings");
+      // Reopen it for the screenshot.
+      await popover.locator(".directory-row", { hasText: "AI settings" }).click();
+      await expect(form).toBeVisible();
+      await size(form);
+    },
+  },
+  {
     name: "account-menu",
     route: "chats",
     description: "The account popover at the top of the rail, with its connection rows and sign-out.",

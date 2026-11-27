@@ -1,11 +1,14 @@
 // The settings directory and the AI deep-link contract: the sixth row, the
 // category modal opened from the store, cleanup when another category or the
-// close button is used, and focus returning to the AI row.
+// close button is used, focus returning to the AI row, and the fact that both
+// layers are rendered at document.body so that hiding the rail on a phone
+// cannot hide them with it.
 
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { wechatApi, type AiConfig } from '../../api'
+import { openAiSettings } from '../../store/actions'
 import { initialState, store } from '../../store/state'
 import type { AccountSummary, AccountSettings } from '../../types'
 import SettingsPanel from './SettingsPanel'
@@ -36,10 +39,10 @@ const aiConfig: AiConfig = {
   updatedAt: null,
 }
 
-function resetStore(settingsCategory: 'ai' | null = null): void {
+function resetStore(settingsCategory: 'ai' | null = null, isNarrow = false): void {
   store.setState(() => ({
     session: { ...initialState.session, account, selfName: '阿陶' },
-    threads: { ...initialState.threads, contactNames: new Map(), friendNames: new Set(), readAt: {} },
+    threads: { ...initialState.threads, isNarrow, contactNames: new Map(), friendNames: new Set(), readAt: {} },
     messages: { ...initialState.messages, mediaByMessage: {}, attachments: [], searchResults: [] },
     ui: { ...initialState.ui, toasts: [], settingsOpen: true, settingsCategory },
   }))
@@ -72,6 +75,9 @@ describe('SettingsPanel AI category', () => {
       act(() => root?.unmount())
     root = null
     container.remove()
+    // Portaled layers must go with the panel; a leftover node would let a later
+    // test match two directories.
+    document.querySelectorAll('.settings-popover, .settings-overlay').forEach(node => node.remove())
     vi.restoreAllMocks()
     resetStore()
   })
@@ -79,6 +85,13 @@ describe('SettingsPanel AI category', () => {
   async function flush(): Promise<void> {
     await act(async () => {
       await new Promise(resolve => setTimeout(resolve, 0))
+    })
+  }
+
+  /** Waits past the leave transition so a closed layer is really gone. */
+  async function settle(): Promise<void> {
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 200))
     })
   }
 
@@ -90,8 +103,24 @@ describe('SettingsPanel AI category', () => {
     await flush()
   }
 
+  /**
+   * Mounts the panel the way AppRail does on a phone with an open conversation:
+   * inside `.app-rail`, which the stylesheet hides (`display: none`) at that
+   * width. Anything rendered as a rail child is invisible there.
+   */
+  async function mountInHiddenRail(): Promise<void> {
+    container.className = 'app-rail'
+    container.style.display = 'none'
+    await mount()
+  }
+
+  /** The panel portals its layers, so they are looked up from the body. */
+  function inBody<T extends Element>(selector: string): T | null {
+    return document.body.querySelector<T>(selector)
+  }
+
   function directoryRow(text: string): HTMLButtonElement {
-    const row = Array.from(container.querySelectorAll<HTMLButtonElement>('.directory-row'))
+    const row = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.directory-row'))
       .find(button => (button.textContent ?? '').includes(text))
     if (!row)
       throw new Error(`missing directory row: ${text}`)
@@ -101,7 +130,7 @@ describe('SettingsPanel AI category', () => {
   it('adds AI settings as the sixth directory category', async () => {
     await mount()
 
-    const rows = Array.from(container.querySelectorAll('.directory-row'))
+    const rows = Array.from(document.body.querySelectorAll('.directory-row'))
     expect(rows).toHaveLength(6)
     const aiRow = rows[rows.length - 1]
     expect(aiRow.textContent).toContain('AI 设置')
@@ -112,16 +141,70 @@ describe('SettingsPanel AI category', () => {
     resetStore('ai')
     await mount()
 
-    expect(container.querySelector('.ai-settings-form')).toBeTruthy()
+    expect(inBody('.ai-settings-form')).toBeTruthy()
     expect(wechatApi.getAiConfig).toHaveBeenCalledWith(ACCOUNT)
     // The directory stays visible behind the modal.
-    expect(container.querySelector('.settings-directory')).toBeTruthy()
+    expect(inBody('.settings-directory')).toBeTruthy()
+  })
+
+  it('renders both layers at the document body, not inside the rail', async () => {
+    resetStore('ai')
+    await mountInHiddenRail()
+
+    for (const selector of ['.settings-popover', '.settings-overlay', '.settings-modal', '.settings-modal .ai-settings-form']) {
+      const node = inBody(selector)
+      expect(node).toBeTruthy()
+      expect(node!.closest('.app-rail')).toBeNull()
+      expect(document.body.contains(node)).toBe(true)
+    }
+  })
+
+  it('keeps the directory open on Escape when a phone conversation hides the rail', async () => {
+    resetStore(null, true)
+    await mountInHiddenRail()
+
+    act(() => openAiSettings())
+    await flush()
+
+    expect(inBody('.settings-modal .ai-settings-form')).toBeTruthy()
+    expect(inBody<HTMLDivElement>('.settings-modal .ai-settings-form')!.closest('.app-rail')).toBeNull()
+
+    await act(async () => {
+      inBody<HTMLElement>('.ai-settings-form')!
+        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    await settle()
+
+    // Escape closed only the modal: the deep link is cleared, the directory is
+    // still on screen and focus sits on its AI row.
+    expect(store.getState().ui.settingsCategory).toBeNull()
+    expect(store.getState().ui.settingsOpen).toBe(true)
+    expect(inBody('.settings-overlay')).toBeNull()
+    const popover = inBody('.settings-popover')
+    expect(popover).toBeTruthy()
+    expect(popover!.closest('.app-rail')).toBeNull()
+    expect(document.activeElement).toBe(directoryRow('AI 设置'))
+    expect(wechatApi.saveAiConfig).not.toHaveBeenCalled()
+  })
+
+  it('removes the portaled layers when the panel unmounts', async () => {
+    resetStore('ai')
+    await mount()
+    expect(inBody('.settings-overlay')).toBeTruthy()
+
+    act(() => {
+      root?.unmount()
+      root = null
+    })
+
+    expect(inBody('.settings-popover')).toBeNull()
+    expect(inBody('.settings-overlay')).toBeNull()
   })
 
   it('clears the deep link when another category is chosen', async () => {
     resetStore('ai')
     await mount()
-    expect(container.querySelector('.ai-settings-form')).toBeTruthy()
+    expect(inBody('.ai-settings-form')).toBeTruthy()
 
     await act(async () => {
       directoryRow('外观主题').click()
@@ -129,15 +212,15 @@ describe('SettingsPanel AI category', () => {
     await flush()
 
     expect(store.getState().ui.settingsCategory).toBeNull()
-    expect(container.querySelector('.ai-settings-form')).toBeNull()
-    expect(container.textContent).toContain('主题模式')
+    expect(inBody('.ai-settings-form')).toBeNull()
+    expect(document.body.textContent).toContain('主题模式')
   })
 
   it('closes only the AI modal and returns focus to its directory row', async () => {
     resetStore('ai')
     await mount()
 
-    const close = container.querySelector<HTMLButtonElement>('.settings-modal .popover-close')
+    const close = inBody<HTMLButtonElement>('.settings-modal .popover-close')
     expect(close).toBeTruthy()
     await act(async () => {
       close?.click()
@@ -149,7 +232,7 @@ describe('SettingsPanel AI category', () => {
 
     expect(store.getState().ui.settingsCategory).toBeNull()
     // The directory remains open so the reader can find the setting again.
-    expect(container.querySelector('.settings-directory')).toBeTruthy()
+    expect(inBody('.settings-directory')).toBeTruthy()
     expect(document.activeElement).toBe(directoryRow('AI 设置'))
     expect(wechatApi.saveAiConfig).not.toHaveBeenCalled()
   })
@@ -158,13 +241,13 @@ describe('SettingsPanel AI category', () => {
     resetStore('ai')
     await mount()
 
-    const baseUrl = container.querySelector<HTMLInputElement>('.ai-settings-form input[type="text"]')
+    const baseUrl = inBody<HTMLInputElement>('.ai-settings-form input[type="text"]')
     expect(baseUrl).toBeTruthy()
     await act(async () => {
       setInputValue(baseUrl!, 'https://edited.example/v1')
     })
 
-    const overlay = container.querySelector<HTMLDivElement>('.settings-overlay')
+    const overlay = inBody<HTMLDivElement>('.settings-overlay')
     expect(overlay).toBeTruthy()
     await act(async () => {
       overlay?.click()
