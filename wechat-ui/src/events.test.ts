@@ -15,13 +15,17 @@ function sseResponse(chunks: string[]): Response {
   return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
 }
 
-async function collect(chunks: string[], options: { onOpen?: () => void } = {}): Promise<WechatEvent[]> {
+async function collect(
+  chunks: string[],
+  options: { onOpen?: () => void, onActivity?: () => void } = {},
+): Promise<WechatEvent[]> {
   setFetchTransport(() => Promise.resolve(sseResponse(chunks)))
   const events: WechatEvent[] = []
   await consumeEventStream({
     accountId: 'account-1',
     signal: new AbortController().signal,
     onOpen: options.onOpen,
+    onActivity: options.onActivity,
     onEvent: (event) => { events.push(event) },
   })
   return events
@@ -85,5 +89,46 @@ describe('consumeEventStream', () => {
       signal: new AbortController().signal,
       onEvent: () => undefined,
     })).rejects.toThrow(/event stream failed \(500\)/)
+  })
+
+  it('reports activity for a comment-only keep-alive frame without emitting an event', async () => {
+    let activity = 0
+    const events = await collect([': ping\n\n'], { onActivity: () => { activity += 1 } })
+    expect(events).toHaveLength(0)
+    expect(activity).toBe(1)
+  })
+
+  it('reports activity alongside the parsed event', async () => {
+    const order: string[] = []
+    const events = await collect(['event: ok\ndata: {"kind":"thread.read-state","data":{"threadId":"t1"}}\n\n'], {
+      onActivity: () => { order.push('activity') },
+    })
+    order.push('event')
+    expect(events).toHaveLength(1)
+    expect(events[0].kind).toBe('thread.read-state')
+    // onEvent runs while the frame loop is still draining the same chunk, so the
+    // activity signal for that chunk arrives first.
+    expect(order).toEqual(['activity', 'event'])
+  })
+
+  it('reports activity once per chunk regardless of how many frames it holds', async () => {
+    let activity = 0
+    const events = await collect([
+      ': ping\n\n',
+      'event: a\ndata: {"kind":"thread.read-state"}\n\nevent: b\ndata: {"kind":"thread.read-state"}\n\n',
+      'event: c\ndata: {"kind":"thread.read-state"}\n\n',
+    ], { onActivity: () => { activity += 1 } })
+    expect(activity).toBe(3)
+    expect(events).toHaveLength(3)
+  })
+
+  it('keeps streaming when the activity hook throws', async () => {
+    const events = await collect([
+      ': ping\n\n',
+      'event: ok\ndata: {"kind":"thread.read-state"}\n\n',
+    ], {
+      onActivity: () => { throw new Error('executor blew up') },
+    })
+    expect(events).toHaveLength(1)
   })
 })

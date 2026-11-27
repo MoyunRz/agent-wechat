@@ -1363,3 +1363,172 @@
     justify-content: center;
   }
 }
+/* ---- W1 「自动规则」 integration ----------------------------------------- */
+
+/* The 「自动规则」 header entry reuses .support-config-button; keep both
+   labels on one line even when the head is narrow. */
+.support-head-actions .support-config-button {
+  white-space: nowrap;
+}
+
+/* Automatic-takeover status banner: calm when takeover runs, warning-toned
+   while it is paused; the copy itself carries the limit notice in both states. */
+.support-auto-banner {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--text-soft);
+}
+
+.support-auto-banner[data-auto-master="off"] {
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  color: var(--warning-text);
+}
+
+/* Per-thread A1 override in the conversation header (review F5). */
+.support-override {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.support-override-select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.support-override-select:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+}
+
+.support-override-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.support-override-badge {
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.support-override-badge[data-override="off"] {
+  color: var(--danger-text);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.support-override-badge[data-override="on"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* Read-only deep-link dialog from the rules drawer. It holds no form control;
+   z-index sits above the drawer (80), records (86) and confirm (94) layers. */
+.support-ai-help-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 96;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 19, 26, 0.45);
+}
+
+.support-ai-help {
+  width: min(380px, 100%);
+  padding: 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--popover-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.support-ai-help:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.support-ai-help h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.support-ai-help-body p {
+  margin: 0 0 8px;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.support-ai-help-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.support-ai-help-cancel,
+.support-ai-help-open {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 12px;
+}
+
+.support-ai-help-cancel {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-soft);
+}
+
+.support-ai-help-cancel:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+}
+
+.support-ai-help-open {
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.support-ai-help-cancel:focus-visible,
+.support-ai-help-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Phones: the override row wraps under the title instead of squeezing the
+   mode buttons; at 360px the badge takes the second line alone. */
+@media (max-width: 768px) {
+  .support-override {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .support-override-select {
+    height: 34px;
+    font-size: 11.5px;
+  }
+
+  .support-override-badge {
+    font-size: 10.5px;
+  }
+
+  .support-ai-help-backdrop {
+    padding: 12px;
+  }
+}

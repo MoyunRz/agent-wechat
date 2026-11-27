@@ -8,6 +8,12 @@ type EventStreamOptions = {
   signal: AbortSignal
   onOpen?: () => void
   onEvent: (event: WechatEvent) => void
+  /**
+   * 每次收到字节都调用一次，包括服务端每 15 秒一次的 keep-alive 注释帧。
+   * 自动规则的「到点检查」把它当唤醒源：后台标签页的定时器会被节流，
+   * 网络数据到达不受影响。必须 O(1)，且不得影响解析、重连与取消。
+   */
+  onActivity?: () => void
 }
 
 function parseFrame(rawFrame: string): WechatEvent | null {
@@ -100,6 +106,16 @@ export async function consumeEventStream(options: EventStreamOptions): Promise<v
       const { done, value } = await reader.read()
       if (done)
         break
+      // 活动信号先于解析：注释帧（`: ping\n\n`）不产生事件，但仍是一次真实的服务端心跳。
+      // 钩子异常不能影响读循环，因此吞掉它。
+      if (options.onActivity) {
+        try {
+          options.onActivity()
+        }
+        catch {
+          // 到点检查失败不应中断事件流。
+        }
+      }
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
       let index = buffer.indexOf('\n\n')
       while (index >= 0) {

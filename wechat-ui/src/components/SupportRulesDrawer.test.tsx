@@ -1,0 +1,436 @@
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  SUPPORT_A3_TEMPLATES,
+  defaultSupportRulesDocument,
+  loadSupportRules,
+  saveSupportRules,
+  supportRulesStorageKey,
+} from '../support-rules'
+import { loadSupportLead } from '../support-leads'
+import { appendActionRecord, loadAutoRecords } from '../support-records'
+import SupportRulesDrawer from './SupportRulesDrawer'
+
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+vi.mock('./SupportRulesConfirm', async () => {
+  const React = await import('react')
+  type Props = {
+    kind: string | null
+    onCancel: () => void
+    onConfirm: (result: { alsoMaster: boolean }) => void
+  }
+  return {
+    default: ({ kind, onCancel, onConfirm }: Props) => {
+      if (!kind)
+        return null
+      return React.createElement(
+        'div',
+        { role: 'dialog', 'data-rules-confirm': kind },
+        React.createElement('p', null, kind),
+        React.createElement('button', { type: 'button', onClick: onCancel }, 'Cancel risk'),
+        React.createElement('button', {
+          type: 'button',
+          onClick: () => onConfirm({
+            alsoMaster: ['reply', 'group-reply', 'friend', 'welcome-reply', 'welcome-friend'].includes(kind),
+          }),
+        }, 'Accept risk'),
+      )
+    },
+  }
+})
+
+const ACCOUNT = 'rules-drawer-test'
+const THREAD = 'thread-one'
+
+function buttonByText(text: string, scope: ParentNode = document.body): HTMLButtonElement | undefined {
+  return Array.from(scope.querySelectorAll('button'))
+    .find(button => (button.textContent ?? '').includes(text)) as HTMLButtonElement | undefined
+}
+
+function row(item: string): HTMLElement {
+  const element = document.querySelector<HTMLElement>(`[data-item="${item}"]`)
+  if (!element)
+    throw new Error(`Missing rule row ${item}`)
+  return element
+}
+
+function labeledInput(label: string, scope: ParentNode = document): HTMLInputElement | undefined {
+  return Array.from(scope.querySelectorAll('input'))
+    .find(input => input.getAttribute('aria-label') === label)
+}
+
+function labeledSelect(label: string, scope: ParentNode = document): HTMLSelectElement | undefined {
+  return Array.from(scope.querySelectorAll('select'))
+    .find(select => select.getAttribute('aria-label') === label)
+}
+
+function setSelect(select: HTMLSelectElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
+  setter?.call(select, value)
+  select.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+function setTextarea(textarea: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+  setter?.call(textarea, value)
+  textarea.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+function getDialog(title: string): HTMLElement {
+  const dialog = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]'))
+    .find(element => (element.textContent ?? '').includes(title))
+  if (!dialog)
+    throw new Error(`Missing dialog containing: ${title}`)
+  return dialog
+}
+
+describe('SupportRulesDrawer', () => {
+  let root: Root | null = null
+  let container: HTMLDivElement
+  let shell: HTMLDivElement
+  let onClose: () => void
+  let onOpenRecords: () => void
+  let onOpenAiSettings: () => void
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    saveSupportRules(ACCOUNT, defaultSupportRulesDocument())
+    shell = document.createElement('div')
+    shell.className = 'app-shell'
+    container = document.createElement('div')
+    shell.appendChild(container)
+    document.body.appendChild(shell)
+    onClose = vi.fn()
+    onOpenRecords = vi.fn()
+    onOpenAiSettings = vi.fn()
+  })
+
+  afterEach(() => {
+    if (root)
+      act(() => root?.unmount())
+    root = null
+    shell.remove()
+    vi.restoreAllMocks()
+  })
+
+  async function mount(options: {
+    configured?: boolean
+    threadId?: string | null
+    threadName?: string | null
+    wait?: boolean
+  } = {}): Promise<void> {
+    root = createRoot(container)
+    await act(async () => {
+      root?.render(
+        <SupportRulesDrawer
+          accountId={ACCOUNT}
+          configured={options.configured ?? true}
+          selectedThreadId={options.threadId ?? null}
+          selectedThreadName={options.threadName ?? null}
+          onClose={onClose}
+          onOpenRecords={onOpenRecords}
+          onOpenAiSettings={onOpenAiSettings}
+        />,
+      )
+    })
+    if (options.wait !== false) {
+      await act(async () => {
+        await new Promise(resolve => setTimeout(resolve, 50))
+      })
+    }
+  }
+
+  it('renders the four sections and exactly 34 rule rows', async () => {
+    await mount()
+    expect(document.querySelectorAll('[data-item]')).toHaveLength(34)
+    expect(document.querySelectorAll('[data-section]')).toHaveLength(4)
+    expect(Array.from(document.querySelectorAll('[data-section]')).map(section => section.getAttribute('data-section')))
+      .toEqual(['A', 'B', 'C', 'D'])
+  })
+
+  it('starts with safe defaults and keeps the page-delay note visible', async () => {
+    await mount()
+    expect(labeledInput('自动接管')?.checked).toBe(false)
+    expect(labeledInput('自动回复', row('A1'))?.checked).toBe(false)
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(false)
+    expect(labeledInput('群聊 @ 自动回复', row('C1'))?.checked).toBe(false)
+    expect(labeledInput('自动线索分析', row('D8'))?.checked).toBe(false)
+    expect(document.body.textContent).toContain('关闭页面后自动回复暂停；后台标签最坏约 15 秒延迟')
+    expect(document.querySelector('[data-master="off"]')).toBeTruthy()
+  })
+
+  it('offers all 24 hour marks for both A8 and A9', async () => {
+    await mount()
+    expect(row('A8').querySelectorAll('option')).toHaveLength(48)
+    expect(row('A9').querySelectorAll('option')).toHaveLength(48)
+    expect(Array.from(row('A8').querySelectorAll('option')).slice(0, 24).map(option => option.value))
+      .toEqual(Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, '0')}:00`))
+  })
+
+  it('persists the master switch immediately without making the draft dirty', async () => {
+    await mount()
+    await act(async () => labeledInput('自动接管')?.click())
+    expect(loadSupportRules(ACCOUNT).masterEnabled).toBe(true)
+    expect(buttonByText('保存')?.disabled).toBe(true)
+    expect(document.querySelector('[data-dirty="false"]')).toBeTruthy()
+    await act(async () => labeledInput('自动接管')?.click())
+    expect(loadSupportRules(ACCOUNT).masterEnabled).toBe(false)
+  })
+
+  it('shows the safe-empty state and opens defaults only after the operator asks', async () => {
+    window.localStorage.removeItem(supportRulesStorageKey(ACCOUNT))
+    await mount()
+    expect(document.body.textContent).toContain('没有保存的规则')
+    expect(buttonByText('从安全默认值开始')).toBeTruthy()
+    await act(async () => buttonByText('从安全默认值开始')?.click())
+    expect(document.querySelectorAll('[data-item]')).toHaveLength(34)
+    expect(buttonByText('保存')?.disabled).toBe(false)
+  })
+
+  it('shows a retryable error if localStorage cannot be read', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage blocked')
+    })
+    await mount()
+    expect(document.body.textContent).toContain('规则读取失败')
+    expect(document.body.textContent).toContain('storage blocked')
+    expect(buttonByText('重试')).toBeTruthy()
+  })
+
+  it('shows a loading skeleton before the deferred local read completes', async () => {
+    await mount({ wait: false })
+    expect(document.querySelector('.support-rules-skeleton')).toBeTruthy()
+  })
+
+  it('keeps save disabled until a rule changes, then persists A2 and A10', async () => {
+    await mount()
+    const save = buttonByText('保存')
+    expect(save?.disabled).toBe(true)
+    const timing = labeledSelect('回复时机', row('A2'))
+    const hourly = labeledSelect('单会话每小时上限', row('A10'))
+    expect(timing).toBeTruthy()
+    expect(hourly).toBeTruthy()
+    await act(async () => {
+      if (timing)
+        setSelect(timing, 'immediate')
+      if (hourly)
+        setSelect(hourly, '20')
+    })
+    expect(buttonByText('保存')?.disabled).toBe(false)
+    expect(document.querySelector('[data-dirty="true"]')).toBeTruthy()
+    await act(async () => buttonByText('保存')?.click())
+    expect(loadSupportRules(ACCOUNT).rules.A2).toBe('immediate')
+    expect(loadSupportRules(ACCOUNT).rules.A10).toBe(20)
+    expect(document.querySelector('[data-dirty="false"]')).toBeTruthy()
+  })
+
+  it('discards a dirty draft only after cancellation is confirmed', async () => {
+    await mount()
+    const timing = labeledSelect('回复时机', row('A2'))
+    await act(async () => {
+      if (timing)
+        setSelect(timing, 'fixed30')
+    })
+    await act(async () => buttonByText('取消')?.click())
+    expect(getDialog('放弃未保存的更改？')).toBeTruthy()
+    await act(async () => buttonByText('放弃更改', getDialog('放弃未保存的更改？'))?.click())
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(loadSupportRules(ACCOUNT).rules.A2).toBe('silent8')
+  })
+
+  it('requires confirmation before reset and restores defaults without clearing records', async () => {
+    const before = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, { ...before, rules: { ...before.rules, A2: 'immediate' } })
+    appendActionRecord({
+      accountId: ACCOUNT,
+      masterEnabled: true,
+      record: {
+        type: 'auto_reply',
+        objectId: THREAD,
+        objectName: '会话一',
+        action: 'auto_send',
+        result: 'success',
+        reason: '',
+      },
+    })
+    await mount()
+    await act(async () => buttonByText('恢复默认')?.click())
+    expect(getDialog('恢复默认规则？')).toBeTruthy()
+    await act(async () => buttonByText('恢复默认', getDialog('恢复默认规则？'))?.click())
+    expect(loadSupportRules(ACCOUNT).rules.A2).toBe('silent8')
+    expect(loadSupportRules(ACCOUNT).masterEnabled).toBe(false)
+    expect(loadAutoRecords(ACCOUNT)).toHaveLength(1)
+    expect(document.body.textContent).toContain('自动记录保持不变')
+  })
+
+  it('stores complete A3 sentences and A3/B5 custom text, never a template label', async () => {
+    await mount()
+    await act(async () => labeledInput('启用', row('A3'))?.click())
+    await act(async () => buttonByText('Accept risk')?.click())
+
+    const a3 = labeledSelect('首条欢迎语', row('A3'))
+    expect(a3?.disabled).toBe(false)
+    await act(async () => {
+      if (a3)
+        setSelect(a3, SUPPORT_A3_TEMPLATES[1])
+    })
+    expect(labeledSelect('首条欢迎语', row('A3'))?.value).toBe(SUPPORT_A3_TEMPLATES[1])
+    await act(async () => {
+      const select = labeledSelect('首条欢迎语', row('A3'))
+      if (select)
+        setSelect(select, '__custom__')
+    })
+    await act(async () => {
+      const textarea = row('A3').querySelector<HTMLTextAreaElement>('[aria-label="自定义话术"]')
+      if (textarea)
+        setTextarea(textarea, 'A3 自定义欢迎语')
+    })
+
+    await act(async () => labeledInput('启用', row('B5'))?.click())
+    await act(async () => buttonByText('Accept risk')?.click())
+    await act(async () => {
+      const select = labeledSelect('通过后欢迎语', row('B5'))
+      if (select)
+        setSelect(select, '__custom__')
+    })
+    await act(async () => {
+      const textarea = row('B5').querySelector<HTMLTextAreaElement>('[aria-label="自定义话术"]')
+      if (textarea)
+        setTextarea(textarea, 'B5 自定义欢迎语')
+    })
+
+    await act(async () => buttonByText('保存')?.click())
+    expect(loadSupportRules(ACCOUNT).rules.A3.text).toBe('A3 自定义欢迎语')
+    expect(loadSupportRules(ACCOUNT).rules.B5.text).toBe('B5 自定义欢迎语')
+    expect(document.body.textContent).not.toContain('模板 1')
+  })
+
+  it('cancels A1 confirmation without enabling it and accepts also-master when confirmed', async () => {
+    await mount()
+    const toggle = labeledInput('自动回复', row('A1'))
+    await act(async () => toggle?.click())
+    expect(document.querySelector('[data-rules-confirm="reply"]')).toBeTruthy()
+    await act(async () => buttonByText('Cancel risk')?.click())
+    expect(labeledInput('自动回复', row('A1'))?.checked).toBe(false)
+
+    await act(async () => labeledInput('自动回复', row('A1'))?.click())
+    await act(async () => buttonByText('Accept risk')?.click())
+    expect(labeledInput('自动回复', row('A1'))?.checked).toBe(true)
+    expect(labeledInput('自动接管')?.checked).toBe(true)
+  })
+
+  it('locks AI-dependent switches without configuration but leaves friend rules available', async () => {
+    await mount({ configured: false })
+    expect(labeledInput('自动回复', row('A1'))?.disabled).toBe(true)
+    expect(labeledInput('群聊 @ 自动回复', row('C1'))?.disabled).toBe(true)
+    expect(labeledInput('自动线索分析', row('D8'))?.disabled).toBe(true)
+    expect(labeledInput('自动通过好友申请', row('B1'))?.disabled).toBe(false)
+    const go = buttonByText('去 AI 设置')
+    await act(async () => go?.click())
+    expect(onOpenAiSettings).toHaveBeenCalledOnce()
+  })
+
+  it('turns on the all-sources scope when friend approval is confirmed', async () => {
+    await mount()
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    expect(document.querySelector('[data-rules-confirm="friend"]')).toBeTruthy()
+    await act(async () => buttonByText('Accept risk')?.click())
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
+    expect(labeledInput('全部来源（来源识别待接口）', row('B2'))?.checked).toBe(true)
+  })
+
+  it('blocks friend approval until all sources are acknowledged and selected', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B2: false },
+    })
+    await mount()
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    expect(row('B1').textContent).toContain('先确认并勾选「全部来源（来源识别待接口）」。')
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(false)
+
+    await act(async () => labeledInput('全部来源（来源识别待接口）', row('B2'))?.click())
+    await act(async () => buttonByText('Accept risk')?.click())
+    expect(labeledInput('全部来源（来源识别待接口）', row('B2'))?.checked).toBe(true)
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
+  })
+
+  it('reverts C3 to only-mention-me when its broader scope is cancelled', async () => {
+    await mount()
+    const scope = labeledSelect('响应范围', row('C3'))
+    expect(scope?.value).toBe('mentions_self')
+    await act(async () => {
+      if (scope)
+        setSelect(scope, 'mentions_self_or_all')
+    })
+    expect(document.querySelector('[data-rules-confirm="mention-all"]')).toBeTruthy()
+    await act(async () => buttonByText('Cancel risk')?.click())
+    expect(labeledSelect('响应范围', row('C3'))?.value).toBe('mentions_self')
+  })
+
+  it('loads and saves the lead card for the selected thread only', async () => {
+    await mount({ threadId: THREAD, threadName: '会话一' })
+    expect(row('D1-D7').textContent).toContain('会话一')
+    const summary = row('D1-D7').querySelector<HTMLTextAreaElement>('[aria-label="线索摘要"]')
+    expect(summary).toBeTruthy()
+    await act(async () => {
+      if (summary)
+        setTextarea(summary, '客户希望了解产品报价')
+    })
+    await act(async () => buttonByText('保存')?.click())
+    expect(loadSupportLead(ACCOUNT, THREAD).summary).toBe('客户希望了解产品报价')
+  })
+
+  it('shows the no-thread hint and disables lead editing fields', async () => {
+    await mount()
+    expect(row('D1-D7').textContent).toContain('先选择一个客服会话')
+    const editable = row('D1-D7').querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      'input, select, textarea',
+    )
+    expect(editable.length).toBeGreaterThan(0)
+    expect(Array.from(editable).every(field => field.disabled)).toBe(true)
+  })
+
+  it('does not invent a demo group or display template labels as message text', async () => {
+    await mount()
+    expect(row('C2').textContent).toContain('尚无客服群')
+    expect(row('C5').textContent).toContain('客服群清单为空')
+    expect(document.body.textContent).not.toContain('模板 1')
+  })
+
+  it('focuses the drawer, wraps Tab and closes on Escape when clean', async () => {
+    await mount()
+    const drawer = document.querySelector<HTMLElement>('.support-rules-drawer')
+    expect(drawer).toBeTruthy()
+    expect(document.activeElement).toBe(drawer)
+    const focusable = Array.from(drawer?.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ) ?? []).filter(element => !element.closest('details:not([open])'))
+    expect(focusable.length).toBeGreaterThan(1)
+    focusable[focusable.length - 1].focus()
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    })
+    expect(document.activeElement).toBe(focusable[0])
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('marks the app shell inert while open and restores its previous attributes on unmount', async () => {
+    shell.setAttribute('aria-hidden', 'false')
+    await mount()
+    expect(shell.hasAttribute('inert')).toBe(true)
+    expect(shell.getAttribute('aria-hidden')).toBe('true')
+    await act(async () => root?.unmount())
+    root = null
+    expect(shell.hasAttribute('inert')).toBe(false)
+    expect(shell.getAttribute('aria-hidden')).toBe('false')
+  })
+})

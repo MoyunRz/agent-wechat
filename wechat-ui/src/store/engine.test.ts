@@ -2,6 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { wechatApi, WechatApiError } from '../api'
 import { sendFailureMessage } from '../errors'
 import { t } from '../i18n'
+import {
+  ensureSupportAuto,
+  noteSupportAutoIncoming,
+  stopSupportAuto,
+  wakeSupportAuto,
+} from '../support-auto'
 import type { AccountSummary, LocalMessage, Thread, WechatEvent } from '../types'
 import {
   TOAST_RECENT_WINDOW_MS,
@@ -19,6 +25,21 @@ import {
   stopStream,
   syncDocumentTitle,
 } from './engine'
+
+// The W1 automation glue is observed through mocks: the engine must wire it
+// without running a real election, writing storage or opening a stream.
+vi.mock('../support-auto')
+
+/** Options of every `consumeEventStream` call, so the wake hook can be invoked. */
+const streamCalls = vi.hoisted(() => ({ options: [] as Record<string, unknown>[] }))
+
+vi.mock('../events', () => ({
+  consumeEventStream: vi.fn((options: Record<string, unknown>) => {
+    streamCalls.options.push(options)
+    // Never resolves: the reconnect loop parks here instead of retrying.
+    return new Promise<void>(() => {})
+  }),
+}))
 
 function account(patch: Partial<AccountSummary> = {}): AccountSummary {
   return {
@@ -567,5 +588,99 @@ describe('engine lifecycle', () => {
     stopStream()
     expect(counters.streamToken).toBe(token + 1)
     expect(getState().session.streamStatus).toBe('idle')
+  })
+})
+
+describe('support automation wiring', () => {
+  beforeEach(() => {
+    setSession({ account: account(), selfName: 'self' })
+    streamCalls.options.length = 0
+    vi.mocked(ensureSupportAuto).mockClear()
+    vi.mocked(noteSupportAutoIncoming).mockClear()
+    vi.mocked(stopSupportAuto).mockClear()
+    vi.mocked(wakeSupportAuto).mockClear()
+  })
+
+  it('starts the automation with the stream and stops it with the stream', () => {
+    startStream()
+    expect(ensureSupportAuto).toHaveBeenCalledTimes(1)
+    expect(ensureSupportAuto).toHaveBeenCalledWith('account-1')
+    // startStream resets first, and that reset stops the previous instance.
+    expect(stopSupportAuto).toHaveBeenCalledTimes(1)
+
+    stopStream()
+    expect(stopSupportAuto).toHaveBeenCalledTimes(2)
+  })
+
+  it('stops the automation even when nothing was started', () => {
+    stopStream()
+    expect(stopSupportAuto).toHaveBeenCalledTimes(1)
+    expect(ensureSupportAuto).not.toHaveBeenCalled()
+  })
+
+  it('uses every stream frame, keep-alive included, as a wake source', () => {
+    startStream()
+    const options = streamCalls.options.at(-1) as { onActivity?: () => void }
+    expect(typeof options.onActivity).toBe('function')
+
+    vi.mocked(wakeSupportAuto).mockClear()
+    options.onActivity?.()
+    expect(wakeSupportAuto).toHaveBeenCalledTimes(1)
+  })
+
+  it('notes a fresh incoming message with the account, thread and arrival time', () => {
+    const createdAt = new Date().toISOString()
+    setThreads({ items: [thread({ displayName: 'Peer One' })], activeThreadId: 'other-thread' })
+
+    handleStreamEvent(event(
+      'message.committed',
+      { threadId: 'thread-1', direction: 'incoming', messageId: 'msg-9' },
+      createdAt,
+    ))
+
+    expect(noteSupportAutoIncoming).toHaveBeenCalledTimes(1)
+    expect(noteSupportAutoIncoming).toHaveBeenCalledWith({
+      accountId: 'account-1',
+      threadId: 'thread-1',
+      threadName: 'Peer One',
+      messageId: 'msg-9',
+      at: Date.parse(createdAt),
+    })
+  })
+
+  it('falls back to the thread id when the conversation is not listed', () => {
+    setThreads({ items: [], activeThreadId: null })
+
+    handleStreamEvent(event('message.committed', { threadId: 'thread-9', direction: 'incoming', messageId: 'msg-1' }))
+
+    expect(noteSupportAutoIncoming).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: 'thread-9',
+      threadName: 'thread-9',
+    }))
+  })
+
+  it('skips replayed, updated and outgoing messages', () => {
+    const stale = new Date(Date.now() - 120_000).toISOString()
+    setThreads({ items: [thread()], activeThreadId: 'other-thread' })
+
+    // Replayed history after a reload or a reconnect.
+    handleStreamEvent(event('message.committed', { threadId: 'thread-1', direction: 'incoming', messageId: 'msg-1' }, stale))
+    // Media completion, edits and read receipts on older messages.
+    handleStreamEvent(event('message.updated', { threadId: 'thread-1', direction: 'incoming', messageId: 'msg-2' }))
+    // The operator's own send.
+    handleStreamEvent(event('message.committed', { threadId: 'thread-1', direction: 'outgoing', messageId: 'msg-3' }))
+
+    expect(noteSupportAutoIncoming).not.toHaveBeenCalled()
+  })
+
+  it('keeps the unread and read-receipt behaviour untouched', async () => {
+    const target = thread({ unreadCount: 1, lastMessage: preview(new Date().toISOString()) })
+    setThreads({ items: [target], activeThreadId: 'other-thread' })
+
+    handleStreamEvent(event('message.committed', { threadId: 'thread-1', direction: 'incoming', messageId: 'msg-1' }))
+
+    expect(target.unreadCount).toBe(2)
+    await vi.advanceTimersByTimeAsync(400)
+    expect(wechatApi.markThreadRead).not.toHaveBeenCalled()
   })
 })

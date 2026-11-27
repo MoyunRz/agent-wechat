@@ -33,6 +33,12 @@ import {
 import { sendRestriction } from '../send-restrictions'
 import { emitSupportMessage, noteSupportIncoming } from '../support'
 import {
+  ensureSupportAuto,
+  noteSupportAutoIncoming,
+  stopSupportAuto,
+  wakeSupportAuto,
+} from '../support-auto'
+import {
   loadContactDirectory,
   loadContactProfile,
   resetContactProfile,
@@ -162,6 +168,9 @@ export function startStream(): void {
   if (flags.streamActive || !account?.authenticated)
     return
   stopStream()
+  // Start the automatic takeover for this account before the stream opens, so no
+  // event can arrive without its executor. Idempotent for the same account.
+  ensureSupportAuto(account.id)
   flags.streamActive = true
   flags.lastCursor = null
   const token = ++counters.streamToken
@@ -193,6 +202,10 @@ export function startStream(): void {
             streamOpenedOnce = true
           },
           onEvent: event => handleStreamEvent(event),
+          // Every frame, keep-alive comments included, is a wake source for the
+          // automatic rules: background timers are throttled, network arrivals
+          // are not, so this is how a hidden tab still checks its deadlines.
+          onActivity: () => wakeSupportAuto(),
         })
       }
       catch (error) {
@@ -216,6 +229,9 @@ export function stopStream(): void {
   setSession({ streamStatus: 'idle' })
   flags.streamAbort?.abort()
   flags.streamAbort = null
+  // No stream means no incoming events and no wake source, so the executor and
+  // its leadership go with it. Safe when nothing was ever started.
+  stopSupportAuto()
 }
 
 /** Applies one event from the stream. */
@@ -234,8 +250,23 @@ export function handleStreamEvent(event: WechatEvent): void {
     // human. This runs beside the unread logic and never changes it.
     if (isNewMessage && threadId && event.data.direction === 'incoming') {
       const accountId = getState().session.account?.id
-      if (accountId)
-        noteSupportIncoming(accountId, threadId, String(event.data.messageId ?? ''))
+      if (accountId) {
+        const messageId = String(event.data.messageId ?? '')
+        noteSupportIncoming(accountId, threadId, messageId)
+        // The phase-two executor sees the same fresh message, using the arrival
+        // time from the event so a late wake still measures silence correctly.
+        // Replayed and stale events never reach this branch, so history can
+        // never start an automatic reply (PRD 6.2 condition 5).
+        const thread = getState().threads.items.find(item => item.id === threadId)
+        const createdAt = Date.parse(event.createdAt)
+        noteSupportAutoIncoming({
+          accountId,
+          threadId,
+          threadName: thread ? threadName(thread) : threadId,
+          messageId,
+          at: Number.isFinite(createdAt) ? createdAt : Date.now(),
+        })
+      }
     }
     // The support workbench keeps its own read-only list; tell it about every
     // committed message so an open conversation can refresh itself. This is

@@ -3,8 +3,12 @@
 // This file adds AI configuration, streaming draft generation with timeouts,
 // prompt overrides and the manual send with its uncertain-outcome handling.
 // The state machine itself lives in ../support so this file only drives it.
+// W1 adds the 「自动规则」 drawer entry, the automatic-records panel, the
+// takeover banner and the per-thread A1 override; the drawer and panel are
+// lazy chunks so opening them is the first time their code is fetched.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { subscribeAiConfigChanged } from '../ai-config-events'
 import { wechatApi, WechatApiError, type AiConfig } from '../api'
 import { sendFailureMessage } from '../errors'
@@ -55,14 +59,26 @@ import {
   type SupportStatus,
   type SupportThreadRecord,
 } from '../support'
+import {
+  getSupportRulesSnapshot,
+  setThreadOverride,
+  subscribeSupportRules,
+  threadOverrideFor,
+} from '../support-rules'
+import type { SupportThreadOverride } from '../support-rules'
 import { useSupport } from '../support-store'
 import type { AccountSummary, Message, SendIntent, Thread } from '../types'
 import Icon from './Icon'
 import LoadingDots from './LoadingDots'
 import SupportConfigDrawer from './SupportConfigDrawer'
 import SupportConfirmDialog from './SupportConfirmDialog'
+import { useSupportModal } from './SupportRulesConfirm'
 import ThreadAvatar from './ThreadAvatar'
 import '../styles/components/support.css'
+
+// Split out of the workbench chunk: first open imports the drawer / panel.
+const SupportRulesDrawer = lazy(() => import('./SupportRulesDrawer'))
+const SupportRecordsPanel = lazy(() => import('./SupportRecordsPanel'))
 
 const QUEUE_PAGE_SIZE = 20
 const CHAT_MESSAGE_LIMIT = 50
@@ -190,6 +206,57 @@ function sleep(ms: number): Promise<void> {
 
 type SupportWorkbenchProps = { account: AccountSummary }
 
+/**
+ * Read-only guidance for the rules drawer's 「去 AI 设置」 link (PRD 6.8): the
+ * unified settings own every field, so this dialog explains the delegation and
+ * only deep-links to it. It deliberately contains no form control; Escape and
+ * the backdrop close it through `useSupportModal`.
+ */
+function SupportAiSettingsHelp({
+  onClose,
+  onOpenSettings,
+}: {
+  onClose: () => void
+  onOpenSettings: () => void
+}) {
+  const t = useT()
+  const dialogRef = useSupportModal<HTMLElement>(true, onClose)
+  return createPortal(
+    <div
+      className="support-ai-help-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget)
+          onClose()
+      }}
+    >
+      <section
+        ref={dialogRef}
+        className="support-ai-help"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="support-ai-help-title"
+        aria-describedby="support-ai-help-desc"
+        tabIndex={-1}
+      >
+        <h3 id="support-ai-help-title">{t('统一 AI 设置')}</h3>
+        <div id="support-ai-help-desc" className="support-ai-help-body">
+          <p>{t('模型服务地址、API Key、模型列表、当前模型与推理强度都在「设置 → AI 设置」里统一维护。')}</p>
+          <p>{t('自动回复、群聊自动回复和线索分析共用这个账号的同一份 AI 配置，自动规则里不需要再填写。')}</p>
+        </div>
+        <footer className="support-ai-help-actions">
+          <button type="button" className="support-ai-help-cancel" onClick={onClose}>
+            {t('取消')}
+          </button>
+          <button type="button" className="support-ai-help-open" onClick={onOpenSettings}>
+            {t('打开 AI 设置')}
+          </button>
+        </footer>
+      </section>
+    </div>,
+    document.body,
+  )
+}
+
 export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   const t = useT()
   const isNarrow = useStore(state => state.threads.isNarrow)
@@ -203,6 +270,9 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   const [mobileDetail, setMobileDetail] = useState(false)
   const [configOpen, setConfigOpen] = useState(false)
   const [unmarkOpen, setUnmarkOpen] = useState(false)
+  const [rulesOpen, setRulesOpen] = useState(false)
+  const [recordsOpen, setRecordsOpen] = useState(false)
+  const [aiHelpOpen, setAiHelpOpen] = useState(false)
 
   const [aiConfig, setAiConfig] = useState<AiConfig | null>(null)
   const [configStatus, setConfigStatus] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -217,6 +287,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   const emptyGuideRef = useRef<HTMLButtonElement | null>(null)
   const unmarkTriggerRef = useRef<HTMLButtonElement | null>(null)
   const configTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const rulesTriggerRef = useRef<HTMLButtonElement | null>(null)
   const chatBodyRef = useRef<HTMLDivElement | null>(null)
   const draftInputRef = useRef<HTMLTextAreaElement | null>(null)
   const selectedIdRef = useRef<string | null>(null)
@@ -234,6 +305,16 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   const sendingIdsRef = useRef<Set<string>>(new Set())
 
   const configured = aiConfigured(aiConfig)
+
+  // W1 rules document: the takeover banner and the per-thread override read it
+  // live, so a drawer save, a master toggle or an override change repaints this
+  // view without a remount. The subscription follows the account (PRD 13).
+  const subscribeRules = useCallback(
+    (onChange: () => void) => subscribeSupportRules(account.id, onChange),
+    [account.id],
+  )
+  const readRulesSnapshot = useCallback(() => getSupportRulesSnapshot(account.id), [account.id])
+  const rulesDoc = useSyncExternalStore(subscribeRules, readRulesSnapshot, readRulesSnapshot)
 
   useEffect(() => {
     selectedIdRef.current = selectedId
@@ -331,6 +412,9 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
     setPageSize(QUEUE_PAGE_SIZE)
     setFilter('all')
     setConfigOpen(false)
+    setRulesOpen(false)
+    setRecordsOpen(false)
+    setAiHelpOpen(false)
     setSendBubbles({})
     setStreamThreadId(null)
     streamThreadRef.current = null
@@ -540,6 +624,20 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   function closeConfig(): void {
     setConfigOpen(false)
     window.requestAnimationFrame(() => configTriggerRef.current?.focus())
+  }
+
+  /** Same return path for the 「自动规则」 drawer; the drawer calls this once
+   *  it has settled its own unsaved-changes question. */
+  function closeRules(): void {
+    setRulesOpen(false)
+    window.requestAnimationFrame(() => rulesTriggerRef.current?.focus())
+  }
+
+  /** Persist the selected conversation's A1 override immediately (review F5). */
+  function changeThreadOverride(value: string): void {
+    if (!selected)
+      return
+    setThreadOverride(account.id, selected.thread.id, value as SupportThreadOverride)
   }
 
   function confirmUnmark(): void {
@@ -894,6 +992,9 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   const sendAllowed = selected ? canSend(selected.record, sendDenied) : false
   const streaming = selected ? streamThreadId === selected.thread.id : false
   const hasDraft = Boolean(selected?.record.draft)
+  // The queue only holds conversations the operator marked; every row is a
+  // direct chat, so the override control belongs to the selected one alone.
+  const threadOverride = selected ? threadOverrideFor(rulesDoc, selected.thread.id) : 'follow'
 
   return (
     <section className={`support-page${showDetail ? ' is-mobile-detail' : ''}`}>
@@ -925,6 +1026,17 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
             <Icon name="settings" size={16} />
             <span>{t('提示词')}</span>
           </button>
+          <button
+            ref={rulesTriggerRef}
+            type="button"
+            className="support-config-button"
+            title={t('自动规则')}
+            aria-expanded={rulesOpen}
+            onClick={() => setRulesOpen(true)}
+          >
+            <Icon name="gpt" size={16} />
+            <span>{t('自动规则')}</span>
+          </button>
         </div>
       </header>
 
@@ -937,7 +1049,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
         )}
         {configStatus === 'error'
           ? (
-            <div className="support-banner warning" role="status">
+            <div className="support-banner warning" role="status" aria-live="polite">
               <Icon name="alert" size={14} />
               <span>{t('AI 配置读取失败，不影响查看会话。')}</span>
               <button type="button" className="support-link-button" onClick={() => void loadAiConfig()}>
@@ -947,7 +1059,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
           )
           : configStatus === 'ready' && !configured
             ? (
-              <div className="support-banner warning" role="status">
+              <div className="support-banner warning" role="status" aria-live="polite">
                 <Icon name="alert" size={14} />
                 <span>{t('未配置 AI 服务')}</span>
                 <button type="button" className="support-link-button" onClick={() => openAiSettings()}>
@@ -956,6 +1068,21 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
               </div>
             )
             : null}
+        {/* The takeover status stays visible in both master states, together
+            with the two P0 execution-limit phrases (review §5.3). */}
+        <div
+          className="support-banner support-auto-banner"
+          role="status"
+          aria-live="polite"
+          data-auto-master={rulesDoc.masterEnabled ? 'on' : 'off'}
+        >
+          <Icon name="headset" size={14} />
+          <span>
+            {rulesDoc.masterEnabled
+              ? t('自动接管已开启 · 关闭页面后自动回复暂停，后台标签最坏约 15 秒延迟')
+              : t('自动接管已暂停 · 规则只保存、不生效；关闭页面后自动回复暂停，后台标签最坏约 15 秒延迟')}
+          </span>
+        </div>
       </div>
 
       <div className="support-body">
@@ -1101,6 +1228,28 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
                     <p>{t(threadKindLabel(selected.thread.kind, selected.thread.peerId))} · {statusSummary(selected, t)}</p>
                   </div>
                   <div className="support-chat-actions">
+                    <div className="support-override">
+                      <select
+                        className="support-override-select"
+                        aria-label={t('本会话自动回复覆盖')}
+                        value={threadOverride}
+                        onChange={event => changeThreadOverride(event.target.value)}
+                      >
+                        <option value="follow">{t('跟随账号默认')}</option>
+                        <option value="on">{t('强制开')}</option>
+                        <option value="off">{t('强制关')}</option>
+                      </select>
+                      {threadOverride === 'off' && (
+                        <span className="support-override-badge" data-override="off">
+                          {t('自动回复已强制关闭')}
+                        </span>
+                      )}
+                      {threadOverride === 'on' && (
+                        <span className="support-override-badge" data-override="on">
+                          {t('自动回复强制开启')}
+                        </span>
+                      )}
+                    </div>
                     {selected.record.mode === 'human'
                       ? (
                         <button
@@ -1310,6 +1459,39 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
           onClose={closeConfig}
           onOpenAiSettings={() => {
             closeConfig()
+            openAiSettings()
+          }}
+        />
+      )}
+
+      {rulesOpen && (
+        <Suspense fallback={null}>
+          <SupportRulesDrawer
+            accountId={account.id}
+            configured={configured}
+            selectedThreadId={selected?.thread.id ?? null}
+            selectedThreadName={selected ? threadName(selected.thread) : null}
+            onClose={closeRules}
+            onOpenRecords={() => setRecordsOpen(true)}
+            onOpenAiSettings={() => setAiHelpOpen(true)}
+          />
+        </Suspense>
+      )}
+
+      {/* The records panel opens above the drawer; `useSupportModal` returns
+          focus to the drawer's records button when it closes, leaving the
+          drawer mounted, so this path needs no focus handling here. */}
+      {recordsOpen && (
+        <Suspense fallback={null}>
+          <SupportRecordsPanel accountId={account.id} onClose={() => setRecordsOpen(false)} />
+        </Suspense>
+      )}
+
+      {aiHelpOpen && (
+        <SupportAiSettingsHelp
+          onClose={() => setAiHelpOpen(false)}
+          onOpenSettings={() => {
+            setAiHelpOpen(false)
             openAiSettings()
           }}
         />
