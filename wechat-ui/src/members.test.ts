@@ -37,10 +37,6 @@ function page(items: GroupMember[], nextCursor: string | null = null): MemberPag
   return { items, nextCursor }
 }
 
-async function flush(): Promise<void> {
-  await new Promise(resolve => setTimeout(resolve, 0))
-}
-
 function controllerFor(
   loadPage: (request: MemberRequest) => Promise<MemberPage>,
   options: {
@@ -120,12 +116,16 @@ describe('page merging', () => {
       .mockResolvedValueOnce(page([member({ id: 'b' }), member({ id: 'c' })], null))
     const controller = controllerFor(loadPage)
     controller.open()
-    await flush()
+    await vi.waitFor(() => {
+      expect(controller.getState().nextCursor).toBe('next-1')
+    })
     expect(controller.getState().items.map(item => item.id)).toEqual(['a', 'b'])
     expect(controller.getState().nextCursor).toBe('next-1')
 
     controller.loadMore()
-    await flush()
+    await vi.waitFor(() => {
+      expect(controller.getState().nextCursor).toBeNull()
+    })
     expect(controller.getState().items.map(item => item.id)).toEqual(['a', 'b', 'c'])
     expect(controller.getState().items).toHaveLength(3)
     expect(controller.getState().nextCursor).toBeNull()
@@ -144,7 +144,7 @@ describe('search debounce', () => {
   })
 
   it('waits 300ms and sends only the final query', async () => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const loadPage = vi.fn(async () => page([member()], null))
     const controller = controllerFor(loadPage, {
       seed: { items: [member()], nextCursor: null },
@@ -186,7 +186,7 @@ describe('cursor binding and stale responses', () => {
   })
 
   it('never reuses the cursor of a different keyword and restores the no-word cursor', async () => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const requests: MemberRequest[] = []
     const loadPage = vi.fn(async (request: MemberRequest) => {
       requests.push(request)
@@ -223,7 +223,7 @@ describe('cursor binding and stale responses', () => {
   })
 
   it('drops a late response and lets a same-key retry win', async () => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const pending: Array<(value: MemberPage) => void> = []
     let call = 0
     const loadPage = vi.fn(() => new Promise<MemberPage>((resolve) => {
@@ -254,7 +254,7 @@ describe('cursor binding and stale responses', () => {
   })
 
   it('drops a response whose query changed while it was in flight', async () => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const resolvers = new Map<string, (value: MemberPage) => void>()
     const loadPage = vi.fn((request: MemberRequest) => new Promise<MemberPage>((resolve) => {
       resolvers.set(request.query, resolve)
@@ -279,23 +279,29 @@ describe('cursor binding and stale responses', () => {
 })
 
 describe('pagination failure', () => {
-  it('keeps the loaded rows and retries from the same cursor', async () => {
+  it('keeps the loaded rows for a failed page and continues from the same cursor', async () => {
     const loadPage = vi.fn()
       .mockResolvedValueOnce(page([member({ id: 'a' })], 'next-1'))
       .mockRejectedValueOnce(new Error('network'))
       .mockResolvedValueOnce(page([member({ id: 'b' })], null))
     const controller = controllerFor(loadPage)
     controller.open()
-    await flush()
+    await vi.waitFor(() => {
+      expect(controller.getState().items.map(item => item.id)).toEqual(['a'])
+    })
 
     controller.loadMore()
-    await flush()
+    await vi.waitFor(() => {
+      expect(controller.getState().pageError).toBe(true)
+    })
     expect(controller.getState().items.map(item => item.id)).toEqual(['a'])
     expect(controller.getState().nextCursor).toBe('next-1')
     expect(controller.getState().pageError).toBe(true)
 
     controller.retryPage()
-    await flush()
+    await vi.waitFor(() => {
+      expect(controller.getState().items).toHaveLength(2)
+    })
     expect(loadPage).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: 'next-1' }))
     expect(controller.getState().items.map(item => item.id)).toEqual(['a', 'b'])
     expect(controller.getState().pageError).toBe(false)
@@ -407,7 +413,7 @@ describe('mention picker local-first search', () => {
   })
 
   it('shows cached matches immediately, then merges server results by id', async () => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const seed = {
       items: [
         member({ id: 'cache-a', displayName: 'Alice' }),

@@ -80,8 +80,11 @@ describe('AiChatPanel provider entries', () => {
   })
 
   async function flush(): Promise<void> {
+    // The deferred work here is the mocked API promise chain and the React
+    // effects it schedules; draining microtasks under `act` settles both
+    // without yielding to the wall clock.
     await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 0))
+      await Promise.resolve()
     })
   }
 
