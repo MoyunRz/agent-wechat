@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createAutoExecutor } from './support-executor'
 import type { AutoTiming } from './support-executor'
 
@@ -81,6 +81,27 @@ describe('createAutoExecutor', () => {
     harness.executor.wake()
     expect(harness.fired).toHaveLength(1)
     expect(harness.executor.pendingDueAt('t1')).toBeNull()
+  })
+
+  it('cancels a deadline in O(1), re-arms the new nearest deadline and is idempotent', () => {
+    const harness = createHarness({ due: [3_000, 1_000, 2_000] })
+    harness.executor.noteIncoming({ threadId: 't1', at: 100, timing: 'silent8' })
+    harness.executor.noteIncoming({ threadId: 't2', at: 200, timing: 'silent8' })
+    harness.executor.noteIncoming({ threadId: 't3', at: 300, timing: 'silent8' })
+    expect(harness.liveTimers().map(timer => timer.fireAt)).toEqual([1_000])
+
+    expect(harness.executor.cancel('t2')).toBe(true)
+    expect(harness.executor.pending()).toEqual([
+      { threadId: 't3', firstIncomingAt: 300, lastIncomingAt: 300, dueAt: 2_000 },
+      { threadId: 't1', firstIncomingAt: 100, lastIncomingAt: 100, dueAt: 3_000 },
+    ])
+    expect(harness.liveTimers().map(timer => timer.fireAt)).toEqual([2_000])
+    expect(harness.nextDueInputs).toHaveLength(3)
+
+    expect(harness.executor.cancel('t2')).toBe(false)
+    expect(harness.executor.cancel('missing')).toBe(false)
+    expect(harness.liveTimers().map(timer => timer.fireAt)).toEqual([2_000])
+    expect(harness.nextDueInputs).toHaveLength(3)
   })
 
   it('anchors the first unanswered message and records the latest arrival', () => {
@@ -193,6 +214,39 @@ describe('createAutoExecutor', () => {
     harness.executor.wake()
     harness.executor.wake()
     expect(harness.fired).toEqual([{ threadId: 't1', dueAt: 1_000 }])
+  })
+
+  it('re-arms a fired deadline at a pacing time without resetting its first anchor', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-27T10:00:00.000Z'))
+    try {
+      const start = Date.now()
+      const harness = createHarness({ start, due: [start + 8_000] })
+      harness.executor.noteIncoming({ threadId: 't1', at: start, timing: 'silent8' })
+      harness.setClock(start + 8_000)
+      harness.executor.wake()
+      expect(harness.executor.pendingDueAt('t1')).toBeNull()
+
+      harness.executor.defer({
+        threadId: 't1',
+        dueAt: start + 30_000,
+        firstIncomingAt: start,
+        lastIncomingAt: start,
+      })
+
+      expect(harness.executor.pending()).toEqual([{
+        threadId: 't1', firstIncomingAt: start, lastIncomingAt: start, dueAt: start + 30_000,
+      }])
+      harness.setClock(start + 30_000)
+      harness.executor.wake()
+      expect(harness.fired).toEqual([
+        { threadId: 't1', dueAt: start + 8_000 },
+        { threadId: 't1', dueAt: start + 30_000 },
+      ])
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 
   it('drops pending deadlines and the timer on stop', () => {

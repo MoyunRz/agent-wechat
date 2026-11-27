@@ -13,6 +13,8 @@ import {
   counters,
   flags,
   handles,
+  recentMessages,
+  threadMessagesCache,
   timers,
 } from './caches'
 import { getState, setMessages, setSession, store } from './state'
@@ -35,6 +37,7 @@ import { emitSupportMessage, noteSupportIncoming } from '../support'
 import {
   ensureSupportAuto,
   noteSupportAutoIncoming,
+  noteSupportHumanSend,
   stopSupportAuto,
   wakeSupportAuto,
 } from '../support-auto'
@@ -248,23 +251,34 @@ export function handleStreamEvent(event: WechatEvent): void {
     const isNewMessage = kind === 'message.committed' && isFreshEvent(event.createdAt)
     // A fresh incoming message in a marked support thread starts waiting for a
     // human. This runs beside the unread logic and never changes it.
-    if (isNewMessage && threadId && event.data.direction === 'incoming') {
+    if (isNewMessage && threadId) {
       const accountId = getState().session.account?.id
-      if (accountId) {
+      if (accountId && event.data.direction === 'outgoing' && event.data.origin !== 'local_send') {
+        const createdAt = Date.parse(event.createdAt)
+        noteSupportHumanSend(accountId, threadId, Number.isFinite(createdAt) ? createdAt : Date.now())
+      }
+      if (accountId && event.data.direction === 'incoming') {
         const messageId = String(event.data.messageId ?? '')
         noteSupportIncoming(accountId, threadId, messageId)
-        // The phase-two executor sees the same fresh message, using the arrival
-        // time from the event so a late wake still measures silence correctly.
-        // Replayed and stale events never reach this branch, so history can
-        // never start an automatic reply (PRD 6.2 condition 5).
+        // The phase-two executor sees this fresh message using the daemon event
+        // timestamp; a history replay can never start an automatic reply.
         const thread = getState().threads.items.find(item => item.id === threadId)
         const createdAt = Date.parse(event.createdAt)
+        // The event may not carry a reliable kind/body. Use the message cache as
+        // a best-effort prefilter; the due-time history read remains authoritative.
+        const cachedMessages = threadMessagesCache.get(threadId)?.items
+          ?? recentMessages.get(threadId)?.items
+          ?? []
+        const cachedMessage = cachedMessages.find(message => message.id === messageId)
         noteSupportAutoIncoming({
           accountId,
           threadId,
           threadName: thread ? threadName(thread) : threadId,
           messageId,
           at: Number.isFinite(createdAt) ? createdAt : Date.now(),
+          ...(cachedMessage ? { messageType: cachedMessage.type, text: cachedMessage.body ?? '' } : {}),
+          ...(thread ? { threadKind: thread.kind } : {}),
+          accountName: getState().session.selfName,
         })
       }
     }

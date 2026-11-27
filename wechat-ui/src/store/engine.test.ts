@@ -5,6 +5,7 @@ import { t } from '../i18n'
 import {
   ensureSupportAuto,
   noteSupportAutoIncoming,
+  noteSupportHumanSend,
   stopSupportAuto,
   wakeSupportAuto,
 } from '../support-auto'
@@ -645,7 +646,24 @@ describe('support automation wiring', () => {
       threadName: 'Peer One',
       messageId: 'msg-9',
       at: Date.parse(createdAt),
+      threadKind: 'direct',
+      accountName: 'self',
     })
+  })
+
+  it('records a fresh non-local outgoing message as a human reply', () => {
+    const createdAt = new Date().toISOString()
+    setThreads({ items: [thread()], activeThreadId: 'other-thread' })
+
+    handleStreamEvent(event('message.committed', {
+      threadId: 'thread-1', direction: 'outgoing', origin: 'official_client', messageId: 'out-1',
+    }, createdAt))
+    handleStreamEvent(event('message.committed', {
+      threadId: 'thread-1', direction: 'outgoing', origin: 'local_send', messageId: 'local-1',
+    }, createdAt))
+
+    expect(noteSupportHumanSend).toHaveBeenCalledTimes(1)
+    expect(noteSupportHumanSend).toHaveBeenCalledWith('account-1', 'thread-1', Date.parse(createdAt))
   })
 
   it('falls back to the thread id when the conversation is not listed', () => {

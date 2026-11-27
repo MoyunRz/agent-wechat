@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   defaultSupportRules,
   defaultSupportRulesDocument,
@@ -8,6 +8,7 @@ import {
   hasEnabledAutoSwitch,
   hasStoredSupportRules,
   loadSupportRules,
+  mentionAllAckKey,
   resetSupportRules,
   SUPPORT_A3_TEMPLATES,
   SUPPORT_A6_TEMPLATES,
@@ -162,7 +163,7 @@ describe('PRD defaults', () => {
     const second = defaultSupportRules()
     first.A4.push('临时词')
     first.A3.text = '改写'
-    first.C2.push({ id: 'g', name: '', selected: false, mode: 'follow', prompt: '' })
+    first.C2.push({ id: 'g', name: '', selected: false, mode: 'follow', prompt: '', range: 'follow' })
     expect(second).toEqual(prdDefaultRules())
   })
 })
@@ -207,7 +208,7 @@ describe('load and save', () => {
       B7: 50,
       B8: 'record_only',
       C1: true,
-      C2: [{ id: 'g1@chatroom', name: '产品咨询群', selected: true, mode: 'on', prompt: '群提示词' }],
+      C2: [{ id: 'g1@chatroom', name: '产品咨询群', selected: true, mode: 'on', prompt: '群提示词', range: 'mentions_self_or_all' }],
       C3: 'mentions_self_or_all',
       C4: false,
       C6: { enabled: false, window: 30 },
@@ -523,6 +524,48 @@ describe('thread overrides (review F5)', () => {
     // A thread with no entry inherits A1 under a master-on account.
     expect(effectiveAutoReplyEnabled(doc(true, true, null), 'other')).toBe(true)
     expect(effectiveAutoReplyEnabled(doc(true, false, null), 'other')).toBe(false)
+  })
+})
+
+describe('C7 group range and acknowledgements', () => {
+  it('normalizes legacy rows to follow and clears acknowledgements when saved scope changes', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-27T10:00:00.000Z'))
+    try {
+      const stored = defaultSupportRulesDocument()
+      stored.acknowledged[mentionAllAckKey()] = true
+      stored.acknowledged[mentionAllAckKey('group-a')] = true
+      stored.rules.C2 = [{
+        id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'follow',
+      }]
+      saveSupportRules(ACCOUNT, stored)
+
+      const loaded = loadSupportRules(ACCOUNT)
+      const changed = {
+        ...loaded,
+        rules: {
+          ...loaded.rules,
+          C3: 'mentions_self_or_all' as const,
+          C2: [{ ...loaded.rules.C2[0], range: 'mentions_self' as const }],
+        },
+      }
+      const saved = saveSupportRules(ACCOUNT, changed)
+
+      expect(mentionAllAckKey()).toBe('mention-all')
+      expect(mentionAllAckKey('group-a')).toBe('mention-all:group-a')
+      expect(saved.rules.C2[0].range).toBe('mentions_self')
+      expect(saved.acknowledged[mentionAllAckKey()]).toBeUndefined()
+      expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+
+      storeRaw(JSON.stringify({
+        ...saved,
+        rules: { ...saved.rules, C2: [{ id: 'legacy', name: 'Legacy', selected: true, mode: 'follow', prompt: '' }] },
+      }))
+      expect(loadSupportRules(ACCOUNT).rules.C2[0].range).toBe('follow')
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })
 

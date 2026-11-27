@@ -15,12 +15,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ensureSupportAuto,
   noteSupportAutoIncoming,
+  noteSupportHumanSend,
   stopSupportAuto,
   supportAutoLeader,
   wakeSupportAuto,
 } from './support-auto'
 import type { AutoExecutor } from './support-executor'
 import { autoRecordsStorageKey, loadAutoRecords } from './support-records'
+import { sentLedgerStorageKey } from './support-sent-ledger'
+import { clearHumanMessage, humanAtStorageKey, lastHumanAt, recordHumanMessage } from './support-human-at'
 import {
   defaultSupportRulesDocument,
   resetSupportRules,
@@ -30,7 +33,9 @@ import {
   supportRulesStorageKey,
   type SupportReplyTiming,
 } from './support-rules'
-import { updateSupportThread } from './support'
+import { getSupportSnapshot, updateSupportThread } from './support'
+import { wechatApi, WechatApiError } from './api'
+import { refreshSupportAiConfig, resetSupportAiConfig } from './support-ai-config'
 
 const captured = vi.hoisted(() => ({
   executors: null as null | AutoExecutor[],
@@ -90,6 +95,10 @@ function incoming(patch: Partial<{
   threadName: string
   messageId: string
   at: number
+  messageType?: number
+  threadKind?: string
+  text?: string
+  accountName?: string
 }> = {}): void {
   noteSupportAutoIncoming({
     accountId: ACCOUNT,
@@ -100,15 +109,28 @@ function incoming(patch: Partial<{
   })
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   captured.executors = []
   vi.useFakeTimers()
   vi.setSystemTime(NOW)
   window.localStorage.clear()
+  resetSupportAiConfig()
+  vi.spyOn(wechatApi, 'getAiConfig').mockResolvedValue({
+    baseUrl: 'https://ai.example.test',
+    models: ['test-model'],
+    model: 'test-model',
+    reasoning: '',
+    keyConfigured: true,
+    updatedAt: null,
+  })
+  await refreshSupportAiConfig(ACCOUNT)
+  await refreshSupportAiConfig(OTHER)
 })
 
 afterEach(() => {
   stopSupportAuto()
+  resetSupportAiConfig()
+  vi.restoreAllMocks()
   vi.useRealTimers()
   window.localStorage.clear()
 })
@@ -296,6 +318,580 @@ describe('scheduling (PRD 6.2 with ruling 2)', () => {
 
     setMasterEnabled(ACCOUNT, false)
     expect(live.pendingDueAt(THREAD)).toBeNull()
+  })
+})
+
+describe('C1 AI gate and terminal auto-send path', () => {
+  async function flushPromises(): Promise<void> {
+    for (let index = 0; index < 32; index += 1)
+      await Promise.resolve()
+  }
+
+  function message(id: string, patch: Record<string, unknown> = {}) {
+    return {
+      id,
+      accountId: ACCOUNT,
+      threadId: THREAD,
+      serverId: null,
+      senderId: 'wxid_customer',
+      type: 1,
+      direction: 'incoming',
+      body: '您好，请介绍一下服务',
+      createdAt: new Date(NOW).toISOString(),
+      version: '1',
+      ...patch,
+    }
+  }
+
+  it('keeps a forced-on thread behind the AI gate', async () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = false
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    setThreadOverride(ACCOUNT, THREAD, 'on')
+    vi.mocked(wechatApi.getAiConfig).mockResolvedValue({
+      baseUrl: '', models: [], model: '', reasoning: '', keyConfigured: false, updatedAt: null,
+    })
+    resetSupportAiConfig()
+    ensureSupportAuto(ACCOUNT)
+    await refreshSupportAiConfig(ACCOUNT)
+
+    incoming({ messageId: 'forced-on-no-ai', at: NOW })
+
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'ai_not_configured', result: 'skipped' })
+  })
+
+  it('holds an arrival while configuration is unknown and re-judges it when the gate opens', async () => {
+    resetSupportAiConfig()
+    let resolveConfig!: (value: Awaited<ReturnType<typeof wechatApi.getAiConfig>>) => void
+    const configRead = new Promise<Awaited<ReturnType<typeof wechatApi.getAiConfig>>>((resolve) => {
+      resolveConfig = resolve
+    })
+    vi.mocked(wechatApi.getAiConfig).mockReturnValue(configRead)
+    save(ACCOUNT, { A1: true, masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+
+    incoming({ messageId: 'waiting-message', at: NOW })
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'ai_not_configured', result: 'skipped' })
+
+    resolveConfig({
+      baseUrl: 'https://ai.example.test',
+      models: ['test-model'],
+      model: 'test-model',
+      reasoning: '',
+      keyConfigured: true,
+      updatedAt: null,
+    })
+    await flushPromises()
+    expect(executor().pendingDueAt(THREAD)).toBe(NOW + 8 * SECOND)
+  })
+
+  it('does not schedule a cached non-text message or a known group thread', () => {
+    save(ACCOUNT, { A1: true, masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+
+    incoming({ messageId: 'picture', messageType: 3, at: NOW })
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'not_text', result: 'skipped' })
+
+    incoming({ messageId: 'group-message', threadKind: 'group', at: NOW + SECOND })
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(loadAutoRecords(ACCOUNT)).toHaveLength(1)
+  })
+
+  it('rechecks a scheduled thread when the AI config closes before its deadline', async () => {
+    save(ACCOUNT, { A1: true, masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [] } as never)
+    vi.spyOn(wechatApi, 'sendText')
+    incoming({ messageId: 'scheduled', at: NOW })
+    expect(executor().pendingDueAt(THREAD)).toBe(NOW + 8 * SECOND)
+    await flushPromises()
+
+    vi.mocked(wechatApi.getAiConfig).mockResolvedValue({
+      baseUrl: '', models: [], model: '', reasoning: '', keyConfigured: false, updatedAt: null,
+    })
+    await refreshSupportAiConfig(ACCOUNT)
+    vi.setSystemTime(NOW + 8 * SECOND)
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(wechatApi.listMessages).not.toHaveBeenCalled()
+    expect(wechatApi.sendText).not.toHaveBeenCalled()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'ai_not_configured', result: 'skipped' })
+  })
+
+  it('uses A3 for the first inbound message and replaces both greeting names', async () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A2 = 'immediate'
+    doc.rules.A3 = { enabled: true, text: '您好，{客户昵称}，我是{账号昵称}。' }
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    vi.spyOn(wechatApi, 'aiChatCompletions').mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { content: 'model response' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    vi.spyOn(wechatApi, 'sendText').mockResolvedValue({
+      id: 'send-1', accountId: ACCOUNT, destination: THREAD, state: 'accepted',
+      clientId: 'client-1', serverId: 'server-1', errorCode: null, createdAt: new Date(NOW).toISOString(),
+    })
+
+    incoming({ messageId: 'msg-1', at: NOW, accountName: 'Support account' })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(wechatApi.aiChatCompletions).not.toHaveBeenCalled()
+    expect(wechatApi.sendText).toHaveBeenCalledWith(
+      ACCOUNT,
+      THREAD,
+      '您好，Customer A，我是Support account。',
+      { idempotencyKey: 'auto-reply:wxid_customer:msg-1' },
+    )
+  })
+
+  it('fails closed when message history cannot establish the newest incoming message', async () => {
+    save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({
+      items: [
+        message('z-old', { createdAt: new Date(NOW - SECOND).toISOString() }),
+        message('a-new', { createdAt: null }),
+      ],
+    } as never)
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions')
+    const send = vi.spyOn(wechatApi, 'sendText')
+
+    incoming({ messageId: 'a-new', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(generate).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'no_customer_message', result: 'skipped' })
+  })
+
+  it('does not start the AI gate for a marked thread already in human mode', () => {
+    save(ACCOUNT, { A1: true, masterEnabled: true })
+    markThread(ACCOUNT)
+    updateSupportThread(ACCOUNT, THREAD, { mode: 'human' })
+    resetSupportAiConfig()
+    ensureSupportAuto(ACCOUNT)
+
+    incoming({ messageId: 'human-mode-message', at: NOW })
+
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(loadAutoRecords(ACCOUNT)).toEqual([])
+  })
+
+  it('recovers from a stale AI request after the account automation stops', async () => {
+    save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    let resolveCompletion!: (response: Response) => void
+    const completion = new Promise<Response>((resolve) => {
+      resolveCompletion = resolve
+    })
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions').mockReturnValue(completion)
+    const send = vi.spyOn(wechatApi, 'sendText')
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+    expect(generate).toHaveBeenCalledTimes(1)
+    const signal = generate.mock.calls[0][2]
+
+    stopSupportAuto()
+    expect(signal?.aborted).toBe(true)
+    resolveCompletion(new Response(JSON.stringify({
+      choices: [{ message: { content: 'A safe reply' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    await flushPromises()
+
+    expect(send).not.toHaveBeenCalled()
+    expect(getSupportSnapshot(ACCOUNT).threads[THREAD].mode).toBe('ai')
+  })
+
+  it('aborts a stalled first-token request and follows A5 without sending', async () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A2 = 'immediate'
+    doc.rules.A5 = 'human'
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions').mockImplementation((_account, _body, signal) => (
+      new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+      })
+    ))
+    const send = vi.spyOn(wechatApi, 'sendText')
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+    expect(generate).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    await flushPromises()
+
+    expect(generate.mock.calls[0][2]?.aborted).toBe(true)
+    expect(send).not.toHaveBeenCalled()
+    expect(getSupportSnapshot(ACCOUNT).threads[THREAD].mode).toBe('human')
+    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBeNull()
+  })
+
+  it('does not send a generated reply after an accepted human send cancels it', async () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A2 = 'immediate'
+    doc.rules.A12.enabled = false
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    const history = vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    let resolveCompletion!: (response: Response) => void
+    const completion = new Promise<Response>((resolve) => {
+      resolveCompletion = resolve
+    })
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions').mockReturnValue(completion)
+    const send = vi.spyOn(wechatApi, 'sendText')
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+    expect(generate).toHaveBeenCalledTimes(1)
+
+    noteSupportHumanSend(ACCOUNT, THREAD, NOW + SECOND)
+    resolveCompletion(new Response(JSON.stringify({
+      choices: [{ message: { content: 'A safe reply' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    await flushPromises()
+
+    expect(history).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    expect(lastHumanAt(ACCOUNT, THREAD)).toBe(NOW + SECOND)
+  })
+
+  it('routes an upstream 401 through the configured A5 handoff', async () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A2 = 'immediate'
+    doc.rules.A5 = 'human'
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions').mockRejectedValue(new WechatApiError('unauthorized', 401))
+    const send = vi.spyOn(wechatApi, 'sendText')
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(generate).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    expect(getSupportSnapshot(ACCOUNT).threads[THREAD].mode).toBe('human')
+    expect(loadAutoRecords(ACCOUNT)).toContainEqual(expect.objectContaining({ reason: 'generation_failed', result: 'failed' }))
+    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBeNull()
+  })
+
+  it('paces repeated sends by 30 seconds without losing the new message anchor', async () => {
+    save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    let currentMessage = message('first')
+    vi.spyOn(wechatApi, 'listMessages').mockImplementation(async () => ({ items: [currentMessage] }) as never)
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions').mockImplementation(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: 'A safe reply' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    vi.spyOn(wechatApi, 'sendText').mockImplementation(async () => ({
+      id: `send-${Date.now()}`, accountId: ACCOUNT, destination: THREAD, state: 'accepted',
+      clientId: 'client', serverId: 'server', errorCode: null, createdAt: new Date(Date.now()).toISOString(),
+    }))
+
+    incoming({ messageId: 'first', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+    expect(wechatApi.sendText).toHaveBeenCalledTimes(1)
+
+    vi.setSystemTime(NOW + SECOND)
+    currentMessage = message('second', { createdAt: new Date(NOW + SECOND).toISOString() })
+    incoming({ messageId: 'second', at: NOW + SECOND })
+    wakeSupportAuto()
+    await flushPromises()
+    expect(wechatApi.sendText).toHaveBeenCalledTimes(1)
+    expect(executor().pendingDueAt(THREAD)).toBe(NOW + 30 * SECOND)
+
+    vi.setSystemTime(NOW + 5 * SECOND)
+    currentMessage = message('third', { createdAt: new Date(NOW + 5 * SECOND).toISOString() })
+    incoming({ messageId: 'third', at: NOW + 5 * SECOND })
+    wakeSupportAuto()
+    await flushPromises()
+    expect(executor().pending()).toEqual([{
+      threadId: THREAD,
+      firstIncomingAt: NOW + SECOND,
+      lastIncomingAt: NOW + 5 * SECOND,
+      dueAt: NOW + 30 * SECOND,
+    }])
+
+    vi.setSystemTime(NOW + 30 * SECOND)
+    currentMessage = message('third', { createdAt: new Date(NOW + 5 * SECOND).toISOString() })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(generate).toHaveBeenCalledTimes(2)
+    const reasons = loadAutoRecords(ACCOUNT).map(record => record.reason)
+    expect(reasons.filter(reason => reason === 'sent')).toHaveLength(2)
+    expect(reasons.filter(reason => reason === 'send_pacing')).toHaveLength(2)
+    expect(wechatApi.sendText).toHaveBeenCalledTimes(2)
+    expect(lastHumanAt(ACCOUNT, THREAD)).toBeNull()
+  })
+
+  it('does not let accepted automatic replies create a human pause', async () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A2 = 'immediate'
+    doc.rules.A12 = { enabled: true, pause: 5 }
+    doc.rules.A10 = 10
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    let currentMessage = message('msg-0')
+    vi.spyOn(wechatApi, 'listMessages').mockImplementation(async () => ({ items: [currentMessage] }) as never)
+    vi.spyOn(wechatApi, 'aiChatCompletions').mockImplementation(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: 'A safe reply' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    vi.spyOn(wechatApi, 'sendText').mockImplementation(async (_account, _thread, _text, _options) => ({
+      id: `send-${currentMessage.id}`, accountId: ACCOUNT, destination: THREAD, state: 'accepted',
+      clientId: `client-${currentMessage.id}`, serverId: `server-${currentMessage.id}`, errorCode: null,
+      createdAt: new Date(Date.now()).toISOString(),
+    }))
+
+    for (let round = 0; round < 6; round += 1) {
+      const at = NOW + round * 30 * SECOND
+      vi.setSystemTime(at)
+      currentMessage = message(`msg-${round}`, { createdAt: new Date(at).toISOString() })
+      incoming({ messageId: currentMessage.id, at })
+      wakeSupportAuto()
+      await flushPromises()
+      expect(lastHumanAt(ACCOUNT, THREAD)).toBeNull()
+      expect(executor().pendingDueAt(THREAD)).toBeNull()
+    }
+
+    expect(wechatApi.sendText).toHaveBeenCalledTimes(6)
+    expect(getSupportSnapshot(ACCOUNT).threads[THREAD].mode).toBe('ai')
+  })
+
+  it('reaches generation, stable send idempotency and accepted-ledger ordering', async () => {
+    save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    const storageWrites: string[] = []
+    const originalSetItem = Storage.prototype.setItem
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      storageWrites.push(key)
+      return originalSetItem.call(this, key, value)
+    })
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    vi.spyOn(wechatApi, 'aiChatCompletions').mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { content: '您好，我来为您介绍。' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    vi.spyOn(wechatApi, 'sendText').mockResolvedValue({
+      id: 'send-1', accountId: ACCOUNT, destination: THREAD, state: 'accepted',
+      clientId: 'client-1', serverId: 'server-1', errorCode: null, createdAt: new Date(NOW).toISOString(),
+    })
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(wechatApi.sendText).toHaveBeenCalledWith(
+      ACCOUNT,
+      THREAD,
+      '您好，我来为您介绍。',
+      { idempotencyKey: 'auto-reply:wxid_customer:msg-1' },
+    )
+    const ledger = JSON.parse(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT)) ?? '{}')
+    expect(ledger.threads[THREAD]).toEqual([NOW])
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ action: 'auto_send', result: 'success', reason: 'sent' })
+    const ledgerWrite = storageWrites.indexOf(sentLedgerStorageKey(ACCOUNT))
+    const recordsWrite = storageWrites.indexOf(autoRecordsStorageKey(ACCOUNT))
+    expect(ledgerWrite).toBeGreaterThanOrEqual(0)
+    expect(recordsWrite).toBeGreaterThan(ledgerWrite)
+  })
+
+  it('checks human pause again at the deadline before fetching history', async () => {
+    save(ACCOUNT, { A1: true, masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    const history = vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [] } as never)
+    incoming({ messageId: 'scheduled-before-human', at: NOW })
+    expect(executor().pendingDueAt(THREAD)).toBe(NOW + 8 * SECOND)
+
+    recordHumanMessage({ accountId: ACCOUNT, threadId: THREAD, at: NOW + SECOND })
+    vi.setSystemTime(NOW + 8 * SECOND)
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(history).not.toHaveBeenCalled()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'human_pause', result: 'skipped' })
+  })
+
+  it('uses authoritative history to hand off when the customer asks for a person', async () => {
+    save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('keyword-message', { body: '我要人工客服' })] } as never)
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions')
+    const send = vi.spyOn(wechatApi, 'sendText')
+
+    incoming({ messageId: 'keyword-message', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(generate).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(getSupportSnapshot(ACCOUNT).threads[THREAD].mode).toBe('human')
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'human_keyword', result: 'skipped' })
+  })
+
+  it('does not backfill messages after a timed human pause expires', () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A12 = { enabled: true, pause: 5 }
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    recordHumanMessage({ accountId: ACCOUNT, threadId: THREAD, at: NOW })
+    ensureSupportAuto(ACCOUNT)
+
+    vi.setSystemTime(NOW + SECOND)
+    incoming({ messageId: 'during-human-pause', at: NOW + SECOND })
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+
+    vi.setSystemTime(NOW + 5 * 60 * SECOND)
+    incoming({ messageId: 'after-human-pause', at: NOW + 5 * 60 * SECOND })
+
+    expect(executor().pending()).toEqual([{
+      threadId: THREAD,
+      firstIncomingAt: NOW + 5 * 60 * SECOND,
+      lastIncomingAt: NOW + 5 * 60 * SECOND,
+      dueAt: NOW + 5 * 60 * SECOND + 8 * SECOND,
+    }])
+  })
+
+  it('keeps the manual human pause until an explicit resume clears it', () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A12 = { enabled: true, pause: 'manual' }
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    recordHumanMessage({ accountId: ACCOUNT, threadId: THREAD, at: NOW })
+    ensureSupportAuto(ACCOUNT)
+
+    incoming({ messageId: 'manual-pause-first', at: NOW })
+    vi.setSystemTime(NOW + 24 * 60 * 60 * SECOND)
+    incoming({ messageId: 'manual-pause-later', at: NOW + 24 * 60 * 60 * SECOND })
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+
+    clearHumanMessage(ACCOUNT, THREAD)
+    incoming({ messageId: 'manual-pause-resumed', at: NOW + 24 * 60 * 60 * SECOND + SECOND })
+    expect(executor().pendingDueAt(THREAD)).toBe(NOW + 24 * 60 * 60 * SECOND + SECOND + 8 * SECOND)
+  })
+
+  it('does not schedule while the human-priority pause is active', () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A12 = { enabled: true, pause: 5 }
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    recordHumanMessage({ accountId: ACCOUNT, threadId: THREAD, at: NOW - SECOND })
+    ensureSupportAuto(ACCOUNT)
+
+    incoming({ messageId: 'during-pause', at: NOW })
+
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'human_pause', result: 'skipped' })
+  })
+
+  it.each(['failed', 'needs_review', 'cancelled'] as const)('does not count a %s intent as an accepted send', async (state) => {
+    save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    vi.spyOn(wechatApi, 'aiChatCompletions').mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { content: 'A safe reply' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    vi.spyOn(wechatApi, 'sendText').mockResolvedValue({
+      id: `send-${state}`, accountId: ACCOUNT, destination: THREAD, state,
+      clientId: null, serverId: null, errorCode: null, createdAt: new Date(NOW).toISOString(),
+    })
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBeNull()
+    if (state === 'needs_review')
+      expect(getSupportSnapshot(ACCOUNT).threads[THREAD].mode).toBe('human')
+  })
+
+  it('polls a queued intent to accepted before recording the send', async () => {
+    save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    vi.spyOn(wechatApi, 'aiChatCompletions').mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { content: 'A safe reply' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    vi.spyOn(wechatApi, 'sendText').mockResolvedValue({
+      id: 'send-queued', accountId: ACCOUNT, destination: THREAD, state: 'queued',
+      clientId: null, serverId: null, errorCode: null, createdAt: new Date(NOW).toISOString(),
+    })
+    vi.spyOn(wechatApi, 'getSend').mockResolvedValue({
+      id: 'send-queued', accountId: ACCOUNT, destination: THREAD, state: 'accepted',
+      clientId: 'client-1', serverId: 'server-1', errorCode: null, createdAt: new Date(NOW).toISOString(),
+    })
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(wechatApi.getSend).toHaveBeenCalledWith(ACCOUNT, 'send-queued')
+    expect(JSON.parse(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT)) ?? '{}').threads[THREAD]).toEqual([NOW])
+  })
+
+  it('records accepted human sends and cancels the queued reply', () => {
+    save(ACCOUNT, { A1: true, masterEnabled: true })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    incoming({ messageId: 'msg-1', at: NOW })
+    expect(executor().pendingDueAt(THREAD)).toBe(NOW + 8 * SECOND)
+
+    noteSupportHumanSend(ACCOUNT, THREAD, NOW + SECOND)
+
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(lastHumanAt(ACCOUNT, THREAD)).toBe(NOW + SECOND)
+    expect(window.localStorage.getItem(humanAtStorageKey(ACCOUNT))).not.toBeNull()
   })
 })
 

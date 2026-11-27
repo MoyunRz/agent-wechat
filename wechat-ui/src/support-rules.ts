@@ -39,8 +39,11 @@ export type SupportFailoverAction = 'retry_then_human' | 'human' | 'fallback'
 /** B8 达到上限后: 停止并提示 / 仅记录不处理. */
 export type SupportFriendLimitAction = 'stop' | 'record_only'
 
-/** C3 响应范围: 仅 @我 / @我或@所有人 (per-group override lives on C2 rows). */
+/** Account-level group scope; per-group ranges can follow or override this value. */
 export type SupportGroupScope = 'mentions_self' | 'mentions_self_or_all'
+
+/** C7 group-level range override; `follow` inherits the account's C3 scope. */
+export type SupportGroupRange = 'follow' | 'mentions_self' | 'mentions_self_or_all'
 
 /** A1 的逐会话覆盖: 跟随账号默认 / 强制开 / 强制关. */
 export type SupportThreadOverride = 'follow' | 'on' | 'off'
@@ -83,6 +86,8 @@ export type SupportGroupRule = {
   selected: boolean
   mode: SupportThreadOverride
   prompt: string
+  /** C7: per-group mention range, or `follow` to inherit C3. */
+  range: SupportGroupRange
 }
 
 /** D9 自动分析时机: 首次对话后 / 每 10 条客户消息 / 仅手动. */
@@ -181,6 +186,7 @@ const REPLY_TIMINGS: readonly SupportReplyTiming[] = ['immediate', 'silent8', 's
 const FAILOVER_ACTIONS: readonly SupportFailoverAction[] = ['retry_then_human', 'human', 'fallback']
 const FRIEND_LIMIT_ACTIONS: readonly SupportFriendLimitAction[] = ['stop', 'record_only']
 const GROUP_SCOPES: readonly SupportGroupScope[] = ['mentions_self', 'mentions_self_or_all']
+const GROUP_RANGES: readonly SupportGroupRange[] = ['follow', 'mentions_self', 'mentions_self_or_all']
 const THREAD_OVERRIDES: readonly SupportThreadOverride[] = ['follow', 'on', 'off']
 const A7_LIMITS: readonly number[] = [200, 500, 1000]
 const A10_LIMITS: readonly number[] = [5, 10, 20]
@@ -200,6 +206,11 @@ const RULES_CHANGED_EVENT = 'wx-support-rules-changed'
 /** Storage key for one account's rule document. */
 export function supportRulesStorageKey(accountId: string): string {
   return `${RULES_STORAGE_PREFIX}${accountId}`
+}
+
+/** Shared acknowledgement key for account scope or one group (C7). */
+export function mentionAllAckKey(groupId?: string): string {
+  return groupId ? `mention-all:${groupId}` : 'mention-all'
 }
 
 /** PRD defaults: every auto-send switch off, every guard on. */
@@ -357,6 +368,7 @@ function normalizeGroupRule(raw: unknown): SupportGroupRule | null {
     selected: raw.selected === true,
     mode: pickCode(raw.mode, THREAD_OVERRIDES, 'follow'),
     prompt: typeof raw.prompt === 'string' ? raw.prompt : '',
+    range: pickCode(raw.range, GROUP_RANGES, 'follow'),
   }
 }
 
@@ -621,6 +633,17 @@ export function saveSupportRules(
   const stored = getSupportRulesSnapshot(accountId)
   const next = normalizeRulesDocument(document)
   next.everEnabled = stored.everEnabled || hasEnabledAutoSwitch(next.rules)
+  // Acknowledgements are evidence for a specific scope configuration, not a
+  // permanent waiver. Clear only keys whose account/group range changed here,
+  // so every write path shares the same invalidation rule (C7).
+  if (stored.rules.C3 !== next.rules.C3)
+    delete next.acknowledged[mentionAllAckKey()]
+  const beforeGroups = new Map(stored.rules.C2.map(group => [group.id, group.range]))
+  const afterGroups = new Map(next.rules.C2.map(group => [group.id, group.range]))
+  for (const groupId of new Set([...beforeGroups.keys(), ...afterGroups.keys()])) {
+    if (beforeGroups.get(groupId) !== afterGroups.get(groupId))
+      delete next.acknowledged[mentionAllAckKey(groupId)]
+  }
   return writeRulesDocument(accountId, next)
 }
 

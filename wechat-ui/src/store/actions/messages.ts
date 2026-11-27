@@ -46,6 +46,7 @@ import {
 } from '../caches'
 import { getState, setMessages, setSession, setThreads } from '../state'
 import { sendRestriction } from '../../send-restrictions'
+import { noteSupportHumanSend } from '../../support-auto'
 import { loadMediaForMessages, revokeUrl } from './media'
 import { applySendRestrictions, clearSendRestrictions, errorText, sleep } from './session'
 import {
@@ -939,6 +940,7 @@ async function sendTextMessage(current: { id: string, ownUsername: string | null
     pendingMessage.sendState = intent.state
     if (intent.state === 'accepted') {
       pendingMessage.pending = false
+      noteSupportHumanSend(current.id, thread.id)
       scheduleThreadRefresh(300)
       void fetchThreadMessages(thread.id, 'refresh')
     }
@@ -1135,6 +1137,7 @@ async function pollSend(local: LocalMessage, sendId: string, accountId: string):
       touchMessages()
       if (intent.state === 'accepted') {
         local.pending = false
+        noteSupportHumanSend(accountId, local.threadId)
         touchMessages()
         if (getState().threads.activeThreadId === local.threadId)
           await fetchThreadMessages(local.threadId, 'refresh')

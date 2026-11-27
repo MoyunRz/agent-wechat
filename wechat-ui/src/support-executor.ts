@@ -51,15 +51,40 @@ export type AutoExecutorOptions = {
   clearTimer?: (handle: unknown) => void
 }
 
+type DeadlineNode = AutoDeadline & {
+  previous: DeadlineNode | null
+  next: DeadlineNode | null
+}
+
 export type AutoExecutor = {
   /** Records one incoming message: anchors the thread, recomputes its deadline, reschedules. */
-  noteIncoming(input: { threadId: string, at: number, timing: AutoTiming }): void
+  noteIncoming(input: { threadId: string, at: number, timing: AutoTiming, firstIncomingAt?: number }): void
   /** Fires every deadline that is due as of now. Safe to call from any wake source. */
   wake(): void
   /** Pending deadline for a thread, or null when nothing is pending. */
   pendingDueAt(threadId: string): number | null
   /** Snapshot of the pending deadlines, nearest due first. */
   pending(): AutoDeadline[]
+  /**
+   * Cancel one thread's pending reply. Returns whether a deadline was removed.
+   * Idempotent: a second call for the same thread answers `false` and does
+   * nothing, and so does a call for a thread that never had one. The schedule is
+   * re-armed in the same call, so the nearest remaining deadline keeps its timer
+   * instead of idling until the next wake source.
+   */
+  cancel(threadId: string): boolean
+  /**
+   * Re-arm a thread at an explicit time instead of the computed one. Used when a
+   * send was held back by pacing: the thread keeps its original message anchors
+   * and is due again when the pace clears, without going through `nextDueAt`.
+   */
+  defer(input: {
+    threadId: string
+    dueAt: number
+    /** Original anchor needed when deferring a deadline already fired by `wake`. */
+    firstIncomingAt?: number
+    lastIncomingAt?: number
+  }): void
   /** Clears the scheduled timer and every pending deadline. */
   stop(): void
 }
@@ -78,7 +103,9 @@ export function createAutoExecutor(options: AutoExecutorOptions): AutoExecutor {
   const clearTimer = options.clearTimer ?? ((handle: unknown) => { clearTimeout(handle as ReturnType<typeof setTimeout>) })
   const isLeader = options.isLeader ?? (() => true)
 
-  const deadlines = new Map<string, AutoDeadline>()
+  const deadlines = new Map<string, DeadlineNode>()
+  let firstDeadline: DeadlineNode | null = null
+  let lastDeadline: DeadlineNode | null = null
   let timerHandle: unknown = null
 
   function clearScheduled(): void {
@@ -89,14 +116,60 @@ export function createAutoExecutor(options: AutoExecutorOptions): AutoExecutor {
     clearTimer(handle)
   }
 
+  function compareDeadlines(left: AutoDeadline, right: AutoDeadline): number {
+    return left.dueAt - right.dueAt
+      || (left.threadId < right.threadId ? -1 : left.threadId > right.threadId ? 1 : 0)
+  }
+
+  /** Unlink by node handle so cancel never scans the pending set. */
+  function unlink(deadline: DeadlineNode): void {
+    if (deadline.previous)
+      deadline.previous.next = deadline.next
+    else
+      firstDeadline = deadline.next
+    if (deadline.next)
+      deadline.next.previous = deadline.previous
+    else
+      lastDeadline = deadline.previous
+    deadline.previous = null
+    deadline.next = null
+    deadlines.delete(deadline.threadId)
+  }
+
+  /** Insert in due order; scheduling and cancelling can read the head directly. */
+  function insert(input: AutoDeadline): DeadlineNode {
+    const deadline: DeadlineNode = { ...input, previous: null, next: null }
+    if (lastDeadline && compareDeadlines(lastDeadline, deadline) <= 0) {
+      deadline.previous = lastDeadline
+      lastDeadline.next = deadline
+      lastDeadline = deadline
+    }
+    else {
+      let previous: DeadlineNode | null = null
+      let next = firstDeadline
+      while (next && compareDeadlines(next, deadline) <= 0) {
+        previous = next
+        next = next.next
+      }
+      deadline.previous = previous
+      deadline.next = next
+      if (previous)
+        previous.next = deadline
+      else
+        firstDeadline = deadline
+      if (next)
+        next.previous = deadline
+      else
+        lastDeadline = deadline
+    }
+    deadlines.set(deadline.threadId, deadline)
+    return deadline
+  }
+
   /** Re-arms the single timer for the nearest pending deadline; none when empty. */
   function schedule(): void {
     clearScheduled()
-    let nearest: number | null = null
-    for (const deadline of deadlines.values()) {
-      if (nearest === null || deadline.dueAt < nearest)
-        nearest = deadline.dueAt
-    }
+    const nearest = firstDeadline?.dueAt ?? null
     if (nearest === null)
       return
     // A deadline that already passed still needs a wake, hence the clamp: the
@@ -116,17 +189,18 @@ export function createAutoExecutor(options: AutoExecutorOptions): AutoExecutor {
       return
     const at = now()
     const fired: AutoDeadline[] = []
-    for (const deadline of deadlines.values()) {
-      if (deadline.dueAt <= at)
-        fired.push(deadline)
+    while (firstDeadline && firstDeadline.dueAt <= at) {
+      const deadline = firstDeadline
+      fired.push({
+        threadId: deadline.threadId,
+        firstIncomingAt: deadline.firstIncomingAt,
+        lastIncomingAt: deadline.lastIncomingAt,
+        dueAt: deadline.dueAt,
+      })
+      unlink(deadline)
     }
-    // Deterministic order for the caller's per-thread send pacing.
-    fired.sort((a, b) => a.dueAt - b.dueAt || (a.threadId < b.threadId ? -1 : a.threadId > b.threadId ? 1 : 0))
-    // Removed before the callbacks run, so a re-entrant wake() (an onDue
-    // handler that triggers another check) can never fire the same deadline
-    // twice.
-    for (const deadline of fired)
-      deadlines.delete(deadline.threadId)
+    // The ordered list makes callbacks deterministic and removes each due item
+    // before callbacks run, preventing a re-entrant wake from firing it twice.
     try {
       for (const deadline of fired)
         options.onDue({ threadId: deadline.threadId, dueAt: deadline.dueAt })
@@ -145,13 +219,15 @@ export function createAutoExecutor(options: AutoExecutorOptions): AutoExecutor {
       // The first unanswered message anchors the thread; later ones only extend
       // the arrival time. Whether that resets the countdown is the caller's
       // `nextDueAt` decision.
-      const firstIncomingAt = existing ? existing.firstIncomingAt : input.at
+      const firstIncomingAt = existing ? existing.firstIncomingAt : (input.firstIncomingAt ?? input.at)
       const dueAt = options.nextDueAt({
         timing: input.timing,
         firstIncomingAt,
         lastIncomingAt: input.at,
       })
-      deadlines.set(input.threadId, { threadId: input.threadId, firstIncomingAt, lastIncomingAt: input.at, dueAt })
+      if (existing)
+        unlink(existing)
+      insert({ threadId: input.threadId, firstIncomingAt, lastIncomingAt: input.at, dueAt })
       schedule()
     },
     wake,
@@ -159,14 +235,53 @@ export function createAutoExecutor(options: AutoExecutorOptions): AutoExecutor {
       const deadline = deadlines.get(threadId)
       return deadline ? deadline.dueAt : null
     },
+    cancel(threadId) {
+      // The node is found by thread id and unlinked directly; schedule reads the
+      // new head, so cancellation and nearest-deadline rearming are O(1).
+      const deadline = deadlines.get(threadId)
+      if (!deadline)
+        return false
+      unlink(deadline)
+      schedule()
+      return true
+    },
+    defer(input) {
+      if (!input.threadId)
+        return
+      const deadline = deadlines.get(input.threadId)
+      if (deadline) {
+        unlink(deadline)
+        insert({ ...deadline, dueAt: input.dueAt })
+        schedule()
+        return
+      }
+      if (!Number.isFinite(input.firstIncomingAt) || !Number.isFinite(input.lastIncomingAt))
+        return
+      insert({
+        threadId: input.threadId,
+        firstIncomingAt: input.firstIncomingAt as number,
+        lastIncomingAt: input.lastIncomingAt as number,
+        dueAt: input.dueAt,
+      })
+      schedule()
+    },
     pending() {
-      return [...deadlines.values()]
-        .map(deadline => ({ ...deadline }))
-        .sort((a, b) => a.dueAt - b.dueAt || (a.threadId < b.threadId ? -1 : a.threadId > b.threadId ? 1 : 0))
+      const output: AutoDeadline[] = []
+      for (let deadline = firstDeadline; deadline; deadline = deadline.next) {
+        output.push({
+          threadId: deadline.threadId,
+          firstIncomingAt: deadline.firstIncomingAt,
+          lastIncomingAt: deadline.lastIncomingAt,
+          dueAt: deadline.dueAt,
+        })
+      }
+      return output
     },
     stop() {
       clearScheduled()
       deadlines.clear()
+      firstDeadline = null
+      lastDeadline = null
     },
   }
 }

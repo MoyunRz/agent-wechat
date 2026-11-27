@@ -46,6 +46,26 @@ const ACTION_LABELS: Record<string, string> = {
 
 const REASON_LABELS: Record<string, string> = {
   master_paused: '总开关暂停',
+  ai_not_configured: 'AI 未配置',
+  not_text: '非文本消息需人工',
+  no_customer_message: '无可处理的客户消息',
+  already_answered: '客户消息已有回复',
+  human_pause: '人工暂停期内',
+  human_keyword: '命中转人工关键词',
+  quiet_hours: '安静时段，等待人工处理',
+  outside_work_hours: '非工作时段',
+  over_frequency: '达到发送频次上限',
+  send_pacing: '发送间隔限制',
+  context_changed: '会话内容已变化',
+  empty: 'AI 回复为空',
+  too_long: 'AI 回复超过字数限制',
+  has_link: 'AI 回复包含链接',
+  has_contact: 'AI 回复包含联系方式',
+  generation_failed: 'AI 生成失败',
+  send_failed: '发送失败',
+  needs_review: '发送结果待确认',
+  duplicate_intent: '重复发送意图',
+  sent: '已发送',
 }
 
 const RESULT_TONES: Record<string, AutoRecordTone> = {

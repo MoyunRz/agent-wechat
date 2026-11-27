@@ -686,6 +686,8 @@ export const wechatApi = {
     options: {
       quote?: { messageId: string, serverId: string }
       mentions?: TextMentions
+      /** Stable caller-owned key for an idempotent retry; omitted for ordinary sends. */
+      idempotencyKey?: string
     } = {},
   ): Promise<SendIntent> {
     // 上游 NativeTextSendRequest 是 deny_unknown_fields 的纯文本结构，
@@ -703,7 +705,7 @@ export const wechatApi = {
       `/accounts/${enc(accountId)}/sends`,
       'POST',
       body,
-      { 'Idempotency-Key': idempotencyKey('send') },
+      { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('send') },
     )
   },
 

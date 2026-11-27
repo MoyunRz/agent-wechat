@@ -3,6 +3,7 @@ import {
   FIXED_REPLY_DELAY_MS,
   SILENT_REPLY_CAP_MS,
   allowsAutoSendByWorkHours,
+  checkAutoReplyOutput,
   checkFrequency,
   countWithinWindow,
   hitHumanKeyword,
@@ -281,6 +282,29 @@ describe('W1 hand-off keywords', () => {
 
   it('returns the keyword exactly as configured', () => {
     expect(hitHumanKeyword('我要 投诉', [' 投诉 '])).toBe(' 投诉 ')
+  })
+
+  it('normalizes full-width text, excludes compounds and negated requests', () => {
+    expect(hitHumanKeyword('请转人工客服', ['人工'])).toBe('人工')
+    expect(hitHumanKeyword('我想用人工智能助手', ['人工'])).toBeNull()
+    expect(hitHumanKeyword('不用人工客服', ['人工'])).toBeNull()
+    expect(hitHumanKeyword('别转人工', ['转人工'])).toBeNull()
+    expect(hitHumanKeyword('我想转人工', ['转人工'])).toBe('转人工')
+    expect(hitHumanKeyword('退款 REFUND', ['refund'])).toBe('refund')
+    expect(hitHumanKeyword('REFUNDED', ['refund'])).toBeNull()
+    expect(hitHumanKeyword('请退款', ['退款'])).toBe('退款')
+    expect(hitHumanKeyword('请退ｒｅｆｕｎｄ', ['refund'])).toBe('refund')
+  })
+})
+
+describe('automatic reply output validation', () => {
+  it('checks in stable order and returns trimmed text', () => {
+    expect(checkAutoReplyOutput('  好的  ', 10)).toEqual({ ok: true, text: '好的' })
+    expect(checkAutoReplyOutput('  ', 10)).toEqual({ ok: false, reason: 'empty' })
+    expect(checkAutoReplyOutput('12345', 4)).toEqual({ ok: false, reason: 'too_long' })
+    expect(checkAutoReplyOutput('联系 https://example.com', null)).toEqual({ ok: false, reason: 'has_link' })
+    expect(checkAutoReplyOutput('加我微信: wxid_abcd', null)).toEqual({ ok: false, reason: 'has_contact' })
+    expect(checkAutoReplyOutput('123456', null)).toEqual({ ok: true, text: '123456' })
   })
 })
 

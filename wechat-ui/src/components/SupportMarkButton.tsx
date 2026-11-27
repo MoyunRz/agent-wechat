@@ -12,6 +12,7 @@ import {
   updateSupportThread,
 } from '../support'
 import { useSupport } from '../support-store'
+import { clearHumanMessage } from '../support-human-at'
 import Icon from './Icon'
 import SupportConfirmDialog from './SupportConfirmDialog'
 
@@ -39,8 +40,10 @@ export default function SupportMarkButton({ account, thread }: SupportMarkButton
   }
 
   function confirm(): void {
-    if (marked)
+    if (marked) {
+      clearHumanMessage(account.id, thread.id)
       removeSupportThread(account.id, thread.id)
+    }
     else
       updateSupportThread(account.id, thread.id, markThread(record ?? null, thread.id))
     closeDialog()

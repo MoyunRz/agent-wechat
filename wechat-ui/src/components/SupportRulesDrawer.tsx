@@ -37,6 +37,7 @@ import {
   defaultSupportRulesDocument,
   hasStoredSupportRules,
   loadSupportRules,
+  mentionAllAckKey,
   resetSupportRules,
   saveSupportRules,
   setMasterEnabled,
@@ -459,7 +460,8 @@ export default function SupportRulesDrawer({
   overlayOpenRef.current = overlayOpen
 
   function acknowledged(kind: SupportConfirmKind): boolean {
-    return stored.acknowledged[kind] === true
+    const key = kind === 'mention-all' ? mentionAllAckKey() : kind
+    return stored.acknowledged[key] === true
   }
 
   // ---- reading the local documents ---------------------------------------
@@ -683,9 +685,12 @@ export default function SupportRulesDrawer({
     // Accepting the risk is stored at once, on top of the latest document, so it
     // survives a cancelled save and a page reload.
     const latest = loadSupportRules(accountId)
+    const acknowledgementKey = pending.kind === 'mention-all'
+      ? mentionAllAckKey()
+      : pending.kind
     setStored(saveSupportRules(accountId, {
       ...latest,
-      acknowledged: { ...latest.acknowledged, [pending.kind]: true },
+      acknowledged: { ...latest.acknowledged, [acknowledgementKey]: true },
     }))
     pending.apply()
     if (result.alsoMaster && !latest.masterEnabled)

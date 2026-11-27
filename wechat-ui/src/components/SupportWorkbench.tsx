@@ -67,6 +67,8 @@ import {
 } from '../support-rules'
 import type { SupportThreadOverride } from '../support-rules'
 import { useSupport } from '../support-store'
+import { noteSupportHumanSend } from '../support-auto'
+import { clearHumanMessage } from '../support-human-at'
 import type { AccountSummary, Message, SendIntent, Thread } from '../types'
 import Icon from './Icon'
 import LoadingDots from './LoadingDots'
@@ -607,8 +609,10 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
     if (!selected)
       return
     if (selected.record.mode === 'human') {
-      if (canReturnToAi(selected.record))
+      if (canReturnToAi(selected.record)) {
+        clearHumanMessage(account.id, selected.thread.id)
         applyRecord(returnToAi(selected.record))
+      }
       return
     }
     applyRecord(takeoverThread(selected.record))
@@ -916,6 +920,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
       if (state === 'accepted') {
         if (latest)
           updateSupportThread(accountId, threadId, draftSent(latest))
+        noteSupportHumanSend(accountId, threadId)
         if (stillCurrent)
           setSendBubbles(current => ({ ...current, [threadId]: { text, state: 'accepted' } }))
         if (stillCurrent && selectedIdRef.current === threadId)
