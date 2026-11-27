@@ -156,7 +156,15 @@ describe('automatic send ledger', () => {
   it('repairs damaged JSON on the next write and keeps the newest per-bucket entries', () => {
     window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), '{broken')
     expect(loadSentLedger(ACCOUNT))
-      .toEqual({ version: 1, threads: {}, customers: {}, groups: {}, accountGroups: [], account: [] })
+      .toEqual({
+        version: 1,
+        threads: {},
+        customers: {},
+        groups: {},
+        accountGroups: [],
+        account: [],
+        friendAccepts: [],
+      })
     recordSend({ accountId: ACCOUNT, threadId: 'thread-a' })
     expect(loadSentLedger(ACCOUNT).threads['thread-a']).toEqual([NOW])
 
@@ -166,7 +174,7 @@ describe('automatic send ledger', () => {
     const ledger = loadSentLedger(ACCOUNT, NOW + SENT_BUCKET_LIMIT)
     expect(ledger.threads['thread-a']).toHaveLength(SENT_BUCKET_LIMIT)
     expect(ledger.threads['thread-a'][0]).toBe(NOW + 1)
-    let entries = ledger.account.length + ledger.accountGroups.length
+    let entries = ledger.account.length + ledger.accountGroups.length + ledger.friendAccepts.length
     for (const values of Object.values(ledger.threads))
       entries += values.length
     for (const values of Object.values(ledger.customers))
@@ -197,6 +205,7 @@ describe('automatic send ledger', () => {
     const ledger = loadSentLedger(ACCOUNT)
     const total = ledger.account.length
       + ledger.accountGroups.length
+      + ledger.friendAccepts.length
       + Object.values(ledger.threads).reduce((sum, stamps) => sum + stamps.length, 0)
       + Object.values(ledger.customers).reduce((sum, stamps) => sum + stamps.length, 0)
       + Object.values(ledger.groups).reduce((sum, stamps) => sum + stamps.length, 0)

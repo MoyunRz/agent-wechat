@@ -18,7 +18,8 @@
  *   "customers":     { "[customerWxid]": [epochMs, ...] },
  *   "groups":        { "[@chatroomId]": [epochMs, ...] },
  *   "accountGroups": [epochMs, ...],
- *   "account":       [epochMs, ...] }
+ *   "account":       [epochMs, ...],
+ *   "friendAccepts": [epochMs, ...] }
  * ```
  *
  * A single-chat `threadId` is the customer wxid and a group `threadId` is the
@@ -28,6 +29,15 @@
  * group and is the C9 feed; `account` holds every automatic send, group or direct,
  * and is used only for capacity and eviction accounting. A direct reply must never
  * spend the account's group budget, so the two lists are kept apart.
+ *
+ * Automatic friend accepts (PRD 6.7 B6/B7) are a fifth, separate dimension. An
+ * applicant is not a contact yet, so an accepted request carries no thread id,
+ * customer wxid or `@chatroom` id — and `recordSend` returns silently when its
+ * `threadId` is empty. `friendAccepts` therefore holds one timestamp per accept
+ * that reached the terminal `accepted` state, and `recordFriendAccept` is the only
+ * writer. It is account-wide, never part of the four reply-frequency arrays
+ * `sentScopes` returns, and never charged to `account`/`accountGroups`, because an
+ * accept is not a send.
  *
  * The ledger is fire-and-forget (C2.5): it never throws, it reads a damaged
  * document as empty and repairs it on the next write, and a caller that cannot
@@ -66,6 +76,13 @@ export type SentLedgerDocument = {
   accountGroups: number[]
   /** Every automatic send on this account, oldest first; capacity accounting only. */
   account: number[]
+  /**
+   * Timestamps of automatic friend accepts that reached the terminal `accepted`
+   * state, oldest first (PRD 6.7 B6/B7). Account-wide and independent of the
+   * send buckets: the window check counts this list over 60 minutes (B6) and
+   * over the 24 hours this document retains (B7).
+   */
+  friendAccepts: number[]
 }
 
 /** The four arrays `checkFrequency` takes, in that module's parameter order. */
@@ -92,6 +109,7 @@ function emptyLedger(): SentLedgerDocument {
     groups: {},
     accountGroups: [],
     account: [],
+    friendAccepts: [],
   }
 }
 
@@ -155,6 +173,9 @@ function normalizeLedger(raw: unknown): SentLedgerDocument {
     groups,
     accountGroups,
     account: stampList(raw.account),
+    // Documents written before the accept dimension existed simply have no
+    // accepts yet; a missing field reads as empty, so this is not a migration.
+    friendAccepts: stampList(raw.friendAccepts),
   }
 }
 
@@ -177,6 +198,9 @@ function trimLedger(ledger: SentLedgerDocument, now: number): SentLedgerDocument
     groups: trimBuckets(ledger.groups),
     accountGroups: keep(ledger.accountGroups),
     account: keep(ledger.account),
+    // Same 24-hour retention as the send buckets: B6 counts a shorter rolling
+    // window out of this list, and B7 counts exactly this one.
+    friendAccepts: keep(ledger.friendAccepts),
   }
 }
 
@@ -195,7 +219,7 @@ function mapBuckets(
 }
 
 function countStamps(ledger: SentLedgerDocument): number {
-  let total = ledger.account.length + ledger.accountGroups.length
+  let total = ledger.account.length + ledger.accountGroups.length + ledger.friendAccepts.length
   for (const buckets of [ledger.threads, ledger.customers, ledger.groups]) {
     for (const list of Object.values(buckets))
       total += list.length
@@ -219,12 +243,13 @@ function capLedger(ledger: SentLedgerDocument): SentLedgerDocument {
     groups: mapBuckets(ledger.groups, capBucket),
     accountGroups: capBucket(ledger.accountGroups),
     account: capBucket(ledger.account),
+    friendAccepts: capBucket(ledger.friendAccepts),
   }
   let overflow = countStamps(capped) - SENT_DOCUMENT_LIMIT
   if (overflow <= 0)
     return capped
 
-  const lists: number[][] = [capped.account, capped.accountGroups]
+  const lists: number[][] = [capped.account, capped.accountGroups, capped.friendAccepts]
   for (const buckets of [capped.threads, capped.customers, capped.groups]) {
     for (const list of Object.values(buckets))
       lists.push(list)
@@ -255,6 +280,7 @@ function capLedger(ledger: SentLedgerDocument): SentLedgerDocument {
     groups: mapBuckets(capped.groups, list => list),
     accountGroups: capped.accountGroups,
     account: capped.account,
+    friendAccepts: capped.friendAccepts,
   }
 }
 
@@ -350,6 +376,38 @@ export function recordSend(input: {
   }
   // `account` keeps every send, direct included, for capacity and eviction accounting.
   ledger.account = [...ledger.account, at].sort((left, right) => left - right)
+
+  writeLedger(accountId, capLedger(ledger))
+}
+
+/**
+ * Record one accepted automatic friend accept (PRD 6.7 B6/B7).
+ *
+ * This is a separate writer, not a `recordSend` caller: `recordSend` requires a
+ * `threadId` and returns silently when it is empty, and an applicant who is not a
+ * contact yet has no thread id, customer wxid or `@chatroom` id to pass. So the
+ * accept dimension writes its own account-wide bucket and nothing else — never the
+ * four reply-frequency arrays, and never `account`/`accountGroups`, because an
+ * accept is not a send. As with `recordSend` this never throws: a blocked read
+ * counts as an empty ledger and a failed write loses the entry only.
+ *
+ * Write timing (C8.14, mirroring C2.7 for sends): call this exactly once, after the
+ * friend-accept operation reaches the terminal `accepted` state. Write nothing for
+ * `queued`, `submitting`, `failed`, `needs_review` or `cancelled` — `needs_review`
+ * is an unknown outcome already handed to a human, so recording it would
+ * double-count an accept the human then completes.
+ *
+ * @param accountId Account the accept belongs to; a blank id writes nothing.
+ * @param at Accept timestamp. Defaults to the current time; non-finite values do
+ * the same, and fractional values are floored like every other stamp here.
+ */
+export function recordFriendAccept(accountId: string, at?: number): void {
+  if (!accountId)
+    return
+  const now = Date.now()
+  const stamp = typeof at === 'number' && Number.isFinite(at) ? Math.floor(at) : now
+  const ledger = trimLedger(parseLedger(readRaw(accountId)) ?? emptyLedger(), now)
+  ledger.friendAccepts = [...ledger.friendAccepts, stamp].sort((left, right) => left - right)
 
   writeLedger(accountId, capLedger(ledger))
 }

@@ -1,0 +1,280 @@
+/**
+ * Tests for the friend-accept dimension of the send ledger (architect C8.14,
+ * PRD 6.7 B6/B7).
+ *
+ * `recordFriendAccept` exists because an applicant is not a contact yet: there is
+ * no thread id, customer wxid or `@chatroom` id at accept time, and `recordSend`
+ * returns silently when its `threadId` is empty. These tests cover the shape that
+ * follows from that — a writer with no thread argument, its own account-wide
+ * bucket, the shared 24-hour retention and capacity rules, and the guarantee that
+ * an accept never enters the four reply-frequency arrays `sentScopes` returns.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  SENT_BUCKET_LIMIT,
+  SENT_DOCUMENT_LIMIT,
+  clearSentLedger,
+  loadSentLedger,
+  recordFriendAccept,
+  recordSend,
+  sentLedgerStorageKey,
+  sentScopes,
+} from './support-sent-ledger'
+
+const ACCOUNT = 'ledger-test-account'
+const OTHER = 'ledger-other-account'
+const NOW = Date.parse('2026-11-27T10:00:00.000Z')
+const DAY = 24 * 60 * 60 * 1000
+
+const DIRECT_TARGET = { threadId: 'wxid_direct', customerWxid: 'wxid_direct' }
+const GROUP_TARGET = { threadId: '@chatroom-a', groupId: '@chatroom-a' }
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.setSystemTime(NOW)
+  window.localStorage.clear()
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  window.localStorage.clear()
+})
+
+/** Every stamp in the document, so a capacity test can bound the whole thing. */
+function countAll(ledger: ReturnType<typeof loadSentLedger>): number {
+  let total = ledger.account.length
+    + ledger.accountGroups.length
+    + ledger.friendAccepts.length
+  for (const buckets of [ledger.threads, ledger.customers, ledger.groups]) {
+    for (const stamps of Object.values(buckets))
+      total += stamps.length
+  }
+  return total
+}
+
+function stored(): Record<string, unknown> {
+  return JSON.parse(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT)) ?? '{}') as Record<string, unknown>
+}
+
+describe('friend-accept ledger', () => {
+  it('records an accept with no threadId at all and keeps it out of the reply scopes', () => {
+    expect(() => recordFriendAccept(ACCOUNT, NOW)).not.toThrow()
+
+    const ledger = loadSentLedger(ACCOUNT, NOW)
+    expect(ledger.friendAccepts).toEqual([NOW])
+    // An accept is not a send: no reply-frequency array may see it, and the
+    // send-only capacity buckets stay empty.
+    expect(sentScopes(ACCOUNT, DIRECT_TARGET, NOW)).toEqual({
+      threadSentAt: [],
+      customerSentAt: [],
+      groupSentAt: [],
+      accountSentAt: [],
+    })
+    expect(sentScopes(ACCOUNT, GROUP_TARGET, NOW)).toEqual({
+      threadSentAt: [],
+      customerSentAt: [],
+      groupSentAt: [],
+      accountSentAt: [],
+    })
+    expect(ledger.account).toEqual([])
+    expect(ledger.accountGroups).toEqual([])
+  })
+
+  it('needs_review writes nothing: this API takes no state, so only an accepted accept calls it', () => {
+    // `recordFriendAccept` has no outcome parameter, so `queued`, `submitting`,
+    // `failed`, `needs_review` and `cancelled` are all simply "not called". The
+    // accepted-only rule is enforced at the W3 friend-accept call site, which is
+    // the only place that decides whether to write here. `needs_review` is an
+    // unknown outcome already handed to a person, so recording it would
+    // double-count an accept that human then completes.
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([])
+
+    // A send the automation did make must not spend the accept budget.
+    recordSend({ accountId: ACCOUNT, threadId: 'wxid_direct', customerWxid: 'wxid_direct', at: NOW })
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([])
+
+    recordFriendAccept(ACCOUNT, NOW)
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([NOW])
+  })
+
+  it('drops a stamp exactly at the 24-hour window and keeps one a millisecond inside it', () => {
+    window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), JSON.stringify({
+      version: 1,
+      threads: {},
+      customers: {},
+      groups: {},
+      accountGroups: [],
+      account: [],
+      friendAccepts: [NOW - DAY, NOW - DAY + 1],
+    }))
+
+    // `now - stamp < retentionMs` is the window boundary, so the exactly-24h-old
+    // accept is outside it and the one a millisecond younger is inside.
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([NOW - DAY + 1])
+    // Writing an already-expired accept is trimmed on read too, so it never
+    // counts: the trim here runs before the append, exactly as `recordSend` does.
+    recordFriendAccept(ACCOUNT, NOW - DAY)
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([NOW - DAY + 1])
+  })
+
+  it('caps the accept bucket at 500 entries, dropping the oldest accept first', () => {
+    expect(() => {
+      for (let index = 0; index <= SENT_BUCKET_LIMIT; index += 1)
+        recordFriendAccept(ACCOUNT, NOW + index)
+    }).not.toThrow()
+
+    const ledger = loadSentLedger(ACCOUNT, NOW + SENT_BUCKET_LIMIT)
+    expect(ledger.friendAccepts).toHaveLength(SENT_BUCKET_LIMIT)
+    expect(ledger.friendAccepts[0]).toBe(NOW + 1)
+    expect(ledger.friendAccepts.at(-1)).toBe(NOW + SENT_BUCKET_LIMIT)
+  })
+
+  it('caps the whole document at 5000 stamps and evicts the oldest sends before the accepts', () => {
+    const threads: Record<string, number[]> = {}
+    for (let bucket = 0; bucket < 26; bucket += 1) {
+      const stamps: number[] = []
+      for (let index = 0; index < 300; index += 1)
+        stamps.push(NOW - 20_000 + bucket * 300 + index)
+      threads[`thread-${bucket}`] = stamps
+    }
+    const friendAccepts: number[] = []
+    for (let index = 0; index < 400; index += 1)
+      friendAccepts.push(NOW - 400 + index)
+    const threadSeeds = Object.values(threads).flat().sort((left, right) => left - right)
+    // 7800 send stamps plus 400 accepts: already past the document ceiling.
+    expect(threadSeeds.length + friendAccepts.length).toBeGreaterThan(SENT_DOCUMENT_LIMIT)
+    window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), JSON.stringify({
+      version: 1,
+      threads,
+      customers: {},
+      groups: {},
+      accountGroups: [],
+      account: [],
+      friendAccepts,
+    }))
+
+    expect(() => recordFriendAccept(ACCOUNT, NOW)).not.toThrow()
+
+    const ledger = loadSentLedger(ACCOUNT, NOW)
+    expect(countAll(ledger)).toBeLessThanOrEqual(SENT_DOCUMENT_LIMIT)
+    // The newest accept survived, and nothing else in its bucket was lost: every
+    // send stamp is older, so eviction took from the send side.
+    expect(ledger.friendAccepts).toHaveLength(401)
+    expect(ledger.friendAccepts.at(-1)).toBe(NOW)
+    expect(ledger.friendAccepts[0]).toBe(NOW - 400)
+    const survivingThreads = Object.values(ledger.threads).flat().sort((left, right) => left - right)
+    expect(survivingThreads.length).toBeGreaterThan(0)
+    // What is left is exactly the newest slice of what was seeded: the globally
+    // oldest stamps are the ones that went.
+    expect(survivingThreads).toEqual(threadSeeds.slice(threadSeeds.length - survivingThreads.length))
+    expect(ledger.threads['thread-0']).toBeUndefined()
+  })
+
+  it('swallows storage failures and reads a blocked store as an empty ledger', () => {
+    // Seed a document a blocked read must not be able to see.
+    window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), JSON.stringify({
+      version: 1,
+      threads: {},
+      customers: {},
+      groups: {},
+      accountGroups: [],
+      account: [],
+      friendAccepts: [NOW - 5],
+    }))
+
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage) {
+      throw new DOMException('Storage access blocked', 'SecurityError')
+    })
+    expect(() => recordFriendAccept(ACCOUNT, NOW)).not.toThrow()
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([])
+
+    vi.restoreAllMocks()
+    // The write went through against a ledger read as empty, so only the new
+    // stamp is stored and the unreachable older one is gone.
+    expect(stored().friendAccepts).toEqual([NOW])
+
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage) {
+      throw new DOMException('Storage quota exceeded', 'QuotaExceededError')
+    })
+    expect(() => recordFriendAccept(ACCOUNT, NOW + 1)).not.toThrow()
+    vi.restoreAllMocks()
+    expect(loadSentLedger(ACCOUNT, NOW + 1).friendAccepts).toEqual([NOW])
+  })
+
+  it('keeps accepts per account', () => {
+    recordFriendAccept(ACCOUNT, NOW)
+    recordFriendAccept(OTHER, NOW + 5)
+
+    expect(loadSentLedger(ACCOUNT, NOW + 5).friendAccepts).toEqual([NOW])
+    expect(loadSentLedger(OTHER, NOW + 5).friendAccepts).toEqual([NOW + 5])
+    expect(loadSentLedger('ledger-never-used', NOW + 5).friendAccepts).toEqual([])
+
+    clearSentLedger(ACCOUNT)
+    expect(loadSentLedger(ACCOUNT, NOW + 5).friendAccepts).toEqual([])
+    expect(loadSentLedger(OTHER, NOW + 5).friendAccepts).toEqual([NOW + 5])
+  })
+
+  it('repairs damaged JSON to a document that carries an empty accept bucket', () => {
+    window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), '{broken')
+
+    const healed = {
+      version: 1,
+      threads: {},
+      customers: {},
+      groups: {},
+      accountGroups: [],
+      account: [],
+      friendAccepts: [],
+    }
+    expect(loadSentLedger(ACCOUNT, NOW)).toEqual(healed)
+    // The repair write stores the new shape, so the next read sees the bucket.
+    expect(stored()).toEqual(healed)
+
+    recordFriendAccept(ACCOUNT, NOW)
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([NOW])
+  })
+
+  it('reads a legacy document without an accept bucket as empty, not as damaged', () => {
+    window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), JSON.stringify({
+      version: 1,
+      threads: { 'wxid_direct': [NOW - 1_000] },
+      customers: {},
+      groups: {},
+      accountGroups: [],
+      account: [NOW - 1_000],
+    }))
+
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([])
+    recordFriendAccept(ACCOUNT, NOW)
+    const ledger = loadSentLedger(ACCOUNT, NOW)
+    expect(ledger.friendAccepts).toEqual([NOW])
+    // The pre-existing send buckets are carried through untouched.
+    expect(ledger.threads['wxid_direct']).toEqual([NOW - 1_000])
+    expect(ledger.account).toEqual([NOW - 1_000])
+  })
+
+  it('takes no threadId and no timestamp: the stamp falls back to the system clock', () => {
+    expect(() => recordFriendAccept(ACCOUNT)).not.toThrow()
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([NOW])
+
+    // A blank account id writes nothing, and a non-finite timestamp falls back.
+    recordFriendAccept('', NOW)
+    expect(window.localStorage.getItem(sentLedgerStorageKey(''))).toBeNull()
+    recordFriendAccept(ACCOUNT, Number.NaN)
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([NOW, NOW])
+  })
+
+  it('keeps an accept inside the rolling 24-hour window until it ages out', () => {
+    const acceptedAt = NOW - DAY + 1
+    recordFriendAccept(ACCOUNT, acceptedAt)
+
+    expect(loadSentLedger(ACCOUNT, NOW - 1).friendAccepts).toEqual([acceptedAt])
+    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([acceptedAt])
+    // One millisecond short of 24 hours it still counts; at exactly 24 hours it
+    // is gone, which is the same boundary B6 and B7 read out of this list.
+    expect(loadSentLedger(ACCOUNT, acceptedAt + DAY - 1).friendAccepts).toEqual([acceptedAt])
+    expect(loadSentLedger(ACCOUNT, acceptedAt + DAY).friendAccepts).toEqual([])
+  })
+})
