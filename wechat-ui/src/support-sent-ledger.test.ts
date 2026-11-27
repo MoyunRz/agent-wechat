@@ -21,6 +21,12 @@ import {
   sentLedgerStorageKey,
   sentScopes,
 } from './support-sent-ledger'
+import { wechatApi } from './api'
+import { ensureSupportAuto, noteSupportAutoIncoming, stopSupportAuto, wakeSupportAuto } from './support-auto'
+import { refreshSupportAiConfig, resetSupportAiConfig } from './support-ai-config'
+import { defaultSupportRulesDocument, saveSupportRules } from './support-rules'
+import { loadAutoRecords } from './support-records'
+import { updateSupportThread } from './support'
 
 const ACCOUNT = 'ledger-test-account'
 const OTHER = 'ledger-other-account'
@@ -30,6 +36,100 @@ const DAY = 24 * 60 * 60 * 1000
 const DIRECT_TARGET = { threadId: 'wxid_direct', customerWxid: 'wxid_direct' }
 const GROUP_TARGET = { threadId: '@chatroom-a', groupId: '@chatroom-a' }
 
+/** A direct thread the automation can actually reach a decision on. */
+const AUTO_THREAD = 'wxid_gap_customer'
+const SECOND = 1000
+
+/**
+ * A local `[start, end)` window that either contains the hour `now` falls in or
+ * is guaranteed to miss it, so a gate can be forced on or off without depending
+ * on the machine's timezone. The miss case sits twelve hours away, which cannot
+ * wrap across midnight into the current hour.
+ */
+function hourWindow(now: number, mode: 'covers' | 'misses'): { start: string, end: string } {
+  const hour = new Date(now).getHours()
+  const start = mode === 'covers' ? hour : (hour + 12) % 24
+  const end = (start + 1) % 24
+  return { start: `${String(start).padStart(2, '0')}:00`, end: `${String(end).padStart(2, '0')}:00` }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 32; index += 1)
+    await Promise.resolve()
+}
+
+/**
+ * Arm the automatic reply path: an enabled account, a marked AI-mode thread, a
+ * configured upstream and one neutral inbound text message waiting at `at`.
+ * `configure` is the only place the rule document is written, so a caller can
+ * move a single gate without its settings being overwritten afterwards.
+ */
+async function armAutomation(
+  at: number,
+  configure: (doc: ReturnType<typeof defaultSupportRulesDocument>) => void = () => {},
+): Promise<void> {
+  vi.spyOn(wechatApi, 'aiChatCompletions').mockResolvedValue(new Response(JSON.stringify({
+    choices: [{ message: { content: 'A safe reply' } }],
+  }), { headers: { 'content-type': 'application/json' } }))
+  vi.spyOn(wechatApi, 'sendText').mockResolvedValue({
+    id: 'send-1', accountId: ACCOUNT, destination: AUTO_THREAD, state: 'accepted',
+    clientId: 'client-1', serverId: 'server-1', errorCode: null,
+    createdAt: new Date(at).toISOString(),
+  } as never)
+  vi.spyOn(wechatApi, 'getAiConfig').mockResolvedValue({
+    baseUrl: 'https://ai.example.test',
+    models: ['test-model'],
+    model: 'test-model',
+    reasoning: '',
+    keyConfigured: true,
+    updatedAt: null,
+  })
+  vi.spyOn(wechatApi, 'getSend').mockResolvedValue({
+    id: 'send-1', accountId: ACCOUNT, destination: AUTO_THREAD, state: 'accepted',
+    clientId: 'client-1', serverId: 'server-1', errorCode: null,
+    createdAt: new Date(at).toISOString(),
+  } as never)
+  await refreshSupportAiConfig(ACCOUNT)
+  vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({
+    items: [{
+      id: 'msg-1',
+      accountId: ACCOUNT,
+      threadId: AUTO_THREAD,
+      serverId: null,
+      senderId: AUTO_THREAD,
+      type: 1,
+      direction: 'incoming',
+      body: '请问你们的套餐有哪些',
+      createdAt: new Date(at).toISOString(),
+      version: '1',
+    }],
+  } as never)
+
+  const doc = defaultSupportRulesDocument()
+  doc.masterEnabled = true
+  doc.rules.A1 = true
+  doc.rules.A2 = 'immediate'
+  configure(doc)
+  saveSupportRules(ACCOUNT, doc)
+  updateSupportThread(ACCOUNT, AUTO_THREAD, { marked: true, mode: 'ai' })
+  ensureSupportAuto(ACCOUNT)
+  vi.setSystemTime(at)
+  noteSupportAutoIncoming({
+    accountId: ACCOUNT,
+    threadId: AUTO_THREAD,
+    threadName: 'Gap Customer',
+    messageId: 'msg-1',
+    at,
+  })
+  wakeSupportAuto()
+  await flushMicrotasks()
+}
+
+/** The reason the display record carries for the decision just taken. */
+function decidedReason(): string | undefined {
+  return loadAutoRecords(ACCOUNT)[0]?.reason
+}
+
 beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(NOW)
@@ -37,6 +137,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  stopSupportAuto()
+  resetSupportAiConfig()
   vi.restoreAllMocks()
   vi.useRealTimers()
   window.localStorage.clear()
@@ -328,5 +430,65 @@ describe('per-bucket capacity of the send ledger', () => {
     expect(ledger.accountGroups).not.toContain(last + 1)
     expect(ledger.threads['wxid_direct']).toEqual([last + 1])
     expect(sentScopes(ACCOUNT, DIRECT_TARGET, last + 1).accountSentAt).toHaveLength(SENT_BUCKET_LIMIT)
+  })
+})
+
+describe('decision records of the automatic reply path', () => {
+  // W2 case L-15: `dueDecision` writes these reasons, and until now not one of
+  // them was asserted anywhere, so the operator-facing wording rendered by
+  // `SupportRecordsPanel` ('达到发送频次上限', '安静时段，等待人工处理', '非工作时段')
+  // had no regression guard. They live in this file because
+  // `src/support-auto.test.ts` is owned by the in-flight slice/w2-case-audit
+  // branch, and writing there would collide with it.
+
+  it('records over_frequency when the thread hour ceiling is already spent', async () => {
+    // Five accepted sends inside the last hour fill the per-thread layer, which
+    // `checkFrequency` reads out of the ledger's `threads` bucket.
+    for (let index = 0; index < 5; index += 1)
+      recordSend({ accountId: ACCOUNT, threadId: AUTO_THREAD, customerWxid: AUTO_THREAD, at: NOW - index * SECOND })
+
+    await armAutomation(NOW, doc => {
+      doc.rules.A9 = { enabled: false, start: '22:00', end: '08:00' }
+      doc.rules.A10 = 5
+    })
+
+    expect(decidedReason()).toBe('over_frequency')
+    expect(wechatApi.aiChatCompletions).not.toHaveBeenCalled()
+    expect(wechatApi.sendText).not.toHaveBeenCalled()
+  })
+
+  it('records quiet_hours while the do-not-disturb window covers the clock', async () => {
+    await armAutomation(NOW, doc => {
+      doc.rules.A9 = { enabled: true, ...hourWindow(NOW, 'covers') }
+    })
+
+    expect(decidedReason()).toBe('quiet_hours')
+    expect(wechatApi.aiChatCompletions).not.toHaveBeenCalled()
+    expect(wechatApi.sendText).not.toHaveBeenCalled()
+  })
+
+  it('records outside_work_hours when the work-hours window misses the clock', async () => {
+    await armAutomation(NOW, doc => {
+      doc.rules.A9 = { enabled: false, start: '22:00', end: '08:00' }
+      doc.rules.A8 = { enabled: true, ...hourWindow(NOW, 'misses') }
+    })
+
+    expect(decidedReason()).toBe('outside_work_hours')
+    expect(wechatApi.aiChatCompletions).not.toHaveBeenCalled()
+    expect(wechatApi.sendText).not.toHaveBeenCalled()
+  })
+
+  it('reaches a send outcome when neither time window blocks it', async () => {
+    // Guards the two window cases above: if both gates always blocked, their
+    // assertions would pass for the wrong reason. This one moves past Steps 5
+    // and 6 and lands on the send path instead.
+    await armAutomation(NOW, doc => {
+      doc.rules.A9 = { enabled: true, ...hourWindow(NOW, 'misses') }
+      doc.rules.A8 = { enabled: true, ...hourWindow(NOW, 'covers') }
+    })
+
+    expect(decidedReason()).toBe('sent')
+    expect(wechatApi.sendText).toHaveBeenCalledTimes(1)
+    expect(loadSentLedger(ACCOUNT, NOW).threads[AUTO_THREAD]).toEqual([NOW])
   })
 })
