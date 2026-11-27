@@ -254,7 +254,7 @@ describe('SupportRulesConfirm', () => {
       A11: null,
       A12: { enabled: true, pause: 'manual' },
       B6: 10,
-      B7: 50,
+      B7: 20,
       C8: 3,
       C9: 20,
     }
@@ -272,7 +272,7 @@ describe('SupportRulesConfirm', () => {
 
     await open('friend', rules)
     expect(dialogText()).toContain('最近 60 分钟上限：10')
-    expect(dialogText()).toContain('最近 24 小时上限：50')
+    expect(dialogText()).toContain('最近 24 小时上限：20')
     await close()
 
     await open('mention-all', rules)

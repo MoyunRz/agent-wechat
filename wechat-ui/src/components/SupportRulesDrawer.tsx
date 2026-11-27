@@ -1544,7 +1544,7 @@ export default function SupportRulesDrawer({
             <ChoiceSelect
               label={t('最近 24 小时上限')}
               value={String(draft.B7)}
-              choices={limitChoices([10, 20, 50], t)}
+              choices={limitChoices([10, 20], t)}
               onChange={value => patchRules({ B7: Number(value) })}
             />
           </RuleRow>

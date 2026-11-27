@@ -280,6 +280,13 @@ describe('load and save', () => {
     expect(loaded.updatedAt).toBe(0)
   })
 
+  it('L12 an archive with the retired B7 of 50 normalizes to the default 20', () => {
+    // An old archive written before PRD v1.7 ruling ③: bypass saveSupportRules, which would normalize on write.
+    storeRaw(JSON.stringify({ version: 1, rules: { B7: 50 } }))
+    expect(() => loadSupportRules(ACCOUNT)).not.toThrow()
+    expect(loadSupportRules(ACCOUNT).rules.B7).toBe(20)
+  })
+
   it('L7 corrupt JSON and non-object values fall back to defaults', () => {
     for (const raw of ['{oops', '', 'null', '"a string"', '[1,2]', '42']) {
       storeRaw(raw)

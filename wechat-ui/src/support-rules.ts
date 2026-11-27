@@ -192,7 +192,9 @@ const A7_LIMITS: readonly number[] = [200, 500, 1000]
 const A10_LIMITS: readonly number[] = [5, 10, 20]
 const A11_LIMITS: readonly number[] = [10, 30, 50]
 const B6_LIMITS: readonly number[] = [3, 5, 10, 20]
-const B7_LIMITS: readonly number[] = [10, 20, 50]
+/** B7 daily ceiling; 50 is retired because the daemon already hard-caps contact-request acceptance at 20/day
+ * (wechat-core/src/verify_user.rs:14-22), so it silently ran as 20 and an archive holding 50 folds back to the default through pickNumber. */
+const B7_LIMITS: readonly number[] = [10, 20]
 const C6_WINDOWS: readonly number[] = [10, 30]
 const C7_PAUSES: readonly number[] = [5, 15, 30]
 const C8_LIMITS: readonly number[] = [3, 6, 10, 20]
