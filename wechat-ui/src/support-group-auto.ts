@@ -16,10 +16,17 @@
  * Every "no" is fail-closed: an unreadable document, a failed message read, an
  * unknown mention state, an unknown range or a spent ceiling all mean "do not
  * answer", and damaged limits fall back to the tighter value, never to unlimited.
+ *
+ * A human send inside a group is the one case where this module writes the shared
+ * anchor: the seam's `noteHumanSend` records it through `recordHumanMessage`,
+ * because a group thread never reaches the workbench state the direct support path
+ * guards on (contract C11.2-4). No second copy is kept here — every arrival still
+ * reads the pause back through `lastHumanAt`, and hard rule C3.2 stands because only
+ * a person's send reaches that entry point.
  */
 
 import { wechatApi } from './api'
-import { clearHumanMessage, lastHumanAt } from './support-human-at'
+import { clearHumanMessage, lastHumanAt, recordHumanMessage } from './support-human-at'
 import { resolveGroupMentionHit } from './support-group-mention'
 import { appendPauseSkip } from './support-records'
 import type { FrequencyLayer, SupportFrequencyLimits } from './support-risk'
@@ -32,7 +39,7 @@ import {
   SENT_LEDGER_RETENTION_MS,
   sentLedgerStorageKey,
 } from './support-sent-ledger'
-import { registerSupportGroupAuto, type SupportGroupIncomingInput } from './store/engine'
+import { registerSupportGroupAuto, type SupportGroupHumanSendInput, type SupportGroupIncomingInput } from './store/engine'
 import type { Message } from './types'
 
 /** Recent window re-read to get the authoritative stored message for this arrival. */
@@ -650,9 +657,39 @@ async function evaluateIncoming(input: SupportGroupIncomingInput, deps: GroupAut
   }
 }
 
+/**
+ * Record that a person spoke in one group, so the PRD C7 pause goes live there.
+ *
+ * This is the only anchor write in this module and the only production writer of a
+ * group human anchor: the direct path requires a workbench state a group can never
+ * hold (contract C11.2-4), so without it a colleague speaking in a group would never
+ * silence the AI. The engine already filters out `origin === 'local_send'`, so an
+ * automatic reply never reaches here and hard rule C3.2 (only a human writes the
+ * anchor) still holds. A blank account and a blank, space- or tab-only group id are
+ * rejected, and nothing at all is stored for them. Ids are written exactly as the
+ * engine passes them, so the gate always reads the anchor back under the same key it
+ * uses for the thread. The anchor document itself stays in `support-human-at.ts`; no
+ * copy is kept here.
+ */
+function noteGroupHumanSend(input: SupportGroupHumanSendInput): void {
+  try {
+    const accountId = typeof input?.accountId === 'string' ? input.accountId : ''
+    const threadId = typeof input?.threadId === 'string' ? input.threadId : ''
+    if (!accountId.trim() || !threadId.trim())
+      return
+    recordHumanMessage({ accountId, threadId, at: input.at })
+  }
+  catch {
+    // The seam runs inside the engine's event handler: nothing may escape from here.
+  }
+}
+
 /** Install the group seam; registering replaces any previous seam. */
 export function installGroupAuto(deps: GroupAutoDeps = {}): void {
-  registerSupportGroupAuto({ noteIncoming: input => { void evaluateIncoming(input, deps) } })
+  registerSupportGroupAuto({
+    noteIncoming: input => { void evaluateIncoming(input, deps) },
+    noteHumanSend: noteGroupHumanSend,
+  })
 }
 
 installGroupAuto()

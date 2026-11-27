@@ -45,7 +45,11 @@ type SeamInput = {
   messageType?: number
   text?: string
 }
-type Seam = { noteIncoming: (input: SeamInput) => void }
+type HumanSendInput = { accountId: string, threadId: string, at: number }
+type Seam = {
+  noteIncoming: (input: SeamInput) => void
+  noteHumanSend: (input: HumanSendInput) => void
+}
 
 /** The seam the module installed for itself at import time. */
 const importRegistrations = engine.registrations.length
@@ -198,11 +202,28 @@ describe('module isolation', () => {
     expect(source).not.toMatch(/from ['"]\.[^'"]*support-auto['"]/)
     expect(source).not.toMatch(/\brecordSend\b|\bsentScopes\b|\bloadSentLedger\b/)
     expect(source).not.toMatch(/sendText\s*\(|setTimeout|setInterval/)
-    // HARD RULE C3.2 plus this commit's boundary: the group module reads the human
-    // anchor authority and never writes it, and it never widens that document.
-    expect(source).not.toMatch(/recordHumanMessage/)
+    // HARD RULE C3.2 plus contract C12.2-5: the group module writes the human anchor
+    // from exactly one place — the seam's human-send entry point — and it never
+    // widens that document. Every other call site would let a non-human path anchor
+    // the pause, so the write is pinned to that one function body.
+    const anchorWrites = source
+      .split('\n')
+      .filter(line => /\brecordHumanMessage\s*\(/.test(line) && !line.trimStart().startsWith('*'))
+    expect(anchorWrites).toHaveLength(1)
+    // One call, passing the validated ids and the engine's event stamp.
+    expect(anchorWrites[0]?.trim()).toBe('recordHumanMessage({ accountId, threadId, at: input.at })')
+    // The writer sits inside `noteGroupHumanSend`, which only the seam exposes.
+    const writerStart = source.indexOf('function noteGroupHumanSend(')
+    const writerEnd = source.indexOf('/** Install the group seam', writerStart)
+    expect(writerStart).toBeGreaterThan(-1)
+    expect(writerEnd).toBeGreaterThan(writerStart)
+    expect(source.indexOf('recordHumanMessage({')).toBeGreaterThan(writerStart)
+    expect(source.indexOf('recordHumanMessage({')).toBeLessThan(writerEnd)
+    // Nothing else in the module touches the anchor: no direct store write, no
+    // bulk clear, no invented second copy of "last human spoke".
     expect(source).not.toMatch(/HUMAN_AT_VERSION|HumanAtDocument/)
     expect(source).not.toMatch(/writeDocument|clearAllHumanAt|setItem\(humanAtStorageKey/)
+    expect(source).not.toMatch(/lastGroupHumanAt|groupHumanAtAt|noteGroupHumanAt/)
     const exported = Object.keys(groupAuto).sort()
     expect(exported).not.toContain('noteSupportAutoIncoming')
     expect(exported).toEqual([
@@ -230,10 +251,13 @@ describe('module isolation', () => {
     ])
   })
 
-  it('registers one seam with only the incoming entry point', () => {
+  it('registers one seam with the incoming and human-send entry points', () => {
     expect(importRegistrations).toBe(1)
     expect(importSeam).toBeTruthy()
-    expect(Object.keys(importSeam ?? {})).toEqual(['noteIncoming'])
+    // C12.2-5: the human anchor for a group has exactly one seam entry point, and it
+    // is installed with the incoming one, so no second production path can appear.
+    expect(Object.keys(importSeam ?? {})).toEqual(['noteIncoming', 'noteHumanSend'])
+    expect(typeof importSeam?.noteHumanSend).toBe('function')
     expect(groupAuto.GROUP_MESSAGE_LIST_LIMIT).toBe(20)
     expect(groupAuto.MENTIONS_STATE_KNOWN).toBe('known')
     expect(groupAuto.MESSAGE_TYPE_TEXT).toBe(1)
@@ -592,6 +616,95 @@ describe('PRD C7 pause over the human anchor', () => {
     // Without an account there is no anchor to read; the gate still needs its evidence.
     expect(decideRaw({ accountId: '' })).toEqual({ allow: true, reason: 'eligible' })
     expect(decideRaw({ accountId: '', doc: docWith({ C8: 0 }) })).toEqual({ allow: false, reason: 'limited_group' })
+  })
+})
+
+/**
+ * W4 C12.2-5: the group human anchor now has a production writer. A group thread can
+ * never reach the workbench state the direct path guards on, so the engine routes a
+ * fresh human group send to this seam instead, and the seam writes the shared anchor.
+ * These cases drive the real chain — seam → `support-human-at` storage → gate — with no
+ * hand-made state, and pin the three boundaries: only a person writes it, only the
+ * engine's non-`local_send` branch calls it, and a blank key stores nothing.
+ */
+describe('human send anchor (C12.2-5 production write path)', () => {
+  /** The raw stored anchor document, to prove nothing was written at all. */
+  const rawAnchor = (accountId = ACCOUNT): string | null =>
+    window.localStorage.getItem(humanAtStorageKey(accountId))
+
+  it('anchors the group so a manual C7 pause blocks, and resumes once cleared', () => {
+    resetGroupState()
+    const doc = docWith({ C7: { enabled: true, pause: 'manual' } })
+    saveSupportRules(ACCOUNT, doc)
+    // Live before the colleague speaks: the gate reaches the mention hit.
+    expect(decideRaw({ doc, now: NOW })).toEqual({ allow: true, reason: 'eligible' })
+
+    importSeam!.noteHumanSend({ accountId: ACCOUNT, threadId: GROUP, at: NOW - 40 * MINUTE })
+
+    // The anchor went to the shared authority, not a private copy.
+    expect(lastHumanAt(ACCOUNT, GROUP)).toBe(NOW - 40 * MINUTE)
+    // End-to-end: the same @-mention hit is now held, past any pause duration.
+    expect(decideRaw({ doc, now: NOW })).toEqual({ allow: false, reason: 'human_pause' })
+    expect(decideRaw({ doc, now: NOW + 6 * 60 * MINUTE })).toEqual({ allow: false, reason: 'human_pause' })
+    // The only release is a person resuming the group, which drops the anchor.
+    expect(clearHumanMessage(ACCOUNT, GROUP)).toBe(true)
+    expect(decideRaw({ doc, now: NOW + 6 * 60 * MINUTE })).toEqual({ allow: true, reason: 'eligible' })
+  })
+
+  it('writes only the anchor document: no ledger, runtime or record bytes', () => {
+    resetGroupState()
+    importSeam!.noteHumanSend({ accountId: ACCOUNT, threadId: GROUP, at: NOW })
+    const key = humanAtStorageKey(ACCOUNT)
+    expect(Object.keys(window.localStorage).sort()).toEqual([key])
+    expect(JSON.parse(String(rawAnchor()))).toEqual({ version: 1, threads: { [GROUP]: NOW } })
+    expect(groupAuto.groupSentScopes(ACCOUNT, GROUP)).toEqual({ groupSentAt: [], accountGroupSentAt: [] })
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {} })
+  })
+
+  it('rejects a blank account, a blank group id and whitespace-only ids without storing', () => {
+    for (const input of [
+      { accountId: '', threadId: GROUP },
+      { accountId: '   ', threadId: GROUP },
+      { accountId: ACCOUNT, threadId: '' },
+      { accountId: ACCOUNT, threadId: '   ' },
+      { accountId: ACCOUNT, threadId: '\t' },
+      { accountId: ACCOUNT, threadId: ' \t ' },
+      { accountId: ACCOUNT, threadId: undefined as unknown as string },
+      { accountId: undefined as unknown as string, threadId: GROUP },
+    ]) {
+      expect(() => importSeam!.noteHumanSend({ at: NOW, ...input })).not.toThrow()
+    }
+    expect(rawAnchor()).toBeNull()
+    expect(rawAnchor('   ')).toBeNull()
+    expect(lastHumanAt(ACCOUNT, GROUP)).toBeNull()
+    expect(window.localStorage.length).toBe(0)
+  })
+
+  /**
+   * C7-b, pinned in the shipped source: the engine's outgoing branch keeps its
+   * `origin !== 'local_send'` guard ahead of the group split, so the AI's own send can
+   * never reach either human-anchor writer. A behavioural assertion cannot cover this
+   * here (the engine module is mocked to the seam registration alone), and no internal
+   * step list may be exported for it, so the shipped code is read instead.
+   */
+  it('is reached only through the engine guard that excludes the AI own send', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const engineSource = readFileSync(resolve(here, 'store/engine.ts'), 'utf8')
+    const branch = engineSource.indexOf("event.data.origin !== 'local_send'")
+    const groupCall = engineSource.indexOf('noteSupportGroupHumanSend({')
+    const directCall = engineSource.indexOf('noteSupportHumanSend(accountId, threadId, at)')
+    expect(branch).toBeGreaterThan(-1)
+    expect(groupCall).toBeGreaterThan(branch)
+    expect(directCall).toBeGreaterThan(branch)
+    // The guard is the condition of the block that holds both writers, so it runs
+    // first: nothing between them opens a second, unguarded entry point.
+    const between = engineSource.slice(branch, groupCall)
+    expect(between.match(/if \(accountId &&/g) ?? []).toHaveLength(0)
+    // Exactly one group human-send call site exists in the engine.
+    expect(engineSource.split('noteSupportGroupHumanSend(').length - 1).toBe(2)
+    // The seam entry point stays optional, so an unregistered or partial seam is a no-op.
+    expect(engineSource).toMatch(/noteHumanSend\?\(input: SupportGroupHumanSendInput\)/)
+    expect(engineSource).toMatch(/groupAutoSeam\?\.noteHumanSend\?\.\(input\)/)
   })
 })
 
