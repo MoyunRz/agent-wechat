@@ -1,6 +1,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { wechatApi } from '../api'
+import type { AccountSummary, GroupDetail } from '../types'
 import {
   SUPPORT_A3_TEMPLATES,
   defaultSupportRulesDocument,
@@ -46,6 +48,32 @@ vi.mock('./SupportRulesConfirm', async () => {
 
 const ACCOUNT = 'rules-drawer-test'
 const THREAD = 'thread-one'
+const OWN = 'wxid_self01'
+
+/** The account summary the group picker reads for its login disclosure. */
+function accountSummary(authenticated: boolean): AccountSummary {
+  return {
+    id: ACCOUNT,
+    alias: null,
+    authenticated,
+    connection: authenticated ? 'connected' : 'disconnected',
+    ownUsername: authenticated ? OWN : null,
+  }
+}
+
+/** A `GroupDetail`, the only place `canMentionAll` and `isInGroup` come from. */
+function groupDetail(patch: Partial<GroupDetail> = {}): GroupDetail {
+  return {
+    id: '111115832@chatroom',
+    roomId: '111115832@chatroom',
+    displayName: '售后服务群',
+    ownerId: 'wxid_owner01',
+    administratorIds: [],
+    canMentionAll: true,
+    isInGroup: true,
+    ...patch,
+  }
+}
 
 function buttonByText(text: string, scope: ParentNode = document.body): HTMLButtonElement | undefined {
   return Array.from(scope.querySelectorAll('button'))
@@ -737,6 +765,235 @@ describe('SupportRulesDrawer', () => {
     await settleFrames()
     expect(document.activeElement).toBe(head)
     expect(document.body.textContent).toContain('规则读取失败')
+  })
+
+  // ---- W4 commit 3: the read-only group list inside C2 (§11) ----------------
+
+  it('renders the group picker entry without touching the api', async () => {
+    const list = vi.spyOn(wechatApi, 'listGroups')
+    const getGroup = vi.spyOn(wechatApi, 'getGroup')
+    const getAccount = vi.spyOn(wechatApi, 'getAccount')
+    await mount()
+    expect(list).not.toHaveBeenCalled()
+    expect(getGroup).not.toHaveBeenCalled()
+    expect(getAccount).not.toHaveBeenCalled()
+    expect(row('C2').querySelector('[data-group-picker="true"]')).toBeTruthy()
+    expect(buttonByText('添加 / 拉取客服群', row('C2'))).toBeTruthy()
+    // The empty list keeps its original wording.
+    expect(row('C2').textContent).toContain('尚无客服群')
+  })
+
+  it('adds a pulled group to the drafted C2 rows without saving or sending', async () => {
+    vi.spyOn(wechatApi, 'getAccount').mockResolvedValue(accountSummary(true))
+    vi.spyOn(wechatApi, 'listGroups').mockResolvedValue({
+      items: [{ id: '111115832@chatroom', roomId: '111115832@chatroom', displayName: '售后服务群', ownerId: 'wxid_owner01' }],
+      nextCursor: null,
+    })
+    await mount()
+    await act(async () => {
+      buttonByText('添加 / 拉取客服群', row('C2'))?.click()
+    })
+    await act(async () => {
+      row('C2').querySelector<HTMLElement>('[data-picker-action="pull"]')?.click()
+    })
+    await settleFrames()
+    expect(document.querySelector('[data-picker-row="111115832@chatroom"]')).toBeTruthy()
+    await act(async () => {
+      document
+        .querySelector<HTMLInputElement>('[data-picker-row="111115832@chatroom"] input[type="checkbox"]')
+        ?.click()
+    })
+    // A new C2 row appears, the draft is dirty and nothing has been persisted.
+    expect(document.querySelector('[data-group-row="111115832@chatroom"]')).toBeTruthy()
+    expect(document.querySelectorAll('[data-item]')).toHaveLength(34)
+    expect(loadSupportRules(ACCOUNT).rules.C2).toEqual([])
+    expect(document.querySelector('[data-dirty="true"]')).toBeTruthy()
+    await act(async () => buttonByText('保存')?.click())
+    expect(loadSupportRules(ACCOUNT).rules.C2).toEqual([
+      { id: '111115832@chatroom', name: '售后服务群', selected: true, mode: 'follow', prompt: '', range: 'follow' },
+    ])
+  })
+
+  it('reads a C2 row profile with one getGroup call and shows the identity', async () => {
+    seedGroups([groupRow('111115832@chatroom', '售后服务群')])
+    vi.spyOn(wechatApi, 'getAccount').mockResolvedValue(accountSummary(true))
+    const getGroup = vi.spyOn(wechatApi, 'getGroup').mockResolvedValue({
+      id: '111115832@chatroom',
+      roomId: '111115832@chatroom',
+      displayName: '售后服务群',
+      ownerId: OWN,
+      administratorIds: [],
+      canMentionAll: true,
+      isInGroup: true,
+    })
+    await mount()
+    const node = groupNode('111115832@chatroom')
+    expect(node?.textContent).toContain('群资料未读取：listGroups 不返回 canMentionAll')
+    expect(node?.textContent).toContain('这个群当前生效：跟随账号默认 · 仅 @我')
+    expect(node?.textContent).toContain('ID 尾号 15832')
+    expect(node?.querySelector('[data-group-unavailable="111115832@chatroom"]')).toBeNull()
+    await act(async () => {
+      node?.querySelector<HTMLElement>('[data-group-read="111115832@chatroom"]')?.click()
+    })
+    await settleFrames()
+    expect(getGroup).toHaveBeenCalledTimes(1)
+    expect(getGroup).toHaveBeenCalledWith(ACCOUNT, '111115832@chatroom')
+    expect(groupNode('111115832@chatroom')?.textContent).toContain('我是群主')
+    expect(groupNode('111115832@chatroom')?.textContent).toContain('群资料 canMentionAll=true：可以 @所有人。')
+    // A read that confirms the group never marks the row unusable.
+    expect(groupNode('111115832@chatroom')?.querySelector('[data-group-unavailable="111115832@chatroom"]')).toBeNull()
+  })
+
+  it('disables the @everyone option when the profile says canMentionAll=false', async () => {
+    seedGroups([groupRow('111115832@chatroom', '售后服务群')])
+    vi.spyOn(wechatApi, 'getAccount').mockResolvedValue(accountSummary(true))
+    vi.spyOn(wechatApi, 'getGroup').mockResolvedValue({
+      id: '111115832@chatroom',
+      roomId: '111115832@chatroom',
+      displayName: '售后服务群',
+      ownerId: 'wxid_owner01',
+      administratorIds: [],
+      canMentionAll: false,
+      isInGroup: true,
+    })
+    await mount()
+    await act(async () => {
+      groupNode('111115832@chatroom')?.querySelector<HTMLElement>('[data-group-read="111115832@chatroom"]')?.click()
+    })
+    await settleFrames()
+
+    const range = groupRangeSelect('售后服务群')
+    const options = Array.from(range?.querySelectorAll('option') ?? [])
+    expect(options.map(option => option.value)).toEqual(['follow', 'mentions_self', 'mentions_self_or_all'])
+    const all = options.find(option => option.value === 'mentions_self_or_all')
+    expect(all?.disabled).toBe(true)
+    expect(all?.textContent).toContain('@我或 @所有人（无权限 · 不可选）')
+    expect(groupNode('111115832@chatroom')?.textContent)
+      .toContain('群资料 canMentionAll=false：你在该群不是群主/管理员，@所有人 选项已禁用；需要时请让群主提升权限后重新读取群资料。')
+    // Choosing the forbidden value is refused and leaves the stored value alone.
+    await act(async () => {
+      if (range)
+        setSelect(range, 'mentions_self_or_all')
+    })
+    expect(groupRangeSelect('售后服务群')?.value).toBe('follow')
+    expect(document.querySelector('[data-rules-confirm="mention-all"]')).toBeNull()
+    expect(rawRulesDocument(ACCOUNT).rules.C2[0].range).toBe('follow')
+  })
+
+  it('keeps an illegal stored @everyone value and downgrades the effective note', async () => {
+    seedGroups([groupRow('111115832@chatroom', '售后服务群', 'mentions_self_or_all')])
+    vi.spyOn(wechatApi, 'getAccount').mockResolvedValue(accountSummary(true))
+    vi.spyOn(wechatApi, 'getGroup').mockResolvedValue({
+      id: '111115832@chatroom',
+      roomId: '111115832@chatroom',
+      displayName: '售后服务群',
+      ownerId: 'wxid_owner01',
+      administratorIds: [],
+      canMentionAll: false,
+      isInGroup: true,
+    })
+    await mount()
+    await act(async () => {
+      groupNode('111115832@chatroom')?.querySelector<HTMLElement>('[data-group-read="111115832@chatroom"]')?.click()
+    })
+    await settleFrames()
+
+    // The stored value is neither rewritten nor dropped.
+    expect(groupRangeSelect('售后服务群')?.value).toBe('mentions_self_or_all')
+    expect(loadSupportRules(ACCOUNT).rules.C2[0].range).toBe('mentions_self_or_all')
+    expect(groupNode('111115832@chatroom')?.textContent).toContain('这个群当前生效：仅 @我 · 无 @所有人 权限 · 实际只响应 @我')
+    expect(groupNode('111115832@chatroom')?.querySelector('[data-group-downgraded="111115832@chatroom"]')).toBeTruthy()
+  })
+
+  it('leaves @everyone selectable when the profile recorded no permission', async () => {
+    seedGroups([groupRow('111115832@chatroom', '售后服务群')])
+    vi.spyOn(wechatApi, 'getAccount').mockResolvedValue(accountSummary(true))
+    vi.spyOn(wechatApi, 'getGroup').mockResolvedValue({
+      id: '111115832@chatroom',
+      roomId: '111115832@chatroom',
+      displayName: '售后服务群',
+      ownerId: 'wxid_owner01',
+      canMentionAll: null,
+      isInGroup: true,
+    })
+    await mount()
+    await act(async () => {
+      groupNode('111115832@chatroom')?.querySelector<HTMLElement>('[data-group-read="111115832@chatroom"]')?.click()
+    })
+    await settleFrames()
+
+    const option = Array.from(groupRangeSelect('售后服务群')?.querySelectorAll('option') ?? [])
+      .find(item => item.value === 'mentions_self_or_all')
+    expect(option?.disabled).toBe(false)
+    expect(groupNode('111115832@chatroom')?.textContent)
+      .toContain('canMentionAll=null：群资料未记录该权限（旧服务端省略字段），可选但微信侧可能拒绝，发送失败会转人工。')
+  })
+
+  it('disables an unusable row and clears it only after a confirmation', async () => {
+    const stored = seedGroups([
+      groupRow('111115832@chatroom', '售后服务群', 'mentions_self_or_all'),
+      groupRow('2222215907@chatroom', '产品咨询群', 'mentions_self'),
+    ])
+    saveSupportRules(ACCOUNT, {
+      ...stored,
+      acknowledged: {
+        ...stored.acknowledged,
+        [mentionAllAckKey('111115832@chatroom')]: true,
+        [mentionAllAckKey('2222215907@chatroom')]: true,
+      },
+    })
+    vi.spyOn(wechatApi, 'getAccount').mockResolvedValue(accountSummary(true))
+    // The complete, unfiltered page still lists the second group, so only the
+    // first row can be probed for deletion.
+    vi.spyOn(wechatApi, 'listGroups').mockResolvedValue({
+      items: [{ id: '2222215907@chatroom', roomId: '2222215907@chatroom', displayName: '产品咨询群', ownerId: 'wxid_owner02' }],
+      nextCursor: null,
+    })
+    vi.spyOn(wechatApi, 'getGroup').mockImplementation(async (_account, roomId) => groupDetail({
+      id: roomId,
+      roomId,
+      isInGroup: roomId !== '111115832@chatroom',
+    }))
+    await mount()
+    await act(async () => {
+      buttonByText('添加 / 拉取客服群', row('C2'))?.click()
+    })
+    await act(async () => {
+      row('C2').querySelector<HTMLElement>('[data-picker-action="pull"]')?.click()
+    })
+    await settleFrames()
+    // A complete unfiltered page that omits the row asks for a profile read.
+    expect(document.querySelector('[data-picker-missing="true"]')).toBeTruthy()
+    await act(async () => {
+      row('C2').querySelector<HTMLElement>('[data-picker-action="confirm-missing"]')?.click()
+    })
+    await settleFrames()
+    expect(vi.mocked(wechatApi.getGroup)).toHaveBeenCalledWith(ACCOUNT, '111115832@chatroom')
+
+    const dead = groupNode('111115832@chatroom')
+    expect(dead?.querySelector('[data-group-unavailable="111115832@chatroom"]')?.textContent)
+      .toContain('已退群 isInGroup=false')
+    expect(dead?.textContent).toContain('这个群当前生效：已退群 · 不触发')
+    const editable = dead?.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select') ?? []
+    expect(editable.length).toBe(3)
+    expect(Array.from(editable).every(field => field.disabled)).toBe(true)
+    // The other row is untouched: an unread profile proves nothing.
+    const alive = groupNode('2222215907@chatroom')
+    expect(alive?.querySelector('[data-group-unavailable="2222215907@chatroom"]')).toBeNull()
+    expect(Array.from(alive?.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select') ?? [])
+      .every(field => !field.disabled)).toBe(true)
+
+    // Only the probed row is unusable, so it gets a single removal.
+    expect(document.querySelectorAll('[data-picker-unavailable-row]')).toHaveLength(1)
+    await act(async () => {
+      row('C2').querySelector<HTMLElement>('[data-picker-remove="111115832@chatroom"]')?.click()
+    })
+    expect(loadSupportRules(ACCOUNT).rules.C2).toHaveLength(2)
+    expect(rawRulesDocument(ACCOUNT).acknowledged[mentionAllAckKey('111115832@chatroom')]).toBeUndefined()
+    expect(groupNode('111115832@chatroom')).toBeUndefined()
+    // The other group's key is untouched, and the rows wait for the save.
+    expect(rawRulesDocument(ACCOUNT).acknowledged[mentionAllAckKey('2222215907@chatroom')]).toBe(true)
+    expect(document.querySelector('[data-dirty="true"]')).toBeTruthy()
   })
 
   it('does not move focus that reached the drawer before the queued frame ran', async () => {

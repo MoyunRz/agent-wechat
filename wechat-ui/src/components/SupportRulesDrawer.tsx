@@ -17,6 +17,7 @@
 import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { wechatApi } from '../api'
 import { useT } from '../i18n/useT'
 import { AUTO_RECORD_LIMIT, getAutoRecordsSnapshot, subscribeAutoRecords } from '../support-records'
 import { loadSupportLead, saveSupportLead } from '../support-leads'
@@ -58,6 +59,19 @@ import type {
 import Icon from './Icon'
 import SupportConfirmDialog from './SupportConfirmDialog'
 import SupportRulesConfirm from './SupportRulesConfirm'
+import SupportGroupPicker, {
+  deriveUnavailable,
+  groupIdSuffix,
+  groupIdentityText,
+  groupOwnerSuffix,
+  groupUnavailableLabel,
+  readGroupProfile,
+} from './SupportGroupPicker'
+import type {
+  GroupReadMap,
+  GroupUnavailableMap,
+  SupportGroupAddition,
+} from './SupportGroupPicker'
 import '../styles/components/support-rules.css'
 
 /**
@@ -91,6 +105,9 @@ type SupportRulesDrawerProps = {
 type DrawerView = 'loading' | 'normal' | 'empty' | 'error'
 
 type Choice = { value: string, label: string }
+
+/** A choice the operator may not pick, with the reason in its label (§11.5). */
+type RangeChoice = Choice & { disabled?: boolean }
 
 type PendingAsk = {
   kind: SupportConfirmKind
@@ -433,6 +450,47 @@ function ChoiceSelect({
   )
 }
 
+/**
+ * C7 range select. Unlike `ChoiceSelect` it can disable a single option, which
+ * is how a group whose profile says `canMentionAll=false` refuses
+ * 「@我或 @所有人」 without hiding the other choices (§11.5). A value that is
+ * already stored stays selectable-visible: an illegal or now-unreachable stored
+ * value is never rewritten behind the operator's back.
+ */
+function GroupRangeSelect({
+  label,
+  value,
+  choices,
+  disabled = false,
+  onChange,
+}: {
+  label: string
+  value: string
+  choices: RangeChoice[]
+  disabled?: boolean
+  onChange?: (next: string) => void
+}) {
+  return (
+    <select
+      className="support-rules-select"
+      aria-label={label}
+      value={value}
+      disabled={disabled}
+      onChange={event => onChange?.(event.target.value)}
+    >
+      {choices.map(choice => (
+        <option
+          key={choice.value}
+          value={choice.value}
+          disabled={choice.disabled === true}
+        >
+          {choice.label}
+        </option>
+      ))}
+    </select>
+  )
+}
+
 export default function SupportRulesDrawer({
   accountId,
   configured,
@@ -463,6 +521,12 @@ export default function SupportRulesDrawer({
   const [categoryDraft, setCategoryDraft] = useState('')
   const [categoryGuard, setCategoryGuard] = useState('')
   const [openPromptGroup, setOpenPromptGroup] = useState('')
+  // W4 §11: the read-only group list lives in `SupportGroupPicker`, but the
+  // stage-two profile reads and the "unusable group" verdicts are shared with
+  // the C2 rows, so the drawer owns both maps. They are request results, never
+  // a second copy of settled state: nothing here is persisted.
+  const [groupDetails, setGroupDetails] = useState<GroupReadMap>({})
+  const [groupUnavailable, setGroupUnavailable] = useState<GroupUnavailableMap>({})
 
   const drawerRef = useRef<HTMLElement | null>(null)
   const pendingAsk = useRef<PendingAsk | null>(null)
@@ -473,6 +537,14 @@ export default function SupportRulesDrawer({
   const closeRef = useRef(onClose)
   const requestCloseRef = useRef<() => void>(() => {})
   const overlayOpenRef = useRef(false)
+  // Set to false on unmount so the per-group read loop stops writing state to a
+  // drawer that is gone, and the account's own id is asked once per account.
+  const aliveRef = useRef(true)
+  const ownUsernameRef = useRef<string | null | undefined>(undefined)
+
+  useEffect(() => () => {
+    aliveRef.current = false
+  }, [])
 
   threadRef.current = selectedThreadId
   draftLeadRef.current = draftLead
@@ -493,6 +565,9 @@ export default function SupportRulesDrawer({
     setView('loading')
     setDraft(null)
     let cancelled = false
+    // The account's own id only identifies this account, so an account switch or
+    // a reload asks again instead of reusing the previous answer.
+    ownUsernameRef.current = undefined
     // The first paint stays a skeleton for one frame: reading localStorage can
     // be slow when the quota is nearly full, and the click that opened the
     // drawer should not wait for it.
@@ -876,6 +951,144 @@ export default function SupportRulesDrawer({
     })
   }
 
+  // ---- W4 §11: the read-only group list ------------------------------------
+
+  /**
+   * The account's own WeChat id, asked once per account. It only labels a row's
+   * identity (`ownerId === ownUsername` / `administratorIds`); a missing value
+   * keeps the identity unread rather than guessed.
+   */
+  async function resolveOwnUsername(): Promise<string | null> {
+    if (ownUsernameRef.current !== undefined)
+      return ownUsernameRef.current
+    try {
+      const account = await wechatApi.getAccount(accountId)
+      ownUsernameRef.current = account.ownUsername ?? null
+    }
+    catch {
+      ownUsernameRef.current = null
+    }
+    return ownUsernameRef.current
+  }
+
+  /**
+   * Stage two for the picker and the C2 rows: one `GET /groups/{id}` per group.
+   * `missingFromList` marks rows the picker dropped from a complete, unfiltered
+   * page; a profile that says nothing against membership then counts as the
+   * list-level tombstone, because the page is the catalog and the group is not
+   * in it. An unread or failed profile never marks anything.
+   */
+  async function readGroupIds(groupIds: string[], missingFromList = false): Promise<void> {
+    const targets = groupIds.filter(Boolean)
+    if (!targets.length)
+      return
+    const own = await resolveOwnUsername()
+    for (const groupId of targets) {
+      if (!aliveRef.current)
+        return
+      setGroupDetails(previous => ({ ...previous, [groupId]: { status: 'loading' } }))
+      const state = await readGroupProfile(accountId, groupId, own)
+      if (!aliveRef.current)
+        return
+      setGroupDetails(previous => ({ ...previous, [groupId]: state }))
+      if (state.status !== 'ready')
+        continue
+      const reason = deriveUnavailable(state) ?? (missingFromList ? ('tombstone' as const) : null)
+      setGroupUnavailable(previous => {
+        if (reason)
+          return { ...previous, [groupId]: reason }
+        if (!(groupId in previous))
+          return previous
+        const next = { ...previous }
+        delete next[groupId]
+        return next
+      })
+    }
+  }
+
+  /** Tick a listed group into the drafted C2 list; nothing is sent anywhere. */
+  function addSupportGroup(group: SupportGroupAddition): void {
+    if (!draft || draft.C2.some(row => row.id === group.id))
+      return
+    patchRules({
+      C2: [
+        ...draft.C2,
+        { id: group.id, name: group.name, selected: true, mode: 'follow', prompt: '', range: 'follow' },
+      ],
+    })
+    announce(t('已加入客服群清单，保存后生效。'))
+  }
+
+  /**
+   * Drop C2 rows the operator confirmed removing. The rows themselves wait for
+   * the save like every other rule edit, but the group's `mention-all:{id}`
+   * acknowledgement is retired immediately, exactly as the confirmation states.
+   * Only that key and the C2 rows are touched; no new storage key exists.
+   */
+  function removeSupportGroups(groupIds: string[]): void {
+    if (!draft || !groupIds.length)
+      return
+    const dropping = new Set(groupIds)
+    patchRules({ C2: draft.C2.filter(row => !dropping.has(row.id)) })
+    if (dropping.has(openPromptGroup))
+      setOpenPromptGroup('')
+    const latest = loadSupportRules(accountId)
+    const acknowledged = { ...latest.acknowledged }
+    let retired = false
+    for (const groupId of dropping) {
+      const key = mentionAllAckKey(groupId)
+      if (key in acknowledged) {
+        delete acknowledged[key]
+        retired = true
+      }
+    }
+    if (retired)
+      setStored(saveSupportRules(accountId, { ...latest, acknowledged }))
+    announce(t('已移除这些客服群，提示词覆盖与 @所有人 确认一并清除。'))
+  }
+
+  /** The range option list for one group, with §11.5's permission gate. */
+  function groupRangeChoices(groupId: string): RangeChoice[] {
+    const canMentionAll = groupDetails[groupId]?.canMentionAll
+    return (Object.keys(GROUP_RANGE_TEXT) as SupportGroupRange[]).map(code => {
+      const label = t(GROUP_RANGE_TEXT[code])
+      if (code !== 'mentions_self_or_all' || canMentionAll !== false)
+        return { value: code, label }
+      // Only a read profile that says `false` can forbid the choice.
+      return { value: code, label: `${label}${t('（无权限 · 不可选）')}`, disabled: true }
+    })
+  }
+
+  /** What this group actually answers with, including the §11.5 downgrade. */
+  function groupEffectiveNote(groupId: string, range: SupportGroupRange): string {
+    const reason = groupUnavailable[groupId]
+    if (reason)
+      return t(groupUnavailableLabel(reason))
+    const resolvesToAll = range === 'mentions_self_or_all'
+      || (range === 'follow' && draft?.C3 === 'mentions_self_or_all')
+    if (resolvesToAll && groupDetails[groupId]?.canMentionAll === false)
+      return `${t('仅 @我')} · ${t('无 @所有人 权限 · 实际只响应 @我')}`
+    return range === 'follow'
+      ? `${t('跟随账号默认')} · ${t(GROUP_SCOPE_TEXT[draft?.C3 ?? 'mentions_self'])}`
+      : t(GROUP_RANGE_TEXT[range])
+  }
+
+  /** The inline §11.5 explanation for one row's permission state. */
+  function groupPermissionNote(groupId: string, range: SupportGroupRange): string {
+    const detail = groupDetails[groupId]
+    if (!detail || detail.status === 'loading')
+      return t('群资料未读取：listGroups 不返回 canMentionAll，权限尚未确立。可先选择，能否 @所有人 以逐群读取的群资料为准。')
+    if (detail.status === 'error')
+      return t('群资料读取失败，权限保持未读取，这里不会猜测权限；能否 @所有人 以重新读取后的群资料为准。')
+    if (detail.canMentionAll === false)
+      return range === 'follow' && draft?.C3 === 'mentions_self_or_all'
+        ? t('群资料 canMentionAll=false：这个群跟随的账号范围含 @所有人，但本群没有该权限，实际只响应 @我。')
+        : t('群资料 canMentionAll=false：你在该群不是群主/管理员，@所有人 选项已禁用；需要时请让群主提升权限后重新读取群资料。')
+    if (detail.canMentionAll === null)
+      return t('canMentionAll=null：群资料未记录该权限（旧服务端省略字段），可选但微信侧可能拒绝，发送失败会转人工。')
+    return t('群资料 canMentionAll=true：可以 @所有人。')
+  }
+
   /**
    * C7 per-group range. Only a change that adds @everyone needs the risk gate,
    * and it shares the account-level `mention-all` kind with its own
@@ -890,6 +1103,16 @@ export default function SupportRulesDrawer({
     const group = draft.C2.find(item => item.id === groupId)
     if (!group || group.range === range)
       return
+    // A read profile that forbids @everyone keeps the stored value untouched and
+    // explains itself instead of silently rewriting the operator's choice.
+    if (range === 'mentions_self_or_all' && groupDetails[groupId]?.canMentionAll === false) {
+      announce(t('该群 canMentionAll=false，无法选择 @我或 @所有人。'))
+      return
+    }
+    if (groupUnavailable[groupId]) {
+      announce(t('这个群当前不可用，选择响应范围不会让它自动回复。'))
+      return
+    }
     if (range !== 'mentions_self_or_all' || acknowledged('mention-all', mentionAllAckKey(groupId))) {
       changeGroupRow(groupId, { range })
       return
@@ -1645,8 +1868,17 @@ export default function SupportRulesDrawer({
             code="C2"
             item="C2"
             label={t('客服群清单')}
-            hint={t('每群可单独设置 @ 响应范围：跟随账号默认、仅 @我，或 @我或 @所有人。')}
+            hint={t('每群可单独设置 @ 响应范围：跟随账号默认、仅 @我，或 @我或 @所有人。客服群从下面的只读清单里添加，这里不会建群、不会加人，也不会发消息。')}
           >
+            <SupportGroupPicker
+              accountId={accountId}
+              savedRows={draft.C2.map(group => ({ id: group.id, name: group.name }))}
+              details={groupDetails}
+              unavailable={groupUnavailable}
+              onReadProfiles={(groupIds, missingFromList) => void readGroupIds(groupIds, missingFromList)}
+              onAddGroup={addSupportGroup}
+              onRemoveRows={removeSupportGroups}
+            />
             {draft.C2.length
               ? draft.C2.map(group => (
                   <div className="support-rules-group" key={group.id} data-group-row={group.id}>
@@ -1654,34 +1886,77 @@ export default function SupportRulesDrawer({
                       <CheckBox
                         label={group.name || group.id}
                         checked={group.selected}
+                        disabled={Boolean(groupUnavailable[group.id])}
                         onChange={next => changeGroupRow(group.id, { selected: next })}
                       />
                       <ChoiceSelect
                         label={`${group.name || group.id} ${t('自动回复覆盖')}`}
                         value={group.mode}
                         choices={choicesFromTexts(GROUP_MODE_TEXT, t)}
+                        disabled={Boolean(groupUnavailable[group.id])}
                         onChange={value => changeGroupRow(group.id, { mode: value as SupportThreadOverride })}
                       />
-                      <ChoiceSelect
+                      <GroupRangeSelect
                         label={`${group.name || group.id} ${t('本群响应范围')}`}
                         value={group.range}
-                        choices={choicesFromTexts(GROUP_RANGE_TEXT, t)}
+                        choices={groupRangeChoices(group.id)}
+                        disabled={Boolean(groupUnavailable[group.id])}
                         onChange={value => changeGroupRange(group.id, value)}
                       />
+                      <button
+                        type="button"
+                        className="support-rules-quiet"
+                        data-group-read={group.id}
+                        disabled={groupDetails[group.id]?.status === 'loading'}
+                        onClick={() => void readGroupIds([group.id])}
+                      >
+                        {groupDetails[group.id]?.status === 'ready' ? t('重新读取群资料') : t('读取群资料')}
+                      </button>
                     </div>
                     <p className="support-rules-muted">
                       {group.selected
                         ? t('已选入客服群清单，规则对这个群生效。')
                         : t('未选入客服群清单，这个群不会自动回复。')}
                     </p>
+                    {/* §11.5: the permission evidence for this row, three states. */}
+                    <p className="support-rules-muted" data-group-permission={group.id}>
+                      {t(groupPermissionNote(group.id, group.range))}
+                    </p>
+                    {/* §11.3: what identifies this group once the profile is read. */}
+                    <p className="support-rules-muted" data-group-tail={group.id}>
+                      {`${t('ID 尾号')} ${groupIdSuffix(group.id)}`}
+                      {' · '}
+                      {groupOwnerSuffix(groupDetails[group.id]?.ownerId)
+                        ? `${t('群主编号')} ${groupOwnerSuffix(groupDetails[group.id]?.ownerId)}`
+                        : t('群主编号未知')}
+                      {' · '}
+                      {t(groupIdentityText(groupDetails[group.id]))}
+                    </p>
                     {/* Display only: which range this group answers with once the
-                        account default and the override are resolved. */}
+                        account default and the override are resolved, and the
+                        §11.4 / §11.5 notes that change the effective answer. */}
                     <p className="support-rules-muted">
                       {t('这个群当前生效：')}
-                      {group.range === 'follow'
-                        ? `${t('跟随账号默认')} · ${t(GROUP_SCOPE_TEXT[draft.C3])}`
-                        : t(GROUP_RANGE_TEXT[group.range])}
+                      {groupEffectiveNote(group.id, group.range)}
                     </p>
+                    {groupUnavailable[group.id] && (
+                      <p className="support-rules-error-text" data-group-unavailable={group.id}>
+                        {groupUnavailable[group.id] === 'left'
+                          ? t('已退群 isInGroup=false：这个群不再自动回复，可以先重新读取群资料确认。')
+                          : t('群已删除（墓碑）：这个群不再自动回复，删除该行需要二次确认。')}
+                      </p>
+                    )}
+                    {group.range === 'mentions_self_or_all'
+                      && groupDetails[group.id]?.canMentionAll === false && (
+                      <p className="support-rules-error-text" data-group-downgraded={group.id}>
+                        {t('历史存值保留了 @我或 @所有人，但群资料 canMentionAll=false，这里不会改写你的配置，实际只响应 @我。')}
+                      </p>
+                    )}
+                    {groupDetails[group.id]?.status === 'error' && (
+                      <p className="support-rules-error-text" role="alert">
+                        {`${t('群资料读取失败')}：${groupDetails[group.id]?.error ?? ''}`}
+                      </p>
+                    )}
                   </div>
                 ))
               : (
