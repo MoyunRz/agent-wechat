@@ -139,10 +139,17 @@ export function isQuietHours(now: number, window: { enabled: boolean, start: str
   return isInTimeRange(now, window)
 }
 
-/** A8: when enabled, auto-reply is allowed only inside this window. */
-export function isWithinWorkHours(now: number, window: { enabled: boolean, start: string, end: string }): boolean {
+/**
+ * A8: whether an automatic send is allowed by the work-hours setting. `true`
+ * means allowed. A disabled window places no time restriction, so every hour
+ * passes; when enabled, only times inside the `[start, end)` window pass, and a
+ * degenerate `start === end` window covers nothing, so it blocks. Call it as a
+ * permission gate:
+ * `if (!allowsAutoSendByWorkHours(now, rules.A8)) return 'outside_work_hours'`.
+ */
+export function allowsAutoSendByWorkHours(now: number, window: { enabled: boolean, start: string, end: string }): boolean {
   if (!window.enabled)
-    return false
+    return true
   return isInTimeRange(now, window)
 }
 

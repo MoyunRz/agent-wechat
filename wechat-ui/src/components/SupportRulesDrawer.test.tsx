@@ -86,6 +86,30 @@ function getDialog(title: string): HTMLElement {
   return dialog
 }
 
+/**
+ * Takes over animation frames so a test controls exactly when the drawer's
+ * deferred local read runs: `requestAnimationFrame` queues the callback and
+ * `flush` executes the queued ones once, inside the caller's `act`.
+ */
+function holdAnimationFrames(): { flush: () => void } {
+  const pending: FrameRequestCallback[] = []
+  vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+    pending.push(callback)
+    return pending.length
+  })
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+    if (id > 0)
+      pending[id - 1] = () => {}
+  })
+  return {
+    flush() {
+      const callbacks = pending.splice(0)
+      for (const callback of callbacks)
+        callback(0)
+    },
+  }
+}
+
 describe('SupportRulesDrawer', () => {
   let root: Root | null = null
   let container: HTMLDivElement
@@ -200,8 +224,14 @@ describe('SupportRulesDrawer', () => {
   })
 
   it('shows a loading skeleton before the deferred local read completes', async () => {
+    const frames = holdAnimationFrames()
     await mount({ wait: false })
     expect(document.querySelector('.support-rules-skeleton')).toBeTruthy()
+    await act(async () => {
+      frames.flush()
+    })
+    expect(document.querySelector('.support-rules-skeleton')).toBeNull()
+    expect(document.querySelectorAll('[data-item]')).toHaveLength(34)
   })
 
   it('keeps save disabled until a rule changes, then persists A2 and A10', async () => {

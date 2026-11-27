@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   FIXED_REPLY_DELAY_MS,
   SILENT_REPLY_CAP_MS,
+  allowsAutoSendByWorkHours,
   checkFrequency,
   countWithinWindow,
   hitHumanKeyword,
@@ -9,7 +10,6 @@ import {
   isInTimeRange,
   isHumanPauseActive,
   isQuietHours,
-  isWithinWorkHours,
   nextAutoReplyDueAt,
   type SupportFrequencyLimits,
 } from './support-risk'
@@ -214,18 +214,40 @@ describe('W1 quiet hours', () => {
 
 describe('W1 work hours', () => {
   const work = { enabled: true, start: '09:00', end: '18:00' }
+  /** The A8 default from `support-rules.ts`: the window is off. */
+  const a8Default = { enabled: false, start: '09:00', end: '18:00' }
 
   it('covers 09:00–18:00 only', () => {
-    expect(isWithinWorkHours(at(8, 59), work)).toBe(false)
-    expect(isWithinWorkHours(at(9, 0), work)).toBe(true)
-    expect(isWithinWorkHours(at(12, 0), work)).toBe(true)
-    expect(isWithinWorkHours(at(17, 59), work)).toBe(true)
-    expect(isWithinWorkHours(at(18, 0), work)).toBe(false)
+    expect(allowsAutoSendByWorkHours(at(8, 59), work)).toBe(false)
+    expect(allowsAutoSendByWorkHours(at(9, 0), work)).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(12, 0), work)).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(17, 59), work)).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(18, 0), work)).toBe(false)
   })
 
-  it('is inactive when disabled or degenerate', () => {
-    expect(isWithinWorkHours(at(12, 0), { ...work, enabled: false })).toBe(false)
-    expect(isWithinWorkHours(at(9, 0), { enabled: true, start: '09:00', end: '09:00' })).toBe(false)
+  it('allows every hour while the window is disabled', () => {
+    expect(allowsAutoSendByWorkHours(at(12, 0), { ...work, enabled: false })).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(0, 0), a8Default)).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(13, 0), a8Default)).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(23, 30), a8Default)).toBe(true)
+  })
+
+  it('blocks the hours outside an enabled window', () => {
+    expect(allowsAutoSendByWorkHours(at(8, 59), work)).toBe(false)
+    expect(allowsAutoSendByWorkHours(at(18, 0), work)).toBe(false)
+    expect(allowsAutoSendByWorkHours(at(0, 0), work)).toBe(false)
+    expect(allowsAutoSendByWorkHours(at(23, 30), work)).toBe(false)
+  })
+
+  it('allows the hours inside an enabled window', () => {
+    expect(allowsAutoSendByWorkHours(at(9, 0), work)).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(12, 0), work)).toBe(true)
+    expect(allowsAutoSendByWorkHours(at(17, 59), work)).toBe(true)
+  })
+
+  it('allows nothing for a degenerate enabled window', () => {
+    expect(allowsAutoSendByWorkHours(at(9, 0), { enabled: true, start: '09:00', end: '09:00' })).toBe(false)
+    expect(allowsAutoSendByWorkHours(at(12, 0), { enabled: true, start: '12:00', end: '12:00' })).toBe(false)
   })
 })
 
