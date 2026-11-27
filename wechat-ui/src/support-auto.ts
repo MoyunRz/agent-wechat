@@ -391,12 +391,43 @@ async function pollSend(accountId: string, sendId: string): Promise<SendIntent |
   return latest
 }
 
-function frequencyLimits(doc: ReturnType<typeof getSupportRulesSnapshot>): SupportFrequencyLimits {
+/**
+ * Limits the direct reply pipeline may carry: the two group ceilings are
+ * literal `null`, so no call site can hand the single-chat path a group limit
+ * without failing to compile. `null` is assignable to `number | null`, which is
+ * why `checkFrequency` needs neither a signature change nor a cast — tsc is the
+ * gate (contract C9.4-1).
+ */
+export type DirectFrequencyLimits = {
+  perThreadHour: number | null
+  perCustomerDay: number | null
+  perGroupHour: null
+  accountGroupHour: null
+}
+
+/** A10/A11 only; the group layers stay structurally unreachable for direct chats. */
+export function directFrequencyLimits(doc: ReturnType<typeof getSupportRulesSnapshot>): DirectFrequencyLimits {
   return {
     perThreadHour: doc.rules.A10,
     perCustomerDay: doc.rules.A11,
     perGroupHour: null,
     accountGroupHour: null,
+  }
+}
+
+/**
+ * C8/C9 for the group module — the only consumer allowed to read them is the
+ * implementation registered through `registerSupportGroupAuto`. A group send's
+ * `threadId` IS the `@chatroom` id, so carrying A10 here would make the thread
+ * and group layers meter the same bucket twice: the group path takes only the
+ * two group ceilings.
+ */
+export function groupFrequencyLimits(doc: ReturnType<typeof getSupportRulesSnapshot>): SupportFrequencyLimits {
+  return {
+    perThreadHour: null,
+    perCustomerDay: null,
+    perGroupHour: doc.rules.C8,
+    accountGroupHour: doc.rules.C9,
   }
 }
 
@@ -539,7 +570,7 @@ async function runDue(active: AutoInstance, threadId: string, dueAt: number): Pr
     const scopes = sentScopes(active.accountId, { threadId, customerWxid: threadId })
     const frequency = checkFrequency({
       now: gateNow,
-      limits: frequencyLimits(doc),
+      limits: directFrequencyLimits(doc),
       threadSentAt: scopes.threadSentAt,
       customerSentAt: scopes.customerSentAt,
       groupSentAt: scopes.groupSentAt,
@@ -660,7 +691,7 @@ async function runDue(active: AutoInstance, threadId: string, dueAt: number): Pr
     const latestScopes = sentScopes(active.accountId, { threadId, customerWxid: threadId })
     const latestFrequency = checkFrequency({
       now: sendNow,
-      limits: frequencyLimits(doc),
+      limits: directFrequencyLimits(doc),
       threadSentAt: latestScopes.threadSentAt,
       customerSentAt: latestScopes.customerSentAt,
       groupSentAt: latestScopes.groupSentAt,
