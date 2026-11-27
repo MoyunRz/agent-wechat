@@ -610,6 +610,30 @@ describe('C1 AI gate and terminal auto-send path', () => {
     expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBeNull()
   })
 
+  it('routes an upstream 502 through the configured A5 handoff', async () => {
+    const doc = defaultSupportRulesDocument()
+    doc.masterEnabled = true
+    doc.rules.A1 = true
+    doc.rules.A2 = 'immediate'
+    doc.rules.A5 = 'human'
+    saveSupportRules(ACCOUNT, doc)
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+    vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [message('msg-1')] } as never)
+    const generate = vi.spyOn(wechatApi, 'aiChatCompletions').mockRejectedValue(new WechatApiError('bad_gateway', 502))
+    const send = vi.spyOn(wechatApi, 'sendText')
+
+    incoming({ messageId: 'msg-1', at: NOW })
+    wakeSupportAuto()
+    await flushPromises()
+
+    expect(generate).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    expect(getSupportSnapshot(ACCOUNT).threads[THREAD].mode).toBe('human')
+    expect(loadAutoRecords(ACCOUNT)).toContainEqual(expect.objectContaining({ reason: 'generation_failed', result: 'failed' }))
+    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBeNull()
+  })
+
   it('paces repeated sends by 30 seconds without losing the new message anchor', async () => {
     save(ACCOUNT, { A1: true, A2: 'immediate', masterEnabled: true })
     markThread(ACCOUNT)

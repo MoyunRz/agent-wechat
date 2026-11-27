@@ -42,6 +42,49 @@ afterEach(() => {
 })
 
 describe('automatic send ledger', () => {
+  it('stores one accepted send under the literal ledger key and no display record key', () => {
+    recordSend({ accountId: ACCOUNT, threadId: 'thread-a' })
+
+    expect(sentLedgerStorageKey(ACCOUNT)).toBe(`wx-support-sent-${ACCOUNT}`)
+    const raw = window.localStorage.getItem(`wx-support-sent-${ACCOUNT}`)
+    expect(raw).not.toBeNull()
+    expect(JSON.parse(raw ?? '{}').version).toBe(1)
+
+    const keys: string[] = []
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index)
+      if (key !== null)
+        keys.push(key)
+    }
+    expect(keys.filter(key => key.startsWith('wx-support-records-'))).toEqual([])
+  })
+
+  it('keeps each account on its own ledger without migrating or cross-reading', () => {
+    const OTHER = 'storage-test-other'
+    recordSend({ accountId: ACCOUNT, threadId: '@chatroom-a', groupId: '@chatroom-a', at: NOW })
+    const accountRaw = window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))
+
+    const accountsOwn = sentScopes(ACCOUNT, { threadId: '@chatroom-a', groupId: '@chatroom-a' })
+    expect(accountsOwn.threadSentAt).toHaveLength(1)
+    expect(accountsOwn.accountSentAt).toHaveLength(1)
+
+    // Reading an account with no ledger adopts nothing and creates no key.
+    expect(window.localStorage.getItem(sentLedgerStorageKey(OTHER))).toBeNull()
+    expect(sentScopes(OTHER, { threadId: '@chatroom-a', groupId: '@chatroom-a' }).accountSentAt).toHaveLength(0)
+    expect(window.localStorage.getItem(sentLedgerStorageKey(OTHER))).toBeNull()
+    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBe(accountRaw)
+
+    // A later send on the other account lands only in that account's document.
+    recordSend({ accountId: OTHER, threadId: '@chatroom-b', groupId: '@chatroom-b', at: NOW + 1_000 })
+    expect(loadSentLedger(ACCOUNT).threads['@chatroom-b']).toBeUndefined()
+    expect(loadSentLedger(OTHER).threads['@chatroom-a']).toBeUndefined()
+    expect(sentScopes(ACCOUNT, { threadId: '@chatroom-b', groupId: '@chatroom-b' }).threadSentAt).toHaveLength(0)
+    expect(sentScopes(OTHER, { threadId: '@chatroom-a', groupId: '@chatroom-a' }).threadSentAt).toHaveLength(0)
+    expect(sentScopes(ACCOUNT, { threadId: '@chatroom-a', groupId: '@chatroom-a' }).accountSentAt).toEqual([NOW])
+    expect(sentScopes(OTHER, { threadId: '@chatroom-b', groupId: '@chatroom-b' }).accountSentAt).toEqual([NOW + 1_000])
+    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBe(accountRaw)
+  })
+
   it('records one accepted time in every matching scope', () => {
     recordSend({ accountId: ACCOUNT, threadId: 'thread-a', customerWxid: 'customer-a', groupId: 'group-a' })
 
