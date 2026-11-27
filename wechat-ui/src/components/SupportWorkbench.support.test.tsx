@@ -5,9 +5,10 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { emitAiConfigChanged } from '../ai-config-events'
 import { wechatApi, type AiConfig } from '../api'
 import { initialState, store } from '../store/state'
-import { emitSupportMessage, loadSupport, updateSupportThread } from '../support'
+import { emitSupportMessage, loadSupport, supportStorageKey, updateSupportThread } from '../support'
 import en from '../i18n/dict/en/index'
 import zh from '../i18n/dict/zh/index'
 import { installDictionaries, setLocale } from '../i18n'
@@ -56,6 +57,12 @@ function buttonByText(container: HTMLElement, text: string): HTMLButtonElement |
     .find(button => (button.textContent ?? '').includes(text)) as HTMLButtonElement | undefined
 }
 
+function setTextareaValue(element: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+  setter?.call(element, value)
+  element.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
 describe('SupportWorkbench AI gating', () => {
   let root: Root | null = null
   let container: HTMLDivElement
@@ -63,7 +70,7 @@ describe('SupportWorkbench AI gating', () => {
   beforeEach(() => {
     window.localStorage.clear()
     store.setState(() => ({
-      session: { ...initialState.session },
+      session: { ...initialState.session, account },
       threads: { ...initialState.threads, items: [thread], isNarrow: false },
       messages: { ...initialState.messages, mediaByMessage: {}, attachments: [], searchResults: [] },
       ui: { ...initialState.ui, toasts: [] },
@@ -272,5 +279,98 @@ describe('SupportWorkbench AI gating', () => {
 
     expect(container.querySelector('[role="dialog"]')).toBeNull()
     expect(document.activeElement).toBe(configButton)
+  })
+
+  it('deep-links the unconfigured banner to AI settings', async () => {
+    await mount()
+
+    const setup = buttonByText(container, '去配置')
+    if (!setup)
+      throw new Error('setup button did not render')
+
+    await act(async () => {
+      setup.click()
+    })
+
+    expect(store.getState().ui.settingsOpen).toBe(true)
+    expect(store.getState().ui.settingsCategory).toBe('ai')
+    // The banner opens the settings modal, not the prompt drawer.
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('edits only the local prompt in the drawer and links to AI settings', async () => {
+    const saveConfig = vi.spyOn(wechatApi, 'saveAiConfig')
+    await mount()
+    const configButton = container.querySelector<HTMLButtonElement>('.support-config-button')
+    if (!configButton)
+      throw new Error('config button did not render')
+
+    await act(async () => {
+      configButton.click()
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')
+    if (!dialog)
+      throw new Error('prompt drawer did not render')
+    expect(dialog.textContent).toContain('客服提示词')
+    expect(dialog.textContent).toContain('提示词只存在本机这个浏览器。')
+    // Provider fields and the old save action are gone; only the prompt is editable.
+    expect(dialog.querySelector('input')).toBeNull()
+    expect(dialog.textContent).not.toContain('服务地址')
+    expect(dialog.textContent).not.toContain('API Key')
+    expect(dialog.textContent).not.toContain('模型')
+    expect(dialog.textContent).not.toContain('拉取')
+    expect(dialog.textContent).not.toContain('保存配置')
+
+    const textarea = dialog.querySelector<HTMLTextAreaElement>('textarea')
+    if (!textarea)
+      throw new Error('prompt field did not render')
+    await act(async () => {
+      setTextareaValue(textarea, '新的客服提示词')
+    })
+
+    // Typing writes the local support store immediately, never the daemon.
+    expect(saveConfig).not.toHaveBeenCalled()
+    expect(loadSupport(ACCOUNT).defaultPrompt).toBe('新的客服提示词')
+    expect(window.localStorage.getItem(supportStorageKey(ACCOUNT))).toContain('新的客服提示词')
+
+    const aiSettings = buttonByText(dialog, '去 AI 设置')
+    if (!aiSettings)
+      throw new Error('AI settings link did not render')
+    await act(async () => {
+      aiSettings.click()
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(store.getState().ui.settingsOpen).toBe(true)
+    expect(store.getState().ui.settingsCategory).toBe('ai')
+    // Closing the drawer returns focus before the settings modal takes over.
+    expect(document.activeElement).toBe(configButton)
+  })
+
+  it('reloads this account configuration when another panel saves it', async () => {
+    await mount()
+
+    vi.mocked(wechatApi.getAiConfig).mockClear()
+    await act(async () => {
+      emitAiConfigChanged(ACCOUNT)
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(wechatApi.getAiConfig).toHaveBeenCalledWith(ACCOUNT)
+
+    vi.mocked(wechatApi.getAiConfig).mockClear()
+    await act(async () => {
+      emitAiConfigChanged('other-account')
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(wechatApi.getAiConfig).not.toHaveBeenCalled()
   })
 })

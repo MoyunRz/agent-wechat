@@ -5,6 +5,7 @@
 // The state machine itself lives in ../support so this file only drives it.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { subscribeAiConfigChanged } from '../ai-config-events'
 import { wechatApi, WechatApiError, type AiConfig } from '../api'
 import { sendFailureMessage } from '../errors'
 import {
@@ -17,7 +18,7 @@ import {
 } from '../format'
 import { useT } from '../i18n/useT'
 import { sendRestriction } from '../send-restrictions'
-import { applySendRestrictions, selectSendDenied, setRailView } from '../store/actions'
+import { applySendRestrictions, openAiSettings, selectSendDenied, setRailView } from '../store/actions'
 import { useStore } from '../store/hooks'
 import {
   DEFAULT_SUPPORT_PROMPT,
@@ -205,7 +206,6 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
 
   const [aiConfig, setAiConfig] = useState<AiConfig | null>(null)
   const [configStatus, setConfigStatus] = useState<'loading' | 'ready' | 'error'>('loading')
-  const [configError, setConfigError] = useState('')
 
   const [chatMessages, setChatMessages] = useState<Message[]>([])
   const [chatLoading, setChatLoading] = useState(false)
@@ -297,7 +297,6 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
     const request = configRequestRef.current + 1
     configRequestRef.current = request
     setConfigStatus('loading')
-    setConfigError('')
     try {
       const next = await wechatApi.getAiConfig(account.id)
       if (configRequestRef.current !== request)
@@ -305,12 +304,11 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
       setAiConfig(next)
       setConfigStatus('ready')
     }
-    catch (error) {
+    catch {
       if (configRequestRef.current !== request)
         return
       // A failed read must not block the queue or the conversation.
       setAiConfig(null)
-      setConfigError((error as Error).message || String(error))
       setConfigStatus('error')
     }
   }, [account.id])
@@ -318,6 +316,14 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
   useEffect(() => {
     void loadAiConfig()
   }, [loadAiConfig])
+
+  // A save in the AI settings modal changes the model the next draft uses and
+  // whether the unconfigured banner still applies. Other accounts' writes are
+  // ignored; remounting already reads the configuration again.
+  useEffect(() => subscribeAiConfigChanged((accountId) => {
+    if (accountId === account.id)
+      void loadAiConfig()
+  }), [account.id, loadAiConfig])
 
   useEffect(() => {
     setSelectedId(null)
@@ -912,12 +918,12 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
             ref={configTriggerRef}
             type="button"
             className="support-config-button"
-            title={t('客服配置')}
+            title={t('客服提示词')}
             aria-expanded={configOpen}
             onClick={() => setConfigOpen(true)}
           >
             <Icon name="settings" size={16} />
-            <span>{t('配置')}</span>
+            <span>{t('提示词')}</span>
           </button>
         </div>
       </header>
@@ -944,7 +950,7 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
               <div className="support-banner warning" role="status">
                 <Icon name="alert" size={14} />
                 <span>{t('未配置 AI 服务')}</span>
-                <button type="button" className="support-link-button" onClick={() => setConfigOpen(true)}>
+                <button type="button" className="support-link-button" onClick={() => openAiSettings()}>
                   {t('去配置')}
                 </button>
               </div>
@@ -1300,13 +1306,12 @@ export default function SupportWorkbench({ account }: SupportWorkbenchProps) {
       {configOpen && (
         <SupportConfigDrawer
           accountId={account.id}
-          config={aiConfig}
           defaultPrompt={support.defaultPrompt}
-          loadError={configStatus === 'error' ? configError : ''}
-          loading={configStatus === 'loading'}
           onClose={closeConfig}
-          onReload={loadAiConfig}
-          onSaved={loadAiConfig}
+          onOpenAiSettings={() => {
+            closeConfig()
+            openAiSettings()
+          }}
         />
       )}
 
