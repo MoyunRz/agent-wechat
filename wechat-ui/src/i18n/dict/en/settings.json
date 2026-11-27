@@ -77,5 +77,9 @@
   "警告提示": "Warning",
   "清理 {label}之前的媒体缓存？只删除加速缓存文件，不影响聊天记录和收到的消息。": "Clear media cache older than {label}? Only cached files are removed; chats and received messages are not affected.",
   "取消": "Cancel",
-  "清理": "Clear"
+  "清理": "Clear",
+  "当前微信账号的模型供应商": "Model provider for the current WeChat account",
+  "只写入当前微信账号「{name}」": "Saved only to the current WeChat account \"{name}\"",
+  "AI 对话和 AI 客服共用这个模型，也共用思考程度。": "AI Chat and AI Support share this model and this reasoning effort.",
+  "已切换微信账号，未保存的修改已丢弃。": "Switched WeChat account; unsaved changes were discarded."
 }

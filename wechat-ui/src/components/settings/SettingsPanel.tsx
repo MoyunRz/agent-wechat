@@ -3,10 +3,13 @@
 // panel stays mounted while the AppRail is on screen so the lazily loaded cache
 // settings survive closing and reopening it.
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useT } from '../../i18n/useT'
+import { clearSettingsCategory } from '../../store/actions'
+import { useStore } from '../../store/hooks'
 import Icon, { type IconName } from '../Icon'
 import AccountConnectionSettings from './AccountConnectionSettings'
+import AiSettings from './AiSettings'
 import AppearanceSettings from './AppearanceSettings'
 import BubbleSettings from './BubbleSettings'
 import CacheSettings, { PurgeConfirmDialog } from './CacheSettings'
@@ -15,7 +18,7 @@ import { useCacheSettings } from './useCacheSettings'
 import { phaseAttribute, usePresence } from './usePresence'
 import '../../styles/components/settings.css'
 
-export type SettingsCategory = 'account' | 'appearance' | 'bubble' | 'notify' | 'cache'
+export type SettingsCategory = 'account' | 'appearance' | 'bubble' | 'notify' | 'cache' | 'ai'
 
 type SettingsCategoryEntry = {
   key: SettingsCategory
@@ -30,6 +33,7 @@ const SETTINGS_CATEGORIES: ReadonlyArray<SettingsCategoryEntry> = [
   { key: 'bubble', label: '气泡样式', icon: 'message', hint: '气泡颜色与字号' },
   { key: 'notify', label: '消息通知', icon: 'clock', hint: '新消息提示卡片与时长' },
   { key: 'cache', label: '媒体与缓存', icon: 'image', hint: '主动缓存与清理' },
+  { key: 'ai', label: 'AI 设置', icon: 'gpt', hint: '当前微信账号的模型供应商' },
 ]
 
 /** Durations of the Vue <Transition> wrappers: fade 0.16s, popover 0.18s. */
@@ -44,10 +48,19 @@ export type SettingsPanelProps = {
 export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
   const t = useT()
   const [activeCategory, setActiveCategory] = useState<SettingsCategory | null>(null)
+  const settingsCategory = useStore(state => state.ui.settingsCategory)
+  const aiRowRef = useRef<HTMLButtonElement | null>(null)
 
   const popover = usePresence(open, POPOVER_MS)
   const modal = usePresence(activeCategory !== null, FADE_MS)
   const cache = useCacheSettings(open)
+
+  // A deep link (for example "go to AI settings" from the support banner)
+  // opens the matching category without a click on the directory row.
+  useEffect(() => {
+    if (settingsCategory === 'ai')
+      setActiveCategory('ai')
+  }, [settingsCategory])
 
   // The leaving modal keeps rendering the category that was open, so its
   // content stays visible until the fade finishes.
@@ -58,7 +71,13 @@ export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
   const shownMeta = SETTINGS_CATEGORIES.find(category => category.key === shownCategory) ?? null
 
   function closeCategory(): void {
+    const closingAi = activeCategory === 'ai'
     setActiveCategory(null)
+    // Closing the AI modal keeps the directory open so the reader can see
+    // where the setting lives; move focus back to its directory row.
+    clearSettingsCategory()
+    if (closingAi)
+      window.requestAnimationFrame(() => aiRowRef.current?.focus())
   }
 
   function categoryBody(category: SettingsCategory | null) {
@@ -73,6 +92,8 @@ export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
         return <AccountConnectionSettings />
       case 'cache':
         return <CacheSettings state={cache} />
+      case 'ai':
+        return <AiSettings onClose={closeCategory} />
       default:
         return null
     }
@@ -97,9 +118,16 @@ export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
             {SETTINGS_CATEGORIES.map(category => (
               <button
                 key={category.key}
+                ref={category.key === 'ai' ? aiRowRef : undefined}
                 type="button"
                 className="directory-row"
-                onClick={() => setActiveCategory(category.key)}
+                onClick={() => {
+                  setActiveCategory(category.key)
+                  // Choosing another category drops the deep-link request so
+                  // the store cannot reopen the AI modal behind it.
+                  if (category.key !== 'ai')
+                    clearSettingsCategory()
+                }}
               >
                 <span className="directory-icon">
                   <Icon name={category.icon} size={15} />

@@ -20,6 +20,9 @@ const SOURCE_FILES = [
   '../components/SupportConfirmDialog.tsx',
   '../support.ts',
   '../components/AppRail.tsx',
+  '../components/settings/AiSettings.tsx',
+  '../components/AiChatPanel.tsx',
+  '../components/settings/SettingsPanel.tsx',
 ]
 
 const STRING_LITERAL = /(['"])(?:\\.|(?!\1)[^\\\n])*\1/g

@@ -169,6 +169,7 @@ describe('state slices', () => {
       toasts: [],
       contactEditorId: null,
       settingsOpen: false,
+      settingsCategory: null,
     })
   })
 

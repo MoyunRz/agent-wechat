@@ -93,5 +93,8 @@
   "留空则使用内置提示词": "Leave empty to use the built-in prompt",
   "所有客服会话共用；会话可在草稿区单独覆盖。": "Shared by all support chats; each chat can override it in the draft panel.",
   "保存配置": "Save settings",
+  "客服提示词": "Support prompt",
+  "提示词": "Prompt",
+  "提示词只存在本机这个浏览器。": "Prompts are stored only in this browser on this device.",
   "你是一名耐心、专业的微信客服助手。请根据对话历史，用简洁、礼貌的中文回答客户的问题；不确定的信息不要编造，必要时说明会转交人工处理。只输出要发送给客户的回复正文。": "You are a patient, professional WeChat customer support assistant. Answer the customer's questions in clear, courteous Chinese based on the conversation history. Do not invent uncertain information; say that the case will be handed to a human when needed. Output only the reply text to send to the customer."
 }

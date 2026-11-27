@@ -63,5 +63,14 @@
   "默认（不发送）": "Default (do not send)",
   "（已停止）": "(stopped)",
   "（已配置，留空保持不变）": "(configured; leave blank to keep)",
-  "输入消息…": "Type a message…"
+  "输入消息…": "Type a message…",
+  "去 AI 设置": "Go to AI settings",
+  "发送前请先配置 OpenAI 兼容的服务地址、API Key 与模型。": "Before sending, configure an OpenAI-compatible service URL, API key and model first.",
+  "请先到左下角 设置 → AI 设置，配置服务地址、API Key 和模型。": "Open Settings (bottom left) → AI settings to configure the service URL, API key and model first.",
+  "AI 配置读取失败。": "Could not load the AI configuration.",
+  "拉取前已按当前表单保存一次（地址、Key、当前模型、思考程度与当时的列表）。拉取结果只进表单，再点「保存」才把新列表写入。": "Fetching first saved the current form once (service URL, key, current model, reasoning effort and the list at that moment). The fetched result only fills the form; choose Save to write the new list.",
+  "拉取前已按当前表单保存一次；拉取到的新列表尚未保存，再点「保存」才写入。": "Fetching first saved the current form once. The fetched list is not saved yet; choose Save to write it.",
+  "拉取前那次保存已生效；表单列表仍未保存。": "That earlier save is in effect; the list in this form is still unsaved.",
+  "（不在列表）": " (not in list)",
+  "（列表为空）": "(list is empty)"
 }

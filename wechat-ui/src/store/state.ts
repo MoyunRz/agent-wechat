@@ -114,6 +114,8 @@ export interface UiState {
   contactEditorId: string | null
   /** Settings popover; kept in the store so a route can open it. */
   settingsOpen: boolean
+  /** Deep-link request: open this settings category modal directly; null = directory only. */
+  settingsCategory: 'ai' | null
 }
 
 export interface AppState {
@@ -201,6 +203,7 @@ export const initialState: AppState = {
     toasts: [],
     contactEditorId: null,
     settingsOpen: false,
+    settingsCategory: null,
   },
 }
 

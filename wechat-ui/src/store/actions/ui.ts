@@ -406,9 +406,24 @@ export function clearToastTimers(): void {
   toastDelayTimers.clear()
 }
 
-/** Opens or closes the settings popover. */
+/** Opens or closes the settings popover. Closing also clears any deep link. */
 export function setSettingsOpen(settingsOpen: boolean): void {
-  setUi({ settingsOpen })
+  setUi(settingsOpen ? { settingsOpen } : { settingsOpen, settingsCategory: null })
+}
+
+/** Deep link: open the settings directory with the AI modal already showing. */
+export function openAiSettings(): void {
+  // Without an account there is no configuration to edit, so do not open a
+  // half-empty form.
+  if (!getState().session.account)
+    return
+  setUi({ settingsOpen: true, settingsCategory: 'ai' })
+}
+
+/** Clears the deep-link request (modal closed or another category chosen). */
+export function clearSettingsCategory(): void {
+  if (getState().ui.settingsCategory !== null)
+    setUi({ settingsCategory: null })
 }
 
 /** Opens or closes the contact search dialog. */

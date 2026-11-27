@@ -335,6 +335,10 @@ export { scheduleIncomingToast } from './ui'
 export { setContactDialogOpen } from './ui'
 /** Opens or closes the settings popover. */
 export { setSettingsOpen } from './ui'
+/** Opens the settings directory with the AI category modal already showing. */
+export { openAiSettings } from './ui'
+/** Clears the deep-link settings category, if set. */
+export { clearSettingsCategory } from './ui'
 /** Clears every toast timer. */
 export { clearToastTimers } from './ui'
 /** Maximum number of toast cards stacked at once. */
