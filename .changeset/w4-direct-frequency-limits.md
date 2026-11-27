@@ -1,0 +1,5 @@
+---
+'@agent-wechat/agent-wechat': patch
+---
+
+Split the automatic-reply frequency limits so the direct (single-chat) pipeline can no longer carry a group ceiling even by accident. The direct path now reads `directFrequencyLimits`, whose returned type `DirectFrequencyLimits` pins `perGroupHour` and `accountGroupHour` to the literal `null`, so a call site that tries to pass a group limit there fails to compile rather than being caught at runtime; `checkFrequency` itself keeps its existing signature and needs no cast. The group ceilings `C8` and `C9` move to a separate `groupFrequencyLimits`, intended for the group module that the support-group auto implementation registered through `registerSupportGroupAuto` will consume, and deliberately carrying no `A10` so the thread and group layers cannot meter the same `@chatroom` bucket twice. No behaviour changes: the direct path sends, defers and pauses exactly as before, and the group limits are still not applied anywhere until the group module consumes them.
