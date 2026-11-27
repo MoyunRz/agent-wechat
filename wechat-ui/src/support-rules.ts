@@ -42,7 +42,7 @@ export type SupportFriendLimitAction = 'stop' | 'record_only'
 /** Account-level group scope; per-group ranges can follow or override this value. */
 export type SupportGroupScope = 'mentions_self' | 'mentions_self_or_all'
 
-/** C7 group-level range override; `follow` inherits the account's C3 scope. */
+/** 契约 C7 group-level range override; `follow` inherits the account's C3 scope. */
 export type SupportGroupRange = 'follow' | 'mentions_self' | 'mentions_self_or_all'
 
 /** A1 的逐会话覆盖: 跟随账号默认 / 强制开 / 强制关. */
@@ -73,10 +73,10 @@ export type SupportDedupWindow = {
   window: number
 }
 
-/** C7: group pause after a human speaks, minutes only (no manual mode). */
+/** PRD C7: group pause after a human speaks, minutes or 'manual' (until resumed). */
 export type SupportGroupHumanPause = {
   enabled: boolean
-  pause: number
+  pause: number | 'manual'
 }
 
 /** C2 row: one support group with its takeover mode and prompt override (C5). */
@@ -86,7 +86,7 @@ export type SupportGroupRule = {
   selected: boolean
   mode: SupportThreadOverride
   prompt: string
-  /** C7: per-group mention range, or `follow` to inherit C3. */
+  /** 契约 C7: per-group mention range, or `follow` to inherit C3. */
   range: SupportGroupRange
 }
 
@@ -196,6 +196,7 @@ const B6_LIMITS: readonly number[] = [3, 5, 10, 20]
  * (wechat-core/src/verify_user.rs:14-22), so it silently ran as 20 and an archive holding 50 folds back to the default through pickNumber. */
 const B7_LIMITS: readonly number[] = [10, 20]
 const C6_WINDOWS: readonly number[] = [10, 30]
+/** PRD C7 pause choices; 5 | 15 | 30 minutes or 'manual' (until resumed). */
 const C7_PAUSES: readonly number[] = [5, 15, 30]
 const C8_LIMITS: readonly number[] = [3, 6, 10, 20]
 const C9_LIMITS: readonly number[] = [10, 20, 50]
@@ -210,7 +211,7 @@ export function supportRulesStorageKey(accountId: string): string {
   return `${RULES_STORAGE_PREFIX}${accountId}`
 }
 
-/** Shared acknowledgement key for account scope or one group (C7). */
+/** Shared acknowledgement key for account scope or one group (契约 C7). */
 export function mentionAllAckKey(groupId?: string): string {
   return groupId ? `mention-all:${groupId}` : 'mention-all'
 }
@@ -352,10 +353,15 @@ function normalizeDedupWindow(raw: unknown, fallback: SupportDedupWindow): Suppo
 
 function normalizeGroupHumanPause(raw: unknown, fallback: SupportGroupHumanPause): SupportGroupHumanPause {
   const source = isRecord(raw) ? raw : {}
-  return {
-    enabled: pickBoolean(source.enabled, fallback.enabled),
-    pause: pickNumber(source.pause, C7_PAUSES, fallback.pause),
-  }
+  // Same shape as normalizeHumanPause: 'manual' is matched exactly, so any other
+  // non-numeric value ('manual ' with a space, 'MANUAL', null, an object) falls
+  // back through pickNumber instead of being read as manual. Worsening a pause
+  // by mistake silences the group permanently, so the bias is always toward the
+  // shorter, numeric answer.
+  const pause = source.pause === 'manual'
+    ? 'manual' as const
+    : pickNumber(source.pause, C7_PAUSES, fallback.pause === 'manual' ? 5 : fallback.pause)
+  return { enabled: pickBoolean(source.enabled, fallback.enabled), pause }
 }
 
 function normalizeGroupRule(raw: unknown): SupportGroupRule | null {
@@ -577,7 +583,7 @@ export function subscribeSupportRules(accountId: string, listener: () => void): 
 /**
  * Whether any automatic switch is on, i.e. whether the account has real
  * takeover behaviour that the pause-skip audit log must cover (contract §3
- * ruling one). The default-on restriction items A9, A12, C6 and C7 are
+ * ruling one). The default-on restriction items A9, A12, C6 and PRD C7 are
  * deliberately excluded: they shape sends but never send on their own, and
  * counting them would make the untouched default state "configured",
  * breaking PRD scenario 1. D8 (lead analysis) is included as a deliberately
@@ -655,7 +661,7 @@ export function saveSupportRules(
   // permanent waiver, so the scope that drops @everyone retires its key. A
   // scope that only gains @everyone keeps the acknowledgement the operator
   // just gave, and writes that never touch a range (the master switch, thread
-  // overrides) leave every acknowledgement in place (C7).
+  // overrides) leave every acknowledgement in place (契约 C7).
   if (stored.rules.C3 === 'mentions_self_or_all'
     && next.rules.C3 !== 'mentions_self_or_all')
     delete next.acknowledged[mentionAllAckKey()]
