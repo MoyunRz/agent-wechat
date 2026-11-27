@@ -6,6 +6,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultSupportRules, type SupportRules } from '../support-rules'
+import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
 import SupportRulesConfirm, { type SupportConfirmKind } from './SupportRulesConfirm'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -33,6 +34,7 @@ let drawer: HTMLElement
 let trigger: HTMLButtonElement
 let cancels = 0
 let results: Array<{ alsoMaster: boolean }> = []
+let frames: AnimationFrames
 
 function dialog(): HTMLElement | null {
   return document.querySelector<HTMLElement>('.support-rules-confirm')
@@ -77,9 +79,14 @@ function render(kind: SupportConfirmKind | null, rules: SupportRules = defaultSu
 /** Open and let the dialog take its initial focus. */
 async function open(kind: SupportConfirmKind, rules?: SupportRules): Promise<void> {
   render(kind, rules)
+  // `useSupportModal` defers the dialog's initial focus by one animation frame,
+  // so the fixture runs that frame at a chosen moment instead of the suite
+  // sleeping 20 ms and hoping the callback landed.
   await act(async () => {
-    await new Promise(resolve => setTimeout(resolve, 20))
+    frames.drain()
   })
+  expect(dialog()).not.toBeNull()
+  expect(frames.pending()).toBe(0)
 }
 
 async function close(): Promise<void> {
@@ -109,6 +116,9 @@ beforeEach(() => {
   window.localStorage.clear()
   cancels = 0
   results = []
+  // Hold the frames before the first render: the overlay queues its focus
+  // callback the moment it mounts (architect C5).
+  frames = holdAnimationFrames()
   // `createRoot` clears its container on the first render, so the background
   // nodes live next to it on `document.body` instead of inside it.
   container = document.createElement('div')
@@ -132,6 +142,7 @@ afterEach(() => {
   container.remove()
   shell.remove()
   drawer.remove()
+  frames.restore()
   vi.restoreAllMocks()
 })
 

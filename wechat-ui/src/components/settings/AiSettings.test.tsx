@@ -77,6 +77,9 @@ describe('AiSettings', () => {
     // The form defers its mount-time focus by one animation frame; holding the
     // frames lets each test run that frame exactly when it asserts about it.
     frames = holdAnimationFrames()
+    // Only the timer functions are faked, so `flush()` below can hand the event
+    // loop over without burning wall clock. No test here waits on real time.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     onClose = vi.fn<() => void>()
     vi.spyOn(wechatApi, 'getAiConfig').mockResolvedValue(config())
     vi.spyOn(wechatApi, 'saveAiConfig').mockResolvedValue({ updatedAt: 1 })
@@ -91,15 +94,16 @@ describe('AiSettings', () => {
       dispose()
     container.remove()
     frames.restore()
+    vi.useRealTimers()
     vi.restoreAllMocks()
     resetStore()
   })
 
   async function flush(): Promise<void> {
-    // A single real-loop turn so the mocked promise chains settle before the
-    // act flush; it waits on no wall-clock duration and is not frame-related.
+    // A single event-loop turn under the fake clock: the mocked reads' promise
+    // chains settle without waiting on wall time, and it is not frame-related.
     await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 0))
+      await vi.advanceTimersByTimeAsync(0)
     })
   }
 
