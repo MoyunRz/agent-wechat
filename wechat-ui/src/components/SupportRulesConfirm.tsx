@@ -194,8 +194,8 @@ function buildSupportConfirmCopy(
   t: Translate,
 ): SupportConfirmCopy {
   const groupLimits = [
-    t('单群每小时上限：{n}', { n: formatLimit(rules.C8, t) }),
-    t('账号跨群每小时上限：{n}', { n: formatLimit(rules.C9, t) }),
+    t('单群最近 60 分钟上限：{n}', { n: formatLimit(rules.C8, t) }),
+    t('账号跨群最近 60 分钟上限：{n}', { n: formatLimit(rules.C9, t) }),
   ]
   if (kind === 'reply') {
     return {
@@ -203,8 +203,8 @@ function buildSupportConfirmCopy(
       risk: '',
       paragraphs: [t('客户的新文本消息可能被自动发送回复；内容不一定适合每种情况。命中关键词、免打扰或上限会转人工。')],
       limits: [
-        t('单会话每小时上限：{n}', { n: formatLimit(rules.A10, t) }),
-        t('单客户 24 小时上限：{n}', { n: formatLimit(rules.A11, t) }),
+        t('单会话最近 60 分钟上限：{n}', { n: formatLimit(rules.A10, t) }),
+        t('单客户最近 24 小时上限：{n}', { n: formatLimit(rules.A11, t) }),
         t('人工发言后暂停：{pause}', { pause: formatPause(rules.A12, t) }),
       ],
       acks: [t(GENERIC_ACK)],
@@ -233,8 +233,8 @@ function buildSupportConfirmCopy(
         t('仅处理开启后到达的申请，不自动拒绝或删除。'),
       ],
       limits: [
-        t('每小时上限：{n}', { n: formatLimit(rules.B6, t) }),
-        t('24 小时上限：{n}', { n: formatLimit(rules.B7, t) }),
+        t('最近 60 分钟上限：{n}', { n: formatLimit(rules.B6, t) }),
+        t('最近 24 小时上限：{n}', { n: formatLimit(rules.B7, t) }),
       ],
       acks: [
         t('我了解自动通过可能触发微信风控。'),

@@ -253,7 +253,7 @@ describe('SupportRulesDrawer', () => {
     const save = buttonByText('保存')
     expect(save?.disabled).toBe(true)
     const timing = labeledSelect('回复时机', row('A2'))
-    const hourly = labeledSelect('单会话每小时上限', row('A10'))
+    const hourly = labeledSelect('单会话最近 60 分钟上限', row('A10'))
     expect(timing).toBeTruthy()
     expect(hourly).toBeTruthy()
     await act(async () => {
