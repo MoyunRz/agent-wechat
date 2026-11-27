@@ -47,6 +47,7 @@ import type {
   SupportFailoverAction,
   SupportFriendLimitAction,
   SupportGroupScope,
+  SupportGroupRange,
   SupportLeadTiming,
   SupportReplyTiming,
   SupportRules,
@@ -62,7 +63,9 @@ import '../styles/components/support-rules.css'
 /**
  * The confirmations this drawer raises. The kind doubles as the key inside the
  * stored document's `acknowledged` map, so the modal, the document and any later
- * audit of what the operator agreed to all use one name.
+ * audit of what the operator agreed to all use one name. `mention-all` is the
+ * exception: the account-level scope and one group's range share this kind but
+ * write their own key, so every ask also carries that key explicitly.
  */
 type SupportConfirmKind
   = | 'reply'
@@ -91,10 +94,24 @@ type Choice = { value: string, label: string }
 
 type PendingAsk = {
   kind: SupportConfirmKind
+  /**
+   * The exact `acknowledged` key that accepting writes. Account-level risks use
+   * the kind itself, and `mention-all` uses `mentionAllAckKey()`, while a
+   * per-group range uses `mentionAllAckKey(groupId)` under the same kind.
+   */
+  ackKey: string
   /** Runs when the operator accepts; the rule switch turns on here. */
   apply: () => void
   /** Runs when the operator cancels, to pull a control back to its old value. */
   revert?: () => void
+}
+
+/**
+ * The `acknowledged` key an account-level confirmation writes. A per-group
+ * @everyone range keeps the same kind but writes `mentionAllAckKey(groupId)`.
+ */
+function acknowledgeKeyFor(kind: SupportConfirmKind): string {
+  return kind === 'mention-all' ? mentionAllAckKey() : kind
 }
 
 const FOCUSABLE = [
@@ -153,6 +170,13 @@ const GROUP_MODE_TEXT: Record<SupportThreadOverride, string> = {
   follow: '跟随账号默认',
   on: '开',
   off: '关',
+}
+
+/** C7 per-group range; the two mention labels are the account-level C3 ones. */
+const GROUP_RANGE_TEXT: Record<SupportGroupRange, string> = {
+  follow: '跟随账号默认',
+  mentions_self: '仅 @我',
+  mentions_self_or_all: '@我或 @所有人',
 }
 
 const A12_PAUSE_TEXT: Record<string, string> = {
@@ -459,9 +483,8 @@ export default function SupportRulesDrawer({
   const overlayOpen = confirmKind !== null || dialog !== null
   overlayOpenRef.current = overlayOpen
 
-  function acknowledged(kind: SupportConfirmKind): boolean {
-    const key = kind === 'mention-all' ? mentionAllAckKey() : kind
-    return stored.acknowledged[key] === true
+  function acknowledged(kind: SupportConfirmKind, ackKey = acknowledgeKeyFor(kind)): boolean {
+    return stored.acknowledged[ackKey] === true
   }
 
   // ---- reading the local documents ---------------------------------------
@@ -663,8 +686,13 @@ export default function SupportRulesDrawer({
 
   // ---- risk confirmations -------------------------------------------------
 
-  function ask(kind: SupportConfirmKind, apply: () => void, revert?: () => void): void {
-    pendingAsk.current = { kind, apply, revert }
+  function ask(
+    kind: SupportConfirmKind,
+    apply: () => void,
+    revert?: () => void,
+    ackKey = acknowledgeKeyFor(kind),
+  ): void {
+    pendingAsk.current = { kind, ackKey, apply, revert }
     setConfirmKind(kind)
   }
 
@@ -685,12 +713,9 @@ export default function SupportRulesDrawer({
     // Accepting the risk is stored at once, on top of the latest document, so it
     // survives a cancelled save and a page reload.
     const latest = loadSupportRules(accountId)
-    const acknowledgementKey = pending.kind === 'mention-all'
-      ? mentionAllAckKey()
-      : pending.kind
     setStored(saveSupportRules(accountId, {
       ...latest,
-      acknowledged: { ...latest.acknowledged, [acknowledgementKey]: true },
+      acknowledged: { ...latest.acknowledged, [pending.ackKey]: true },
     }))
     pending.apply()
     if (result.alsoMaster && !latest.masterEnabled)
@@ -849,6 +874,34 @@ export default function SupportRulesDrawer({
     patchRules({
       C2: draft.C2.map(group => (group.id === groupId ? { ...group, ...patch } : group)),
     })
+  }
+
+  /**
+   * C7 per-group range. Only a change that adds @everyone needs the risk gate,
+   * and it shares the account-level `mention-all` kind with its own
+   * `mentionAllAckKey(groupId)` acknowledgement, exactly like C3 does for the
+   * account. The range never decides a send by itself here: group automatic
+   * replies still run through C1 and the later matching batch.
+   */
+  function changeGroupRange(groupId: string, value: string): void {
+    if (!draft)
+      return
+    const range = value as SupportGroupRange
+    const group = draft.C2.find(item => item.id === groupId)
+    if (!group || group.range === range)
+      return
+    if (range !== 'mentions_self_or_all' || acknowledged('mention-all', mentionAllAckKey(groupId))) {
+      changeGroupRow(groupId, { range })
+      return
+    }
+    // Show the new value while asking, and pull it back if the operator cancels.
+    changeGroupRow(groupId, { range })
+    ask(
+      'mention-all',
+      () => {},
+      () => changeGroupRow(groupId, { range: group.range }),
+      mentionAllAckKey(groupId),
+    )
   }
 
   // ---- section D ----------------------------------------------------------
@@ -1592,7 +1645,7 @@ export default function SupportRulesDrawer({
             code="C2"
             item="C2"
             label={t('客服群清单')}
-            hint={t('每群单独设置自动回复覆盖：跟随账号默认、开或关。')}
+            hint={t('每群可单独设置 @ 响应范围：跟随账号默认、仅 @我，或 @我或 @所有人。')}
           >
             {draft.C2.length
               ? draft.C2.map(group => (
@@ -1609,11 +1662,25 @@ export default function SupportRulesDrawer({
                         choices={choicesFromTexts(GROUP_MODE_TEXT, t)}
                         onChange={value => changeGroupRow(group.id, { mode: value as SupportThreadOverride })}
                       />
+                      <ChoiceSelect
+                        label={`${group.name || group.id} ${t('本群响应范围')}`}
+                        value={group.range}
+                        choices={choicesFromTexts(GROUP_RANGE_TEXT, t)}
+                        onChange={value => changeGroupRange(group.id, value)}
+                      />
                     </div>
                     <p className="support-rules-muted">
                       {group.selected
                         ? t('已选入客服群清单，规则对这个群生效。')
                         : t('未选入客服群清单，这个群不会自动回复。')}
+                    </p>
+                    {/* Display only: which range this group answers with once the
+                        account default and the override are resolved. */}
+                    <p className="support-rules-muted">
+                      {t('这个群当前生效：')}
+                      {group.range === 'follow'
+                        ? `${t('跟随账号默认')} · ${t(GROUP_SCOPE_TEXT[draft.C3])}`
+                        : t(GROUP_RANGE_TEXT[group.range])}
                     </p>
                   </div>
                 ))
