@@ -5,9 +5,11 @@ import {
   SUPPORT_A3_TEMPLATES,
   defaultSupportRulesDocument,
   loadSupportRules,
+  mentionAllAckKey,
   saveSupportRules,
   supportRulesStorageKey,
 } from '../support-rules'
+import type { SupportGroupRule } from '../support-rules'
 import { loadSupportLead } from '../support-leads'
 import { appendActionRecord, loadAutoRecords } from '../support-records'
 import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
@@ -92,6 +94,41 @@ function drawerNode(): HTMLElement {
   if (!drawer)
     throw new Error('Missing drawer panel')
   return drawer
+}
+
+/** One C2 row for the seeded documents below. */
+function groupRow(id: string, name: string, range: SupportGroupRule['range'] = 'follow'): SupportGroupRule {
+  return { id, name, selected: true, mode: 'follow', prompt: '', range }
+}
+
+/** The shape the raw-JSON helpers need, without the whole document type. */
+type SupportRulesDocumentShape = {
+  acknowledged: Record<string, boolean | undefined>
+  rules: { C2: { id: string, range?: string }[], C3?: string }
+}
+
+/** The stored document as raw JSON, so key absence is checked in localStorage. */
+function rawRulesDocument(accountId: string): SupportRulesDocumentShape {
+  return JSON.parse(window.localStorage.getItem(supportRulesStorageKey(accountId)) ?? '{}') as SupportRulesDocumentShape
+}
+
+/** Writes a document verbatim, without the store's acknowledgement invalidation. */
+function storeRawRules(document: object): void {
+  window.localStorage.setItem(supportRulesStorageKey(ACCOUNT), JSON.stringify(document))
+}
+
+/** Seeds C2 rows and returns the stored document they were merged into. */
+function seedGroups(rows: SupportGroupRule[]): ReturnType<typeof loadSupportRules> {
+  const current = loadSupportRules(ACCOUNT)
+  return saveSupportRules(ACCOUNT, { ...current, rules: { ...current.rules, C2: rows } })
+}
+
+function groupRangeSelect(name: string): HTMLSelectElement | undefined {
+  return labeledSelect(`${name} 本群响应范围`, row('C2'))
+}
+
+function groupNode(groupId: string): HTMLElement | undefined {
+  return document.querySelector<HTMLElement>(`[data-group-row="${groupId}"]`) ?? undefined
 }
 
 function headButton(): HTMLElement {
@@ -415,6 +452,196 @@ describe('SupportRulesDrawer', () => {
     expect(document.querySelector('[data-rules-confirm="mention-all"]')).toBeTruthy()
     await act(async () => buttonByText('Cancel risk')?.click())
     expect(labeledSelect('响应范围', row('C3'))?.value).toBe('mentions_self')
+  })
+
+  it('renders a per-group range selector and the effective scope note', async () => {
+    seedGroups([groupRow('group-a', '产品咨询群', 'mentions_self')])
+    await mount()
+
+    const range = groupRangeSelect('产品咨询群')
+    expect(range).toBeTruthy()
+    expect(Array.from(range?.querySelectorAll('option') ?? []).map(option => option.value))
+      .toEqual(['follow', 'mentions_self', 'mentions_self_or_all'])
+    expect(range?.value).toBe('mentions_self')
+    // A follow range shows the account's C3 value instead of its own.
+    expect(groupNode('group-a')?.textContent).toContain('这个群当前生效：仅 @我')
+
+    await act(async () => {
+      if (range)
+        setSelect(range, 'follow')
+    })
+    expect(groupNode('group-a')?.textContent).toContain('这个群当前生效：跟随账号默认 · 仅 @我')
+  })
+
+  it('falls back to the account default when a stored row has no range', async () => {
+    const stored = seedGroups([groupRow('group-a', '产品咨询群')])
+    // Rewrite the same document the way an older build left it: no `range`.
+    const legacy = JSON.parse(JSON.stringify(stored))
+    delete legacy.rules.C2[0].range
+    storeRawRules(legacy)
+    await mount()
+
+    expect(groupRangeSelect('产品咨询群')?.value).toBe('follow')
+  })
+
+  it('reverts a group range when the @everyone risk is cancelled', async () => {
+    seedGroups([groupRow('group-a', '产品咨询群')])
+    await mount()
+
+    const range = groupRangeSelect('产品咨询群')
+    expect(range?.value).toBe('follow')
+    await act(async () => {
+      if (range)
+        setSelect(range, 'mentions_self_or_all')
+    })
+    expect(document.querySelector('[data-rules-confirm="mention-all"]')).toBeTruthy()
+    await act(async () => buttonByText('Cancel risk')?.click())
+
+    expect(groupRangeSelect('产品咨询群')?.value).toBe('follow')
+    expect(rawRulesDocument(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+    expect(rawRulesDocument(ACCOUNT).rules.C2[0].range).toBe('follow')
+  })
+
+  it('stores a group @everyone acknowledgement on accept without saving rules', async () => {
+    seedGroups([groupRow('group-a', '产品咨询群')])
+    await mount()
+
+    const range = groupRangeSelect('产品咨询群')
+    await act(async () => {
+      if (range)
+        setSelect(range, 'mentions_self_or_all')
+    })
+    await act(async () => buttonByText('Accept risk')?.click())
+
+    // The risk is evidence and persists at once; the rule itself still waits
+    // for the save action.
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+    expect(loadSupportRules(ACCOUNT).rules.C2[0].range).toBe('follow')
+    expect(document.querySelector('[data-dirty="true"]')).toBeTruthy()
+  })
+
+  it('changes an already acknowledged group range without asking again', async () => {
+    const stored = seedGroups([groupRow('group-a', '产品咨询群')])
+    storeRawRules({
+      ...stored,
+      acknowledged: { ...stored.acknowledged, [mentionAllAckKey('group-a')]: true },
+    })
+    await mount()
+
+    const range = groupRangeSelect('产品咨询群')
+    await act(async () => {
+      if (range)
+        setSelect(range, 'mentions_self_or_all')
+    })
+    expect(document.querySelector('[data-rules-confirm="mention-all"]')).toBeNull()
+    expect(groupRangeSelect('产品咨询群')?.value).toBe('mentions_self_or_all')
+  })
+
+  it('keeps a group range and its acknowledgement after one save and a remount', async () => {
+    seedGroups([groupRow('group-a', '产品咨询群')])
+    await mount()
+
+    const range = groupRangeSelect('产品咨询群')
+    await act(async () => {
+      if (range)
+        setSelect(range, 'mentions_self_or_all')
+    })
+    await act(async () => buttonByText('Accept risk')?.click())
+    await act(async () => buttonByText('保存')?.click())
+
+    // W2-D3: the save that carries the new range must not erase the
+    // acknowledgement the operator gave a moment earlier.
+    const saved = loadSupportRules(ACCOUNT)
+    expect(saved.rules.C2[0].range).toBe('mentions_self_or_all')
+    expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+
+    await act(async () => root?.unmount())
+    root = null
+    await mount()
+    expect(groupRangeSelect('产品咨询群')?.value).toBe('mentions_self_or_all')
+    expect(groupNode('group-a')?.textContent).toContain('这个群当前生效：@我或 @所有人')
+  })
+
+  it('clears a group acknowledgement when its range drops below @everyone', async () => {
+    const stored = seedGroups([
+      groupRow('group-a', '产品咨询群', 'mentions_self_or_all'),
+      groupRow('group-b', '售后服务群', 'mentions_self_or_all'),
+    ])
+    storeRawRules({
+      ...stored,
+      acknowledged: {
+        ...stored.acknowledged,
+        [mentionAllAckKey('group-a')]: true,
+        [mentionAllAckKey('group-b')]: true,
+      },
+    })
+    await mount()
+
+    const range = groupRangeSelect('产品咨询群')
+    expect(range?.value).toBe('mentions_self_or_all')
+    await act(async () => {
+      if (range)
+        setSelect(range, 'mentions_self')
+    })
+    expect(document.querySelector('[data-rules-confirm="mention-all"]')).toBeNull()
+    await act(async () => buttonByText('保存')?.click())
+
+    const saved = loadSupportRules(ACCOUNT)
+    expect(saved.rules.C2[0].range).toBe('mentions_self')
+    expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+    expect(saved.acknowledged[mentionAllAckKey('group-b')]).toBe(true)
+  })
+
+  it('keeps the account and the group @everyone acknowledgements independent', async () => {
+    const stored = seedGroups([groupRow('group-a', '产品咨询群', 'mentions_self_or_all')])
+    storeRawRules({
+      ...stored,
+      rules: { ...stored.rules, C3: 'mentions_self_or_all' },
+      acknowledged: {
+        ...stored.acknowledged,
+        [mentionAllAckKey()]: true,
+        [mentionAllAckKey('group-a')]: true,
+      },
+    })
+    await mount()
+
+    expect(labeledSelect('响应范围', row('C3'))?.value).toBe('mentions_self_or_all')
+    expect(groupRangeSelect('产品咨询群')?.value).toBe('mentions_self_or_all')
+
+    // Narrowing the account scope retires only the account key.
+    await act(async () => {
+      const scope = labeledSelect('响应范围', row('C3'))
+      if (scope)
+        setSelect(scope, 'mentions_self')
+    })
+    await act(async () => buttonByText('保存')?.click())
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey()]).toBeUndefined()
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+
+    // Narrowing the group range retires only the group key.
+    await act(async () => {
+      const range = groupRangeSelect('产品咨询群')
+      if (range)
+        setSelect(range, 'mentions_self')
+    })
+    await act(async () => buttonByText('保存')?.click())
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+  })
+
+  it('announces the save in the footer status region', async () => {
+    await mount()
+    const notice = document.querySelector<HTMLElement>('.support-rules-notice')
+    expect(notice?.getAttribute('role')).toBe('status')
+    expect(notice?.getAttribute('aria-live')).toBe('polite')
+    expect(document.querySelector<HTMLElement>('[data-master]')?.getAttribute('aria-live')).toBe('polite')
+
+    const timing = labeledSelect('回复时机', row('A2'))
+    await act(async () => {
+      if (timing)
+        setSelect(timing, 'immediate')
+    })
+    await act(async () => buttonByText('保存')?.click())
+    expect(notice?.textContent).toContain('已保存到本机浏览器，只作用于当前账号。')
   })
 
   it('loads and saves the lead card for the selected thread only', async () => {
