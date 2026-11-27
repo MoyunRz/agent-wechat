@@ -8,7 +8,7 @@
  * exactly one seam, and no case may reach a send.
  */
 
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,6 +16,7 @@ import { defaultSupportRules, defaultSupportRulesDocument, saveSupportRules, set
 import type { SupportRules, SupportRulesDocument } from './support-rules'
 import { getAutoRecordsSnapshot } from './support-records'
 import { sentLedgerStorageKey } from './support-sent-ledger'
+import { supportEligible } from './support'
 import type { Message } from './types'
 import type { GroupArrivalInput, GroupRejectReason, GroupSendLedger } from './support-group-auto'
 import * as groupAuto from './support-group-auto'
@@ -142,6 +143,23 @@ const flush = async (): Promise<void> => {
     await Promise.resolve()
 }
 
+/**
+ * Every non-test TypeScript source under `dir`, returned as paths relative to
+ * `dir`. Used by the source-scanning sentinels, which read shipped code rather
+ * than behaviour so a new write path cannot slip in unnoticed.
+ */
+function nonTestSourceFiles(dir: string, prefix = ''): string[] {
+  const found: string[] = []
+  for (const entry of readdirSync(resolve(dir, prefix), { withFileTypes: true })) {
+    const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+    if (entry.isDirectory())
+      found.push(...nonTestSourceFiles(dir, relative))
+    else if (/\.tsx?$/.test(entry.name) && !entry.name.includes('.test.'))
+      found.push(relative)
+  }
+  return found
+}
+
 beforeEach(() => {
   window.localStorage.clear()
   groupAuto.__groupAutoPendingForTests.splice(0)
@@ -189,6 +207,52 @@ describe('module isolation', () => {
     expect(groupAuto.GROUP_LEDGER_VERSION).toBe(1)
     expect(groupAuto.groupLedgerStorageKey(ACCOUNT)).toBe(`support-group-sends:v1:${ACCOUNT}`)
     expect(groupAuto.groupLedgerStorageKey(ACCOUNT)).not.toBe(sentLedgerStorageKey(ACCOUNT))
+  })
+
+  /**
+   * Permanent sentinel for contract C11 clause 11: a group thread must never
+   * reach the workbench `marked: true` state through any production path. Each
+   * of the three checks below pins one half of that guarantee, so widening any
+   * of them has to break this test deliberately.
+   */
+  it('keeps group threads out of the workbench marked state through every production path', () => {
+    const srcDir = dirname(fileURLToPath(import.meta.url))
+
+    // 1. The eligibility predicate is the gate, and it rejects both non-personal
+    //    kinds while still accepting a direct thread.
+    const account = { ownUsername: 'wxid_self' }
+    for (const kindCase of [
+      { kind: 'group', eligible: false },
+      { kind: 'system', eligible: false },
+      { kind: 'direct', eligible: true },
+    ]) {
+      const thread = { id: 'thread-1', peerId: 'wxid_visitor', kind: kindCase.kind }
+      expect({ kind: kindCase.kind, eligible: supportEligible(thread, account) }).toEqual(kindCase)
+    }
+
+    // 2. `support.ts` is the only non-test module holding a `marked: true`
+    //    literal, so the eligibility gate above guards the only door that exists.
+    const sources = nonTestSourceFiles(srcDir)
+    const markWriters = sources
+      .filter(file => /marked:\s*true/.test(readFileSync(resolve(srcDir, file), 'utf8')))
+      .sort()
+    expect(markWriters).toEqual(['support.ts'])
+
+    // 3. The single production caller of `markThread` sits behind two guards in
+    //    the mark button, and the group module never touches that state at all.
+    const button = readFileSync(resolve(srcDir, 'components/SupportMarkButton.tsx'), 'utf8')
+    expect(button).not.toMatch(/marked:\s*true/)
+    const markCall = button.indexOf('markThread(')
+    const eligibilityGuard = button.indexOf('supportEligible(')
+    const earlyReturn = button.search(/if\s*\(\s*!eligible\s*\)\s*return\s+null/)
+    expect(markCall).toBeGreaterThan(-1)
+    expect(eligibilityGuard).toBeGreaterThanOrEqual(0)
+    expect(eligibilityGuard).toBeLessThan(markCall)
+    expect(earlyReturn).toBeGreaterThanOrEqual(0)
+    expect(earlyReturn).toBeLessThan(markCall)
+    const groupSource = readFileSync(resolve(srcDir, 'support-group-auto.ts'), 'utf8')
+    for (const symbol of ['markThread', 'updateSupportThread', 'marked'])
+      expect(groupSource).not.toContain(symbol)
   })
 })
 
