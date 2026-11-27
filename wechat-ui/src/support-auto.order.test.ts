@@ -18,12 +18,15 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AutoExecutor } from './support-executor'
 
 const probe = vi.hoisted(() => ({
   /** Cross-module gate call sequence for one due run. */
   seq: [] as string[],
   /** Every `appendActionRecord` reason, in write order. */
   reasons: [] as string[],
+  /** Live executors created for the automation instance, for cancel-order probes. */
+  executors: [] as AutoExecutor[],
 }))
 
 vi.mock('./support-risk', async importOriginal => {
@@ -117,9 +120,36 @@ vi.mock('./support-records', async importOriginal => {
   }
 })
 
-import { ensureSupportAuto, noteSupportAutoIncoming, stopSupportAuto, wakeSupportAuto } from './support-auto'
+vi.mock('./support-human-at', async importOriginal => {
+  const actual = await importOriginal<typeof import('./support-human-at')>()
+  return {
+    ...actual,
+    recordHumanMessage: (...args: Parameters<typeof actual.recordHumanMessage>) => {
+      probe.seq.push('humanAt')
+      return actual.recordHumanMessage(...args)
+    },
+  }
+})
+
+/**
+ * H-13 keeps the real executor and only captures the instance, so the `cancel`
+ * spy below observes the production object that `noteSupportHumanSend` uses.
+ */
+vi.mock('./support-executor', async importOriginal => {
+  const actual = await importOriginal<typeof import('./support-executor')>()
+  return {
+    ...actual,
+    createAutoExecutor: (options: Parameters<typeof actual.createAutoExecutor>[0]) => {
+      const executor = actual.createAutoExecutor(options)
+      probe.executors.push(executor)
+      return executor
+    },
+  }
+})
+
+import { ensureSupportAuto, noteSupportAutoIncoming, noteSupportHumanSend, stopSupportAuto, wakeSupportAuto } from './support-auto'
 import { loadAutoRecords } from './support-records'
-import { recordHumanMessage } from './support-human-at'
+import { lastHumanAt, recordHumanMessage } from './support-human-at'
 import { recordSend } from './support-sent-ledger'
 import {
   defaultSupportRulesDocument,
@@ -252,6 +282,7 @@ function spyDownstream(history: unknown[] = [message('msg-1')]): void {
 beforeEach(async () => {
   probe.seq.length = 0
   probe.reasons.length = 0
+  probe.executors.length = 0
   vi.useFakeTimers()
   vi.setSystemTime(NOW)
   window.localStorage.clear()
@@ -505,5 +536,68 @@ describe('S-3/S-4: quiet -> work-hours -> frequency ordering and reason attribut
     expectOrder('quiet', 'workHours', 'sentScopes', 'frequency', 'record:over_frequency')
     expect(probe.reasons).toEqual(['over_frequency'])
     expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'over_frequency', result: 'skipped' })
+  })
+})
+
+describe('H-13: a human send records the timestamp before cancelling the queued reply', () => {
+  it('writes lastHumanAt first, then cancels the pending deadline', () => {
+    save(ACCOUNT, (doc) => {
+      doc.rules.A12 = { enabled: true, pause: 5 }
+    })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+
+    incoming({ messageId: 'scheduled-before-human' })
+    const live = probe.executors.at(-1)
+    expect(live, 'support-auto created no executor').toBeTruthy()
+    if (!live)
+      return
+    expect(live.pendingDueAt(THREAD)).toBe(NOW + SILENT_8)
+
+    const realCancel = live.cancel.bind(live)
+    vi.spyOn(live, 'cancel').mockImplementation((threadId: string) => {
+      probe.seq.push('cancel')
+      return realCancel(threadId)
+    })
+
+    // Clear the setup sequence so only the human-send path is under test.
+    probe.seq.length = 0
+    noteSupportHumanSend(ACCOUNT, THREAD, NOW + SECOND)
+
+    // C3.6 scenario 4: the timestamp is durable before the queued reply is dropped,
+    // so a wake between the two writes can only skip (human pause), never send.
+    expectOrder('humanAt', 'cancel')
+    expect(live.pendingDueAt(THREAD)).toBeNull()
+    expect(lastHumanAt(ACCOUNT, THREAD)).toBe(NOW + SECOND)
+  })
+
+  it('an older stamp cannot move the pause backwards, and the pair still runs in order', () => {
+    save(ACCOUNT, (doc) => {
+      doc.rules.A12 = { enabled: true, pause: 5 }
+    })
+    markThread(ACCOUNT)
+    ensureSupportAuto(ACCOUNT)
+
+    noteSupportHumanSend(ACCOUNT, THREAD, NOW + 5 * SECOND)
+    incoming({ messageId: 'after-first-human' })
+    const live = probe.executors.at(-1)
+    if (!live)
+      throw new Error('support-auto created no executor')
+    const realCancel = live.cancel.bind(live)
+    let cancels = 0
+    vi.spyOn(live, 'cancel').mockImplementation((threadId: string) => {
+      cancels += 1
+      probe.seq.push('cancel')
+      return realCancel(threadId)
+    })
+
+    probe.seq.length = 0
+    noteSupportHumanSend(ACCOUNT, THREAD, NOW + SECOND)
+
+    // The older stamp is rejected by recordHumanMessage, and cancel still runs on
+    // the live instance; the newest timestamp is what the pause reads.
+    expectOrder('humanAt', 'cancel')
+    expect(lastHumanAt(ACCOUNT, THREAD)).toBe(NOW + 5 * SECOND)
+    expect(cancels).toBe(1)
   })
 })
