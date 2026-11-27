@@ -531,7 +531,19 @@ export default function SupportRulesDrawer({
   useEffect(() => {
     // Focus starts on the drawer; the caller returns focus to whatever opened
     // it once this component unmounts.
-    const frame = window.requestAnimationFrame(() => drawerRef.current?.focus())
+    //
+    // Invariant (WCAG 2.4.3): the panel container never takes focus away from
+    // something inside the drawer that already has it. This effect re-runs on
+    // every view change, so an unguarded `focus()` would pull the operator's
+    // focus off the control they are on — or off a confirmation — as soon as
+    // the next frame landed. Initial focus therefore happens only while focus
+    // is still outside the drawer, i.e. the first time it opens.
+    const frame = window.requestAnimationFrame(() => {
+      const node = drawerRef.current
+      if (!node || node.contains(document.activeElement))
+        return
+      node.focus()
+    })
     return () => window.cancelAnimationFrame(frame)
   }, [view])
 

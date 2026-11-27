@@ -10,6 +10,7 @@ import {
 } from '../support-rules'
 import { loadSupportLead } from '../support-leads'
 import { appendActionRecord, loadAutoRecords } from '../support-records'
+import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
 import SupportRulesDrawer from './SupportRulesDrawer'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -86,34 +87,28 @@ function getDialog(title: string): HTMLElement {
   return dialog
 }
 
-/**
- * Takes over animation frames so a test controls exactly when the drawer's
- * deferred local read runs: `requestAnimationFrame` queues the callback and
- * `flush` executes the queued ones once, inside the caller's `act`.
- */
-function holdAnimationFrames(): { flush: () => void } {
-  const pending: FrameRequestCallback[] = []
-  vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
-    pending.push(callback)
-    return pending.length
-  })
-  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
-    if (id > 0)
-      pending[id - 1] = () => {}
-  })
-  return {
-    flush() {
-      const callbacks = pending.splice(0)
-      for (const callback of callbacks)
-        callback(0)
-    },
-  }
+function drawerNode(): HTMLElement {
+  const drawer = document.querySelector<HTMLElement>('.support-rules-drawer')
+  if (!drawer)
+    throw new Error('Missing drawer panel')
+  return drawer
 }
+
+function headButton(): HTMLElement {
+  const button = drawerNode().querySelector<HTMLElement>('.support-rules-close')
+  if (!button)
+    throw new Error('Missing drawer close button')
+  return button
+}
+
+/** Rounds the drawer is given to come to rest before the test is told it hung. */
+const SETTLE_ROUNDS = 8
 
 describe('SupportRulesDrawer', () => {
   let root: Root | null = null
   let container: HTMLDivElement
   let shell: HTMLDivElement
+  let frames: AnimationFrames
   let onClose: () => void
   let onOpenRecords: () => void
   let onOpenAiSettings: () => void
@@ -126,6 +121,10 @@ describe('SupportRulesDrawer', () => {
     container = document.createElement('div')
     shell.appendChild(container)
     document.body.appendChild(shell)
+    // The drawer defers its local read and its initial focus by one frame, so
+    // the frames are held for the whole file: a test runs them when it wants
+    // the work done, and can look at the screen while they are still queued.
+    frames = holdAnimationFrames()
     onClose = vi.fn()
     onOpenRecords = vi.fn()
     onOpenAiSettings = vi.fn()
@@ -136,14 +135,32 @@ describe('SupportRulesDrawer', () => {
       act(() => root?.unmount())
     root = null
     shell.remove()
+    frames.restore()
     vi.restoreAllMocks()
   })
+
+  /**
+   * Runs the queued frames, then lets React commit what they queued, until
+   * neither has anything left. A frame can queue an effect that queues another
+   * frame, so one pass is not enough — and none of this waits on the clock.
+   */
+  async function settleFrames(): Promise<void> {
+    for (let round = 0; round < SETTLE_ROUNDS; round++) {
+      await act(async () => {
+        frames.drain()
+      })
+      if (frames.pending() === 0)
+        return
+    }
+    throw new Error(`drawer never settled: ${frames.pending()} frames still queued`)
+  }
 
   async function mount(options: {
     configured?: boolean
     threadId?: string | null
     threadName?: string | null
-    wait?: boolean
+    /** Leave the queued frames alone, so the test can inspect or run them. */
+    settle?: boolean
   } = {}): Promise<void> {
     root = createRoot(container)
     await act(async () => {
@@ -159,11 +176,8 @@ describe('SupportRulesDrawer', () => {
         />,
       )
     })
-    if (options.wait !== false) {
-      await act(async () => {
-        await new Promise(resolve => setTimeout(resolve, 50))
-      })
-    }
+    if (options.settle !== false)
+      await settleFrames()
   }
 
   it('renders the four sections and exactly 34 rule rows', async () => {
@@ -224,11 +238,11 @@ describe('SupportRulesDrawer', () => {
   })
 
   it('shows a loading skeleton before the deferred local read completes', async () => {
-    const frames = holdAnimationFrames()
-    await mount({ wait: false })
+    await mount({ settle: false })
+    expect(frames.pending()).toBeGreaterThan(0)
     expect(document.querySelector('.support-rules-skeleton')).toBeTruthy()
     await act(async () => {
-      frames.flush()
+      frames.flushOnce()
     })
     expect(document.querySelector('.support-rules-skeleton')).toBeNull()
     expect(document.querySelectorAll('[data-item]')).toHaveLength(34)
@@ -451,6 +465,65 @@ describe('SupportRulesDrawer', () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     })
     expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps focus on the control inside the drawer when the view changes', async () => {
+    window.localStorage.removeItem(supportRulesStorageKey(ACCOUNT))
+    await mount()
+    expect(document.activeElement).toBe(drawerNode())
+
+    const head = headButton()
+    await act(async () => {
+      head.focus()
+    })
+    await act(async () => {
+      buttonByText('从安全默认值开始')?.click()
+    })
+
+    // The empty view has just become the normal one and the frame that follows
+    // the change has not run yet: focus stays on the control the operator is
+    // using instead of being pulled back to the panel body.
+    expect(frames.pending()).toBeGreaterThan(0)
+    expect(document.activeElement).toBe(head)
+    await settleFrames()
+    expect(document.activeElement).toBe(head)
+  })
+
+  it('keeps focus on the control inside the drawer while a failed read is retried', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage blocked')
+    })
+    await mount()
+    expect(document.body.textContent).toContain('规则读取失败')
+
+    const head = headButton()
+    await act(async () => {
+      head.focus()
+    })
+    await act(async () => {
+      buttonByText('重试')?.click()
+    })
+
+    // Error -> loading -> error again: the panel never takes focus back.
+    expect(frames.pending()).toBeGreaterThan(0)
+    expect(document.activeElement).toBe(head)
+    await settleFrames()
+    expect(document.activeElement).toBe(head)
+    expect(document.body.textContent).toContain('规则读取失败')
+  })
+
+  it('does not move focus that reached the drawer before the queued frame ran', async () => {
+    await mount({ settle: false })
+    // The frame that carries the initial focus is still queued, and the
+    // operator has already reached a control inside the drawer.
+    const head = headButton()
+    await act(async () => {
+      head.focus()
+    })
+    expect(frames.pending()).toBeGreaterThan(0)
+    expect(document.activeElement).toBe(head)
+    await settleFrames()
+    expect(document.activeElement).toBe(head)
   })
 
   it('marks the app shell inert while open and restores its previous attributes on unmount', async () => {
