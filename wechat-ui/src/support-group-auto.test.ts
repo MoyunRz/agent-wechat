@@ -263,8 +263,6 @@ describe('gate reasons', () => {
       title: 'switches',
       cases: [
         { name: 'master switch off', doc: docWith({}, { masterEnabled: false }), reason: 'master_off' },
-        { name: 'account never configured', doc: docWith({}, { everEnabled: false }), reason: 'ever_disabled' },
-        { name: 'no auto switch on', doc: docWith({ C1: false }), reason: 'auto_switch_off' },
         { name: 'C1 off while A1 is on', doc: docWith({ C1: false, A1: true }), reason: 'group_master_off' },
         { name: 'group missing from C2', doc: docWith({ C2: [] }), reason: 'group_unselected' },
         { name: 'C2 row not selected', doc: docWith({ C2: [groupRow({ selected: false })] }), reason: 'group_unselected' },
@@ -325,12 +323,10 @@ describe('gate reasons', () => {
     })
   }
 
-  it('covers all fifteen reject reasons', () => {
+  it('covers all thirteen reject reasons', () => {
     const seen = new Set(cases.map(testCase => testCase.reason))
     expect([...seen].sort()).toEqual([
-      'auto_switch_off',
       'duplicate_question',
-      'ever_disabled',
       'group_master_off',
       'group_mode_off',
       'group_unselected',
@@ -344,7 +340,7 @@ describe('gate reasons', () => {
       'not_incoming',
       'not_text',
     ])
-    expect(seen.size).toBe(15)
+    expect(seen.size).toBe(13)
   })
 
   it('accepts an addressed mention with every guard clear', () => {
@@ -372,8 +368,11 @@ describe('gate reasons', () => {
 
   it('honours an unreadable C2 mode and a blank group id', () => {
     expect(decide({ groupId: '' })).toEqual({ allow: false, reason: 'group_unselected' })
-    expect(decide({ doc: docWith({ C2: [{ ...groupRow(), mode: 'always' } as unknown as SupportRules['C2'][number]] }) }))
-      .toEqual({ allow: false, reason: 'group_mode_off' })
+    // Contract C12.1-1 blocks a row by mode only against C1: with C1 on any mode
+    // but `off` reaches the remaining gates, and with C1 off only `on` is allowed.
+    const unreadable = { ...groupRow(), mode: 'always' } as unknown as SupportRules['C2'][number]
+    expect(decide({ doc: docWith({ C1: true, C2: [unreadable] }) })).toEqual({ allow: true, reason: 'eligible' })
+    expect(decide({ doc: docWith({ C1: false, C2: [unreadable] }) })).toEqual({ allow: false, reason: 'group_master_off' })
   })
 
   it('skips a guard that is off and never counts its own send as a human utterance', () => {
@@ -401,6 +400,84 @@ describe('gate reasons', () => {
     finally {
       clock.mockRestore()
     }
+  })
+})
+
+/**
+ * Contract C12.1-2, pinned cell by cell. `docWith`, `messageStub` and
+ * `emptyLedger()` are the "every other gate passes" fixture, so `allow` here is
+ * decided only by the four switch variables in the table.
+ */
+describe('C12.1 switch truth table', () => {
+  type SwitchCell = {
+    /** Label only; it never reaches the decision. */
+    name: string
+    masterEnabled: boolean
+    selected: boolean
+    C1: boolean
+    mode: SupportRules['C2'][number]['mode']
+    expected: { allow: true, reason: 'eligible' } | { allow: false, reason: GroupRejectReason }
+  }
+
+  const cells: SwitchCell[] = [
+    { name: '1 master off', masterEnabled: false, selected: true, C1: true, mode: 'on', expected: { allow: false, reason: 'master_off' } },
+    { name: '2 row unselected', masterEnabled: true, selected: false, C1: true, mode: 'on', expected: { allow: false, reason: 'group_unselected' } },
+    { name: '3 C1 on, follow', masterEnabled: true, selected: true, C1: true, mode: 'follow', expected: { allow: true, reason: 'eligible' } },
+    { name: '4 C1 on, on', masterEnabled: true, selected: true, C1: true, mode: 'on', expected: { allow: true, reason: 'eligible' } },
+    { name: '5 C1 on, off', masterEnabled: true, selected: true, C1: true, mode: 'off', expected: { allow: false, reason: 'group_mode_off' } },
+    { name: '6 C1 off, follow', masterEnabled: true, selected: true, C1: false, mode: 'follow', expected: { allow: false, reason: 'group_master_off' } },
+    { name: '7 C1 off, on (reclassified)', masterEnabled: true, selected: true, C1: false, mode: 'on', expected: { allow: true, reason: 'eligible' } },
+    { name: '8 C1 off, off', masterEnabled: true, selected: true, C1: false, mode: 'off', expected: { allow: false, reason: 'group_master_off' } },
+  ]
+
+  const switchDoc = (cell: SwitchCell): SupportRulesDocument => docWith(
+    { C1: cell.C1, C2: [groupRow({ selected: cell.selected, mode: cell.mode })] },
+    { masterEnabled: cell.masterEnabled },
+  )
+
+  for (const cell of cells) {
+    it(`cell ${cell.name} decides ${cell.expected.allow ? 'allow' : cell.expected.reason}`, () => {
+      expect({ cell: cell.name, decision: decide({ doc: switchDoc(cell) }) }).toEqual({ cell: cell.name, decision: cell.expected })
+    })
+  }
+
+  it('lets cells 1 and 2 ignore C1 and mode entirely', () => {
+    for (const C1 of [true, false]) {
+      for (const mode of ['follow', 'on', 'off'] as const) {
+        expect(decide({ doc: switchDoc({ name: '', masterEnabled: false, selected: true, C1, mode, expected: { allow: false, reason: 'master_off' } }) }))
+          .toEqual({ allow: false, reason: 'master_off' })
+        expect(decide({ doc: switchDoc({ name: '', masterEnabled: true, selected: false, C1, mode, expected: { allow: false, reason: 'group_unselected' } }) }))
+          .toEqual({ allow: false, reason: 'group_unselected' })
+      }
+    }
+  })
+
+  /** The two gates this ruling deleted were invented: audit fields never admit. */
+  it('ignores the audit fields when deciding cell 7', () => {
+    const onRow = docWith({ C1: false, C2: [groupRow({ mode: 'on' })] }, { everEnabled: false })
+    expect(decide({ doc: onRow })).toEqual({ allow: true, reason: 'eligible' })
+    // No auto sub-switch is on anywhere in this document, yet the group is heard.
+    const nothingElseOn = docWith({ A1: false, B1: false, D8: false, C1: false, C2: [groupRow({ mode: 'on' })] })
+    expect(decide({ doc: nothingElseOn })).toEqual({ allow: true, reason: 'eligible' })
+  })
+
+  /**
+   * Cell 7 waives the switch authorisation only. PRD C7, the PRD C8 ceiling and
+   * the contract C7 mention rules must still stop the same row.
+   */
+  it('keeps every risk control on a forced-on row while C1 is off', () => {
+    const cellSeven = () => docWith({ C1: false, C2: [groupRow({ mode: 'on' })] })
+    expect(decide({ doc: cellSeven() })).toEqual({ allow: true, reason: 'eligible' })
+    expect(decide({ doc: cellSeven(), recent: [humanUtterance()] })).toEqual({ allow: false, reason: 'human_pause' })
+    expect(decide({ doc: docWith({ C1: false, C8: 3, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('group', 3) }))
+      .toEqual({ allow: false, reason: 'limited_group' })
+    expect(decide({ doc: docWith({ C1: false, C9: 10, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('account', 10) }))
+      .toEqual({ allow: false, reason: 'limited_account' })
+    expect(decide({
+      doc: cellSeven(),
+      message: messageStub({ mentions: { state: 'known', userIds: [], self: false, all: false } }),
+    })).toEqual({ allow: false, reason: 'no_mention' })
+    expect(decide({ doc: cellSeven(), message: messageStub({ type: 49 }) })).toEqual({ allow: false, reason: 'not_text' })
   })
 })
 

@@ -28,7 +28,7 @@ import {
 import { registerSupportGroupAuto, type SupportGroupIncomingInput } from './store/engine'
 import type { Message } from './types'
 
-/** Recent window re-read for the authoritative message and the C7 check. */
+/** Recent window re-read for the authoritative message and the PRD C7 pause check. */
 export const GROUP_MESSAGE_LIST_LIMIT = 20
 /** `mentions.state` value that proves the daemon read the mention list. */
 export const MENTIONS_STATE_KNOWN = 'known'
@@ -39,7 +39,7 @@ export const GROUP_LEDGER_VERSION = 1
 
 const MINUTE_MS = 60 * 1000
 const LEDGER_PREFIX = 'support-group-sends:v1:'
-/** PRD defaults for C6/C7, used when stored data is missing or unrecognised. */
+/** PRD defaults for C6 dedup and the PRD C7 pause, used when stored data is missing or unrecognised. */
 const DEFAULT_DEDUP_MINUTES = 10
 const DEFAULT_PAUSE_MINUTES = 5
 
@@ -247,8 +247,6 @@ export function clearGroupLedger(accountId: string): void {
 /** Why a group arrival was not answered. A code, never user-facing text. */
 export type GroupRejectReason =
   | 'master_off'
-  | 'ever_disabled'
-  | 'auto_switch_off'
   | 'group_master_off'
   | 'group_unselected'
   | 'group_mode_off'
@@ -281,7 +279,7 @@ export type GroupArrivalInput = {
   ackAccount?: boolean
   /** Operator confirmation for this group's @everyone override. */
   ackGroup?: boolean
-  /** Recent messages of the same group, read by the C7 pause check. */
+  /** Recent messages of the same group, read by the PRD C7 pause check. */
   recent?: readonly Message[]
 }
 
@@ -343,9 +341,23 @@ function layerReason(layer: FrequencyLayer): GroupRejectReason {
 
 /**
  * Table-testable gate for one fresh incoming group message, in fixed order:
- * switches, then what the message is, then the mention decision, then the
- * protective pauses, then the C8/C9 ceilings. `mode: 'on'` forces the answer on
- * for a group but never bypasses a pause or a ceiling.
+ * the switch predicate, then what the message is, then the contract C7 range and
+ * acknowledgement decision, then the protective pauses, then the PRD C8/C9
+ * ceilings.
+ *
+ * Contract C12.1-1 leaves exactly one switch predicate here:
+ * `masterEnabled && row !== undefined && row.selected === true && (rules.C1 ?
+ * row.mode !== 'off' : row.mode === 'on')`. `everEnabled` and
+ * `hasEnabledAutoSwitch` are audit fields only — they feed the paused-arrival
+ * trail in `recordPausedArrival`, they never gate an answer, and that is what
+ * lets a user who enables one group without C1 be heard at all.
+ *
+ * With C1 off, only a group whose row is explicitly `on` is answered. What that
+ * waives is the switch authorisation, not the risk controls: for an `on` row the
+ * PRD C7 pause after a human speaks in the group and the PRD C8/C9 ceilings are
+ * still enforced here, `mentions.state` and the contract C7 range/ack rules are
+ * still enforced here, and the PRD A4 transfer keywords and PRD A8/A9 windows
+ * stay enforced by the send pipeline this gate feeds into.
  */
 export function decideGroupArrival(input: GroupArrivalInput): GroupArrivalDecision {
   const { doc, groupId, message, now, ledger } = input
@@ -353,18 +365,13 @@ export function decideGroupArrival(input: GroupArrivalInput): GroupArrivalDecisi
     return { allow: false, reason: 'master_off' }
   if (!doc.masterEnabled)
     return { allow: false, reason: 'master_off' }
-  if (doc.everEnabled !== true)
-    return { allow: false, reason: 'ever_disabled' }
-  if (!hasEnabledAutoSwitch(doc.rules))
-    return { allow: false, reason: 'auto_switch_off' }
-  if (doc.rules.C1 !== true)
-    return { allow: false, reason: 'group_master_off' }
 
   const row = groupRowFor(doc, groupId)
   if (!row || row.selected !== true)
     return { allow: false, reason: 'group_unselected' }
-  if (row.mode !== 'follow' && row.mode !== 'on')
-    return { allow: false, reason: 'group_mode_off' }
+  // The single C12.1-1 predicate; the two reason codes only say which half refused.
+  if (doc.rules.C1 ? row.mode === 'off' : row.mode !== 'on')
+    return { allow: false, reason: doc.rules.C1 ? 'group_mode_off' : 'group_master_off' }
   if (!message || message.type !== MESSAGE_TYPE_TEXT)
     return { allow: false, reason: 'not_text' }
   if (message.direction !== 'incoming')

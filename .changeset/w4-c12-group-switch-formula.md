@@ -1,0 +1,5 @@
+---
+'@agent-wechat/agent-wechat': patch
+---
+
+Decide the group automatic-reply switch from the single contract C12.1 formula: `masterEnabled && row !== undefined && row.selected === true && (rules.C1 ? row.mode !== 'off' : row.mode === 'on')`. A group whose own `C2` row is explicitly `on` is now answered even when account-level `C1` is off — that row waives the switch authorisation only, so the PRD C7 human pause, the PRD C8/C9 group ceilings, the `mentions.state` evidence check and the contract C7 range/acknowledgement rules still apply to it unchanged. Two admission gates the group path had invented are deleted: `everEnabled` and `hasEnabledAutoSwitch` no longer block an arrival, because the single-chat authority treats them as audit fields only and `hasEnabledAutoSwitch` ignores the `C2` rows, which silently killed every "enable just one group" setup. Both fields still appear in the paused-arrival audit record, which is where they were always meant to be read; the `ever_disabled` and `auto_switch_off` reject codes are gone.
