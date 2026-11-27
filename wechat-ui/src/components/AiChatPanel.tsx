@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { emitAiConfigChanged, subscribeAiConfigChanged } from '../ai-config-events'
 import { wechatApi, type AiConfig } from '../api'
 import { useT } from '../i18n/useT'
 import { renderMarkdown } from '../markdown'
 import type { AccountSummary } from '../types'
+import { openAiSettings } from '../store/actions'
 import { useStore } from '../store/hooks'
 import Icon from './Icon'
 import '../styles/components/ai-chat.css'
@@ -30,9 +31,6 @@ const LEGACY_SESSION_TITLE = '历史会话'
 /** Sessions are stored per WeChat account so switching accounts does not mix them up. */
 const SESSION_STORE_PREFIX = 'wx-ai-chats-'
 const LEGACY_STORE_PREFIX = 'wx-ai-chat-'
-
-/** Must match the ai-settings-fade-* animation duration in the stylesheet. */
-const SETTINGS_FADE_MS = 160
 
 /**
  * Thinking placeholder shown before the first token arrives; a random hint is
@@ -93,39 +91,6 @@ function extractMessageContent(payload: Record<string, unknown>): string {
   const choices = payload.choices as Array<Record<string, unknown>> | undefined
   const message = choices?.[0]?.message as Record<string, unknown> | undefined
   return typeof message?.content === 'string' ? message.content : ''
-}
-
-/**
- * Mount a node with the enter fade and keep it mounted while it fades out.
- * Replaces the Vue Transition wrapper around the settings dialog.
- */
-function useFadePresence(open: boolean): { mounted: boolean, closing: boolean } {
-  const [mounted, setMounted] = useState(open)
-  const [closing, setClosing] = useState(false)
-  const wasOpen = useRef(open)
-
-  useEffect(() => {
-    if (open) {
-      wasOpen.current = true
-      setMounted(true)
-      setClosing(false)
-      return
-    }
-    if (!wasOpen.current) {
-      setMounted(false)
-      return
-    }
-    // Close: play the leave animation, then unmount.
-    wasOpen.current = false
-    setClosing(true)
-    const timer = window.setTimeout(() => {
-      setMounted(false)
-      setClosing(false)
-    }, SETTINGS_FADE_MS)
-    return () => window.clearTimeout(timer)
-  }, [open])
-
-  return { mounted, closing }
 }
 
 export default function AiChatPanel({ account }: AiChatPanelProps) {
@@ -243,6 +208,7 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
     if (streaming)
       return
     setActiveId(id)
+    setConfigError(false)
     setError('')
     setMobileListOpen(false)
     scrollBottom()
@@ -260,6 +226,7 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
     const session = createSession()
     setSessions(list => [session, ...list])
     setActiveId(session.id)
+    setConfigError(false)
     setError('')
     setMobileListOpen(false)
     scrollBottom()
@@ -360,27 +327,14 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
   const [selectedModel, setSelectedModel] = useState('')
   /** Reasoning effort; empty means the request carries no reasoning_effort. */
   const [selectedReasoning, setSelectedReasoning] = useState('')
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [saving, setSaving] = useState(false)
-  // The Vue component declared this flag but never set it, so the pull button
-  // label always shows the idle text. Kept so the markup stays identical.
-  const [fetchingModels] = useState(false)
-  const [settingsError, setSettingsError] = useState('')
-  const [settingsNotice, setSettingsNotice] = useState('')
-  const [formBaseUrl, setFormBaseUrl] = useState('')
-  const [formApiKey, setFormApiKey] = useState('')
-  const [formModels, setFormModels] = useState<string[]>([])
-  const [newModel, setNewModel] = useState('')
-  const [formModel, setFormModel] = useState('')
-  const [formReasoning, setFormReasoning] = useState('')
-
   /** Model and reasoning-effort popover inside the composer. */
   const [pickerOpen, setPickerOpen] = useState(false)
-  const settingsPresence = useFadePresence(settingsOpen)
+  /** True only when the current error asks the reader to configure a provider. */
+  const [configError, setConfigError] = useState(false)
 
   const configured = Boolean(config && config.baseUrl && config.keyConfigured && selectedModel)
 
-  async function loadConfig(): Promise<void> {
+  const loadConfig = useCallback(async (): Promise<void> => {
     setConfigLoading(true)
     try {
       const next = await wechatApi.getAiConfig(account.id)
@@ -389,96 +343,13 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
       setSelectedReasoning(next.reasoning || '')
     }
     catch (e) {
+      setConfigError(false)
       setError((e as Error).message || String(e))
     }
     finally {
       setConfigLoading(false)
     }
-  }
-
-  function openSettings(): void {
-    setPickerOpen(false)
-    setSettingsError('')
-    setSettingsNotice('')
-    setFormBaseUrl(config?.baseUrl ?? '')
-    setFormApiKey('')
-    setFormModels([...(config?.models ?? [])])
-    setFormModel(config?.model || config?.models[0] || '')
-    setFormReasoning(config?.reasoning ?? '')
-    setNewModel('')
-    setSettingsOpen(true)
-  }
-
-  function addModel(): void {
-    const name = newModel.trim()
-    if (!name)
-      return
-    if (!formModels.includes(name))
-      setFormModels(list => [...list, name])
-    setNewModel('')
-  }
-
-  function removeModel(name: string): void {
-    const next = formModels.filter(model => model !== name)
-    setFormModels(next)
-    if (formModel === name)
-      setFormModel(next[0] ?? '')
-  }
-
-  async function saveSettings(): Promise<void> {
-    setSaving(true)
-    setSettingsError('')
-    setSettingsNotice('')
-    try {
-      await wechatApi.saveAiConfig(account.id, {
-        baseUrl: formBaseUrl.trim(),
-        // An empty key keeps the key the daemon already stored; never echo it back.
-        apiKey: formApiKey.trim() || undefined,
-        models: formModels,
-        model: formModel || formModels[0] || '',
-        reasoning: formReasoning,
-      })
-      setSettingsNotice(t('已保存。'))
-      await loadConfig()
-    }
-    catch (e) {
-      setSettingsError((e as Error).message || String(e))
-    }
-    finally {
-      setSaving(false)
-    }
-  }
-
-  async function pullModels(): Promise<void> {
-    // Save the form first: pulling models depends on the stored base URL and key.
-    setSaving(true)
-    setSettingsError('')
-    try {
-      await wechatApi.saveAiConfig(account.id, {
-        baseUrl: formBaseUrl.trim(),
-        apiKey: formApiKey.trim() || undefined,
-        models: formModels,
-        model: formModel || formModels[0] || '',
-        reasoning: formReasoning,
-      })
-      const { models } = await wechatApi.refreshAiModels(account.id)
-      if (models.length) {
-        setFormModels(models)
-        if (!formModel || !models.includes(formModel))
-          setFormModel(models[0])
-        setSettingsNotice(t('已拉取 {count} 个模型。', { count: models.length }))
-      }
-      else {
-        setSettingsNotice(t('服务未返回模型列表，可手动添加。'))
-      }
-    }
-    catch (e) {
-      setSettingsError((e as Error).message || String(e))
-    }
-    finally {
-      setSaving(false)
-    }
-  }
+  }, [account.id])
 
   async function changeModel(model: string): Promise<void> {
     setSelectedModel(model)
@@ -491,6 +362,7 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
           model,
           reasoning: selectedReasoning,
         })
+        emitAiConfigChanged(account.id)
       }
       catch {
         // A failed selection does not block the conversation; settings save it again.
@@ -508,6 +380,7 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
           model: selectedModel,
           reasoning,
         })
+        emitAiConfigChanged(account.id)
       }
       catch {
         // A failed selection does not block the conversation; settings save it again.
@@ -562,13 +435,14 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
     if (!text || streaming)
       return
     if (!configured) {
-      setError(t('请先点击右上角设置，配置 AI 服务地址、API Key 和模型。'))
-      openSettings()
+      setConfigError(true)
+      setError(t('请先到左下角 设置 → AI 设置，配置服务地址、API Key 和模型。'))
       return
     }
     const current = activeSession
     if (!current)
       return
+    setConfigError(false)
     setError('')
     setDraft('')
     const reply: AiMessage = { role: 'assistant', content: '', pending: true }
@@ -662,7 +536,16 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
     stopStreaming()
     loadSessions()
     void loadConfig()
-  }, [account.id])
+  }, [account.id, loadConfig])
+
+  useEffect(() => {
+    // A provider save elsewhere (AI settings) updates the header, picker and
+    // configured banner without a page reload.
+    return subscribeAiConfigChanged((id) => {
+      if (id === account.id)
+        void loadConfig()
+    })
+  }, [account.id, loadConfig])
 
   useEffect(() => {
     // Same payload the Vue deep watcher wrote on every session change. Skip
@@ -743,7 +626,7 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
                 {t('清空对话')}
               </button>
             )}
-            <button className="ai-icon-button" type="button" title={t('AI 设置')} onClick={openSettings}>
+            <button className="ai-icon-button" type="button" title={t('AI 设置')} onClick={() => openAiSettings()}>
               <Icon name="settings" size={17} />
             </button>
           </div>
@@ -848,8 +731,11 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
                   <div className="ai-empty-icon"><Icon name="gpt" size={30} /></div>
                   <p>{t('开始与 AI 助手的新对话。')}</p>
                   <p>
-                    {t('发送前请在右上角设置里配置 OpenAI 兼容的服务地址、API Key 与模型。')}
+                    {t('发送前请先配置 OpenAI 兼容的服务地址、API Key 与模型。')}
                   </p>
+                  <button className="ai-ghost" type="button" onClick={() => openAiSettings()}>
+                    {t('去 AI 设置')}
+                  </button>
                 </div>
               )}
 
@@ -884,6 +770,11 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
                 <div className="ai-error">
                   <Icon name="alert" size={13} />
                   <span>{error}</span>
+                  {configError && (
+                    <button className="ai-ghost" type="button" onClick={() => openAiSettings()}>
+                      {t('去 AI 设置')}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -963,7 +854,11 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
                           </button>
                         ))}
                       </div>
-                      <button className="ai-picker-add" type="button" onClick={openSettings}>
+                      <button
+                        className="ai-picker-add"
+                        type="button"
+                        onClick={() => { setPickerOpen(false); openAiSettings() }}
+                      >
                         <Icon name="settings" size={14} />
                         {t('添加模型 / AI 设置')}
                       </button>
@@ -976,136 +871,6 @@ export default function AiChatPanel({ account }: AiChatPanelProps) {
         </div>
       </section>
 
-      {settingsPresence.mounted && createPortal(
-        <div
-          className="ai-settings-backdrop"
-          data-closing={settingsPresence.closing ? 'true' : undefined}
-          onClick={event => { if (event.target === event.currentTarget) setSettingsOpen(false) }}
-        >
-          <div className="ai-settings" role="dialog" aria-label={t('AI 设置')}>
-            <header className="ai-settings-head">
-              <h3>{t('AI 设置')}</h3>
-              <button
-                className="ai-icon-button"
-                type="button"
-                title={t('关闭')}
-                onClick={() => setSettingsOpen(false)}
-              >
-                <Icon name="close" size={15} />
-              </button>
-            </header>
-
-            <div className="ai-settings-body">
-              <label className="ai-field">
-                <span>{t('服务地址（OpenAI 兼容 base URL）')}</span>
-                <input
-                  type="text"
-                  value={formBaseUrl}
-                  onChange={event => setFormBaseUrl(event.target.value)}
-                  placeholder="https://api.openai.com/v1"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-
-              <label className="ai-field">
-                <span>
-                  {'API Key '}
-                  {config?.keyConfigured ? t('（已配置，留空保持不变）') : ''}
-                </span>
-                <input
-                  type="password"
-                  value={formApiKey}
-                  onChange={event => setFormApiKey(event.target.value)}
-                  placeholder={config?.keyConfigured ? '••••••••' : 'sk-…'}
-                  autoComplete="new-password"
-                />
-              </label>
-
-              <div className="ai-field">
-                <span>{t('模型列表')}</span>
-                <div className="ai-model-tags">
-                  {formModels.map(model => (
-                    <span key={model} className="ai-model-tag">
-                      {model}
-                      <button
-                        type="button"
-                        title={t('移除 {name}', { name: model })}
-                        onClick={() => removeModel(model)}
-                      >
-                        <Icon name="close" size={11} />
-                      </button>
-                    </span>
-                  ))}
-                  {!formModels.length && (
-                    <span className="ai-model-empty">{t('暂无模型，可手动添加或从服务拉取')}</span>
-                  )}
-                </div>
-                <div className="ai-model-add">
-                  <input
-                    type="text"
-                    value={newModel}
-                    onChange={event => setNewModel(event.target.value)}
-                    placeholder={t('添加模型 id，如 gpt-4o-mini')}
-                    autoComplete="off"
-                    spellCheck={false}
-                    onKeyDown={(event) => {
-                      if (event.key !== 'Enter')
-                        return
-                      event.preventDefault()
-                      addModel()
-                    }}
-                  />
-                  <button type="button" disabled={!newModel.trim()} onClick={addModel}>{t('添加')}</button>
-                  <button type="button" disabled={saving || !formBaseUrl.trim()} onClick={() => void pullModels()}>
-                    {fetchingModels ? t('拉取中…') : t('从服务拉取')}
-                  </button>
-                </div>
-              </div>
-
-              <label className="ai-field">
-                <span>{t('当前模型')}</span>
-                <select value={formModel} onChange={event => setFormModel(event.target.value)}>
-                  {formModels.map(model => <option key={model} value={model}>{model}</option>)}
-                </select>
-              </label>
-
-              <label className="ai-field">
-                <span>{t('思考程度（发送 reasoning_effort；「默认」不发送）')}</span>
-                <select value={formReasoning} onChange={event => setFormReasoning(event.target.value)}>
-                  <option value="">{t('默认（不发送）')}</option>
-                  <option value="minimal">{t('minimal — 极简')}</option>
-                  <option value="low">{t('low — 低')}</option>
-                  <option value="medium">{t('medium — 中')}</option>
-                  <option value="high">{t('high — 高')}</option>
-                </select>
-              </label>
-
-              {settingsError
-                ? (
-                  <div className="ai-error">
-                    <Icon name="alert" size={13} />
-                    <span>{settingsError}</span>
-                  </div>
-                )
-                : settingsNotice ? <div className="ai-notice">{settingsNotice}</div> : null}
-            </div>
-
-            <footer className="ai-settings-foot">
-              <button type="button" onClick={() => setSettingsOpen(false)}>{t('取消')}</button>
-              <button
-                type="button"
-                className="ai-primary"
-                disabled={saving || !formBaseUrl.trim() || !formModels.length}
-                onClick={() => void saveSettings()}
-              >
-                {saving ? t('保存中…') : t('保存')}
-              </button>
-            </footer>
-          </div>
-        </div>,
-        document.body,
-      )}
-    </>
+      </>
   )
 }
