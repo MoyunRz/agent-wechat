@@ -6,7 +6,7 @@ scene account-menu | route /{server}/{account}/chats, viewports desktop | The ac
 scene add-contact | route /{server}/{account}/new-chat, viewports desktop+narrow | Server discovery and the greeting and privacy choices shown before a friend request is sent.
 scene ai-chat | route /{server}/{account}/chats, viewports desktop+narrow | The AI chat panel, opened from the rail, with no service configured yet.
 scene ai-sessions | route /{server}/{account}/chats, viewports narrow | The AI session list on a phone, with the new-conversation button and the archived section.
-scene ai-settings | route /{server}/{account}/chats, viewports narrow | The AI service settings dialog on a phone, with its model and reasoning selects.
+scene ai-settings | route /{server}/{account}/chats, viewports narrow | The AI settings form for the current WeChat account, opened from the conversation header.
 scene channels-quoted-card | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | A reply quoting a Channels video, showing the sender, publisher and description text without any media controls.
 scene channels-video-player | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | The Channels video viewer while its download is halfway, showing the progress bar and byte counts.
 scene chat-filters | route /{server}/{account}/chats, viewports desktop+compact | The conversation filter tabs, the collapsed service categories and their unread badges.

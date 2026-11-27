@@ -1297,7 +1297,7 @@ export const scenes = [
   {
     name: "ai-settings",
     route: "chats",
-    description: "The AI service settings dialog on a phone, with its model and reasoning selects.",
+    description: "The AI settings form for the current WeChat account, opened from the conversation header.",
     viewports: ["narrow"],
     setup: standardWorld,
     target: () => ({ account: ACCOUNT.id }),
@@ -1309,7 +1309,10 @@ export const scenes = [
       const panel = page.locator(".ai-page");
       await expect(panel).toBeVisible();
       await panel.locator(".ai-head .ai-icon-button").click();
-      await expect(page.locator(".ai-settings")).toBeVisible();
+      await expect(page.locator(".settings-overlay")).toBeVisible();
+      await expect(page.locator(".settings-modal")).toBeVisible();
+      await expect(page.locator(".settings-modal .ai-settings-form")).toBeVisible();
+      await expect(page.locator(".ai-settings")).toHaveCount(0);
     },
   },
   {
