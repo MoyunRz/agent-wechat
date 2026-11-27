@@ -67,12 +67,13 @@ async function flushMicrotasks(): Promise<void> {
 async function armAutomation(
   at: number,
   configure: (doc: ReturnType<typeof defaultSupportRulesDocument>) => void = () => {},
+  sendState: 'accepted' | 'needs_review' = 'accepted',
 ): Promise<void> {
   vi.spyOn(wechatApi, 'aiChatCompletions').mockResolvedValue(new Response(JSON.stringify({
     choices: [{ message: { content: 'A safe reply' } }],
   }), { headers: { 'content-type': 'application/json' } }))
   vi.spyOn(wechatApi, 'sendText').mockResolvedValue({
-    id: 'send-1', accountId: ACCOUNT, destination: AUTO_THREAD, state: 'accepted',
+    id: 'send-1', accountId: ACCOUNT, destination: AUTO_THREAD, state: sendState,
     clientId: 'client-1', serverId: 'server-1', errorCode: null,
     createdAt: new Date(at).toISOString(),
   } as never)
@@ -85,7 +86,7 @@ async function armAutomation(
     updatedAt: null,
   })
   vi.spyOn(wechatApi, 'getSend').mockResolvedValue({
-    id: 'send-1', accountId: ACCOUNT, destination: AUTO_THREAD, state: 'accepted',
+    id: 'send-1', accountId: ACCOUNT, destination: AUTO_THREAD, state: sendState,
     clientId: 'client-1', serverId: 'server-1', errorCode: null,
     createdAt: new Date(at).toISOString(),
   } as never)
@@ -490,5 +491,45 @@ describe('decision records of the automatic reply path', () => {
     expect(decidedReason()).toBe('sent')
     expect(wechatApi.sendText).toHaveBeenCalledTimes(1)
     expect(loadSentLedger(ACCOUNT, NOW).threads[AUTO_THREAD]).toEqual([NOW])
+  })
+
+  it('records needs_review when the daemon parks the intent for a human', async () => {
+    await armAutomation(NOW, () => {}, 'needs_review')
+
+    expect(decidedReason()).toBe('needs_review')
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'needs_review', result: 'failed' })
+    expect(wechatApi.sendText).toHaveBeenCalledTimes(1)
+    // A parked intent was never accepted, so it must not spend the frequency
+    // ledger (C2.5: only the terminal `accepted` state writes one entry).
+    expect(loadSentLedger(ACCOUNT, NOW).threads[AUTO_THREAD] ?? []).toEqual([])
+  })
+
+  it('records duplicate_intent when the same message is replayed after a send', async () => {
+    await armAutomation(NOW)
+    expect(decidedReason()).toBe('sent')
+
+    // The replay regenerates before step 10, so the completion mock has to hand
+    // out a fresh Response: a body can only be consumed once.
+    vi.mocked(wechatApi.aiChatCompletions).mockImplementation(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: 'A safe reply' } }],
+    }), { headers: { 'content-type': 'application/json' } }))
+    // Replaying the same message id after the per-thread pacing interval keeps
+    // the stable idempotency key unchanged, so step 10 refuses a second send.
+    const replayAt = NOW + 31 * SECOND
+    vi.setSystemTime(replayAt)
+    noteSupportAutoIncoming({
+      accountId: ACCOUNT,
+      threadId: AUTO_THREAD,
+      threadName: 'Gap Customer',
+      messageId: 'msg-1',
+      at: replayAt,
+    })
+    wakeSupportAuto()
+    await flushMicrotasks()
+
+    expect(decidedReason()).toBe('duplicate_intent')
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'duplicate_intent', result: 'skipped' })
+    expect(wechatApi.sendText).toHaveBeenCalledTimes(1)
+    expect(loadSentLedger(ACCOUNT, replayAt).threads[AUTO_THREAD]).toEqual([NOW])
   })
 })
