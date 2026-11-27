@@ -278,3 +278,55 @@ describe('friend-accept ledger', () => {
     expect(loadSentLedger(ACCOUNT, acceptedAt + DAY).friendAccepts).toEqual([])
   })
 })
+
+describe('per-bucket capacity of the send ledger', () => {
+  // W2 case L-6: the 500-stamp ceiling was only ever asserted for a `threads`
+  // bucket, so the two group buckets could have grown unbounded without a test
+  // noticing. A single group target fills `groups`, `accountGroups` and
+  // `threads` with the same stamps, which is what the ceiling has to hold for.
+  it('caps the account group bucket at 500 entries, dropping the oldest group send first', () => {
+    expect(() => {
+      for (let index = 0; index <= SENT_BUCKET_LIMIT; index += 1)
+        recordSend({ accountId: ACCOUNT, ...GROUP_TARGET, at: NOW + index })
+    }).not.toThrow()
+
+    const last = NOW + SENT_BUCKET_LIMIT
+    const ledger = loadSentLedger(ACCOUNT, last)
+    expect(ledger.accountGroups).toHaveLength(SENT_BUCKET_LIMIT)
+    expect(ledger.accountGroups[0]).toBe(NOW + 1)
+    expect(ledger.accountGroups.at(-1)).toBe(last)
+    // C9 reads this scope, so the ceiling is what bounds the account-wide count.
+    expect(sentScopes(ACCOUNT, GROUP_TARGET, last).accountSentAt).toHaveLength(SENT_BUCKET_LIMIT)
+  })
+
+  it('caps a single group bucket at 500 entries while the other buckets keep counting', () => {
+    for (let index = 0; index <= SENT_BUCKET_LIMIT; index += 1)
+      recordSend({ accountId: ACCOUNT, ...GROUP_TARGET, at: NOW + index })
+
+    const last = NOW + SENT_BUCKET_LIMIT
+    const ledger = loadSentLedger(ACCOUNT, last)
+    expect(ledger.groups['@chatroom-a']).toHaveLength(SENT_BUCKET_LIMIT)
+    expect(ledger.groups['@chatroom-a'][0]).toBe(NOW + 1)
+    // C8 reads the per-group scope, so the same ceiling bounds that layer too.
+    expect(sentScopes(ACCOUNT, GROUP_TARGET, last).groupSentAt).toHaveLength(SENT_BUCKET_LIMIT)
+    // `account` is the capacity/eviction list: it takes the same 500 ceiling and
+    // still holds one stamp per group send, direct or not.
+    expect(ledger.account).toHaveLength(SENT_BUCKET_LIMIT)
+    expect(countAll(ledger)).toBeLessThanOrEqual(SENT_DOCUMENT_LIMIT)
+  })
+
+  it('keeps direct sends out of the capped group buckets when both are full', () => {
+    for (let index = 0; index <= SENT_BUCKET_LIMIT; index += 1)
+      recordSend({ accountId: ACCOUNT, ...GROUP_TARGET, at: NOW + index })
+    const last = NOW + SENT_BUCKET_LIMIT
+
+    // A direct send on top of a full group ledger must not displace a group stamp
+    // from the C9 feed, and must not appear in it either.
+    recordSend({ accountId: ACCOUNT, ...DIRECT_TARGET, at: last + 1 })
+    const ledger = loadSentLedger(ACCOUNT, last + 1)
+    expect(ledger.accountGroups).toHaveLength(SENT_BUCKET_LIMIT)
+    expect(ledger.accountGroups).not.toContain(last + 1)
+    expect(ledger.threads['wxid_direct']).toEqual([last + 1])
+    expect(sentScopes(ACCOUNT, DIRECT_TARGET, last + 1).accountSentAt).toHaveLength(SENT_BUCKET_LIMIT)
+  })
+})
