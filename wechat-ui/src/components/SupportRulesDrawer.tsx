@@ -1399,11 +1399,11 @@ export default function SupportRulesDrawer({
           <RuleRow
             code="A10"
             item="A10"
-            label={t('单会话每小时上限')}
+            label={t('单会话最近 60 分钟上限')}
             hint={t('达到上限后这个会话停止自动回复并转入待处理。')}
           >
             <ChoiceSelect
-              label={t('单会话每小时上限')}
+              label={t('单会话最近 60 分钟上限')}
               value={numberToChoice(draft.A10)}
               choices={limitChoices([5, 10, 20], t, true)}
               onChange={value => patchRules({ A10: choiceToNumber(value) })}
@@ -1413,11 +1413,11 @@ export default function SupportRulesDrawer({
           <RuleRow
             code="A11"
             item="A11"
-            label={t('单客户 24 小时上限')}
-            hint={t('同一客户在 24 小时内可以收到的自动回复条数。')}
+            label={t('单客户最近 24 小时上限')}
+            hint={t('同一客户在最近 24 小时内可以收到的自动回复条数。')}
           >
             <ChoiceSelect
-              label={t('单客户 24 小时上限')}
+              label={t('单客户最近 24 小时上限')}
               value={numberToChoice(draft.A11)}
               choices={limitChoices([10, 30, 50], t, true)}
               onChange={value => patchRules({ A11: choiceToNumber(value) })}
@@ -1531,18 +1531,18 @@ export default function SupportRulesDrawer({
             changeWelcomeFriend,
           )}
 
-          <RuleRow code="B6" item="B6" label={t('每小时上限')} hint={t('每小时最多自动通过的申请数。')}>
+          <RuleRow code="B6" item="B6" label={t('最近 60 分钟上限')} hint={t('最近 60 分钟内最多自动通过的申请数。')}>
             <ChoiceSelect
-              label={t('每小时上限')}
+              label={t('最近 60 分钟上限')}
               value={String(draft.B6)}
               choices={limitChoices([3, 5, 10, 20], t)}
               onChange={value => patchRules({ B6: Number(value) })}
             />
           </RuleRow>
 
-          <RuleRow code="B7" item="B7" label={t('24 小时上限')} hint={t('每天最多自动通过的申请数。')}>
+          <RuleRow code="B7" item="B7" label={t('最近 24 小时上限')} hint={t('最近 24 小时内最多自动通过的申请数。')}>
             <ChoiceSelect
-              label={t('24 小时上限')}
+              label={t('最近 24 小时上限')}
               value={String(draft.B7)}
               choices={limitChoices([10, 20, 50], t)}
               onChange={value => patchRules({ B7: Number(value) })}
@@ -1733,9 +1733,9 @@ export default function SupportRulesDrawer({
             </div>
           </RuleRow>
 
-          <RuleRow code="C8" item="C8" label={t('单群每小时上限')} hint={t('单个群每小时最多自动回复的条数。')}>
+          <RuleRow code="C8" item="C8" label={t('单群最近 60 分钟上限')} hint={t('单个群在最近 60 分钟内最多自动回复的条数。')}>
             <ChoiceSelect
-              label={t('单群每小时上限')}
+              label={t('单群最近 60 分钟上限')}
               value={String(draft.C8)}
               choices={limitChoices([3, 6, 10, 20], t)}
               onChange={value => patchRules({ C8: Number(value) })}
@@ -1745,11 +1745,11 @@ export default function SupportRulesDrawer({
           <RuleRow
             code="C9"
             item="C9"
-            label={t('账号跨群每小时上限')}
-            hint={t('本账号在所有客服群里每小时最多自动回复的条数。')}
+            label={t('账号跨群最近 60 分钟上限')}
+            hint={t('本账号在所有客服群里最近 60 分钟内最多自动回复的条数。')}
           >
             <ChoiceSelect
-              label={t('账号跨群每小时上限')}
+              label={t('账号跨群最近 60 分钟上限')}
               value={String(draft.C9)}
               choices={limitChoices([10, 20, 50], t)}
               onChange={value => patchRules({ C9: Number(value) })}
@@ -1813,7 +1813,7 @@ export default function SupportRulesDrawer({
             code="D9"
             item="D9"
             label={t('自动分析时机')}
-            hint={t('单会话每小时最多自动分析 3 次；随时也可以在会话里手动重新分析。')}
+            hint={t('单会话最近 60 分钟内最多自动分析 3 次；随时也可以在会话里手动重新分析。')}
           >
             <div className="support-rules-checks">
               <CheckBox

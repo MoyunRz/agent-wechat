@@ -259,25 +259,25 @@ describe('SupportRulesConfirm', () => {
       C9: 20,
     }
     await open('reply', rules)
-    expect(dialogText()).toContain('单会话每小时上限：5')
-    expect(dialogText()).toContain('单客户 24 小时上限：不限')
+    expect(dialogText()).toContain('单会话最近 60 分钟上限：5')
+    expect(dialogText()).toContain('单客户最近 24 小时上限：不限')
     expect(dialogText()).toContain('人工发言后暂停：直到手动恢复')
     await close()
 
     await open('group-reply', rules)
-    expect(dialogText()).toContain('单群每小时上限：3')
-    expect(dialogText()).toContain('账号跨群每小时上限：20')
+    expect(dialogText()).toContain('单群最近 60 分钟上限：3')
+    expect(dialogText()).toContain('账号跨群最近 60 分钟上限：20')
     expect(dialogText()).toContain('仅选定客服群的文本 @ 消息触发；人工发言后暂停。')
     await close()
 
     await open('friend', rules)
-    expect(dialogText()).toContain('每小时上限：10')
-    expect(dialogText()).toContain('24 小时上限：50')
+    expect(dialogText()).toContain('最近 60 分钟上限：10')
+    expect(dialogText()).toContain('最近 24 小时上限：50')
     await close()
 
     await open('mention-all', rules)
-    expect(dialogText()).toContain('单群每小时上限：3')
-    expect(dialogText()).toContain('账号跨群每小时上限：20')
+    expect(dialogText()).toContain('单群最近 60 分钟上限：3')
+    expect(dialogText()).toContain('账号跨群最近 60 分钟上限：20')
     expect(dialogText()).toContain('我了解群聊刷屏风险，仍要响应 @所有人。')
     await close()
   })
