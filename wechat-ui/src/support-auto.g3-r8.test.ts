@@ -30,8 +30,13 @@ import {
   setThreadOverride,
 } from './support-rules'
 import { updateSupportThread } from './support'
-import { wechatApi } from './api'
-import { refreshSupportAiConfig, resetSupportAiConfig } from './support-ai-config'
+import { wechatApi, type AiConfig } from './api'
+import {
+  refreshSupportAiConfig,
+  resetSupportAiConfig,
+  supportAiConfigured,
+  supportAiGate,
+} from './support-ai-config'
 
 const captured = vi.hoisted(() => ({
   executors: null as null | AutoExecutor[],
@@ -89,6 +94,26 @@ function forcedOnWithoutAi(): void {
   saveSupportRules(ACCOUNT, doc)
   markThread()
   setThreadOverride(ACCOUNT, THREAD, 'on')
+}
+
+/**
+ * The R-8 shape itself: the daemon completion gate only checks `baseUrl`
+ * (`actions.rs:215-217`), so a configured URL plus a stored key with no model at
+ * all is a response the daemon hands out happily. `unconfiguredAi()` cannot prove
+ * the front end blocks it, because that stub is closed on all three conditions at
+ * once; deleting the model term from `aiConfigured()` leaves those tests green.
+ * This stub isolates the missing-model dimension so the gate is pinned on exactly
+ * the combination 方案 G-3 names.
+ */
+function r8DaemonSuperset(): AiConfig {
+  return {
+    baseUrl: 'https://ai.example.test',
+    models: [],
+    model: '',
+    reasoning: '',
+    keyConfigured: true,
+    updatedAt: null,
+  }
 }
 
 function unconfiguredAi() {
@@ -169,6 +194,52 @@ describe('R-8: forced-on thread with an unconfigured AI upstream', () => {
     expect(executor().pendingDueAt(THREAD)).toBe(NOW + SILENT_8)
 
     vi.mocked(wechatApi.getAiConfig).mockResolvedValue(unconfiguredAi())
+    await refreshSupportAiConfig(ACCOUNT)
+    vi.setSystemTime(NOW + SILENT_8)
+    wakeSupportAuto()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(60 * SECOND)
+    await flushPromises()
+
+    expectNoCompletionsAndNoSend()
+    expect(wechatApi.listMessages).not.toHaveBeenCalled()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'ai_not_configured', result: 'skipped' })
+  })
+})
+
+describe('R-8: baseUrl and key present, model missing (the daemon-superset shape)', () => {
+  it('blocks at arrival even though the daemon would serve this configuration', async () => {
+    forcedOnWithoutAi()
+    vi.mocked(wechatApi.getAiConfig).mockResolvedValue(r8DaemonSuperset())
+    await refreshSupportAiConfig(ACCOUNT)
+
+    // The whole point of R-8: this configuration passes the daemon completion
+    // gate, so the front end is the only thing standing between it and a
+    // completion request. The cached gate must read it as closed.
+    expect(supportAiGate(ACCOUNT)).toMatchObject({ loaded: true, configured: false })
+    expect(supportAiConfigured(ACCOUNT)).toBe(false)
+
+    ensureSupportAuto(ACCOUNT)
+    spyTransport()
+    incoming('r8-no-model')
+    await vi.advanceTimersByTimeAsync(60 * SECOND)
+    await flushPromises()
+
+    expectNoCompletionsAndNoSend()
+    expect(wechatApi.listMessages).not.toHaveBeenCalled()
+    expect(executor().pendingDueAt(THREAD)).toBeNull()
+    expect(loadAutoRecords(ACCOUNT)[0]).toMatchObject({ reason: 'ai_not_configured', result: 'skipped' })
+  })
+
+  it('drops the queued deadline when only the model disappears before the due run', async () => {
+    forcedOnWithoutAi()
+    ensureSupportAuto(ACCOUNT)
+    spyTransport()
+    incoming('r8-no-model-due', NOW)
+    await flushPromises()
+    expect(executor().pendingDueAt(THREAD)).toBe(NOW + SILENT_8)
+
+    vi.mocked(wechatApi.getAiConfig).mockResolvedValue(r8DaemonSuperset())
     await refreshSupportAiConfig(ACCOUNT)
     vi.setSystemTime(NOW + SILENT_8)
     wakeSupportAuto()
