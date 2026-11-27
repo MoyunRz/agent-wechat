@@ -223,6 +223,80 @@ function enc(value: string): string {
   return encodeURIComponent(value)
 }
 
+/**
+ * One pending inbound friend request. The daemon derives the list from stored
+ * type-37 messages (`GET /v1/accounts/{a}/friend-requests` returns `{ items }`);
+ * the request material itself (encrypt username, ticket, scene) stays server-side.
+ * 待处理的好友申请条目（daemon 从存储的 37 类型消息派生，申请材料只留在服务端）。
+ */
+export type FriendRequestItem = {
+  /** Stored type-37 message id; never use this as the route parameter. */
+  id: string
+  /** Applicant username; this is the route parameter for preflight/accept/decline. */
+  username: string
+  nickname: string | null
+  alias: string | null
+  greeting: string | null
+  avatar: string | null
+  hasScene: boolean
+  scene: number | null
+  createdAt: string | null
+}
+
+/** Body of the friend-request list route. */
+export type FriendRequestList = {
+  items: FriendRequestItem[]
+}
+
+/**
+ * Dry-run acceptance check for one applicant's newest stored request. It reads
+ * saved state only and never contacts WeChat.
+ * 单个申请人的受理前预检（只读本地状态，不访问微信服务器）。
+ */
+export type FriendRequestPreflight = {
+  username: string
+  found: boolean
+  ready: boolean
+  dryRun: true
+  /** `not_pending` | `already_handled` | `already_friends` | `gate_closed` | `missing_scene` */
+  blocking: string[]
+  scene?: number | null
+  nickname?: string | null
+  greeting?: string | null
+  hasV3?: boolean
+  hasV4?: boolean
+}
+
+/**
+ * Live group as listed by the read-only `GET /v1/accounts/{a}/groups`. The route
+ * returns no member count, so none is modelled here.
+ * 群列表条目；该路由不返回成员数，这里也不臆造一个。
+ */
+export type GroupSummary = {
+  id: string
+  roomId: string
+  displayName: string | null
+  ownerId: string | null
+  announcement?: string | null
+  version?: string
+}
+
+/**
+ * `NativeGroupPage.items` is an untagged union: a live group, or a tombstone
+ * `{ id, deleted: true, version }` that keeps a removed group's place in the page.
+ */
+type GroupPageItem = (GroupSummary & { deleted?: boolean }) | { id: string, deleted: true, version?: string }
+
+/** Tombstones are placeholders, not groups; callers only ever see live groups. */
+function isLiveGroup(item: GroupPageItem): item is GroupSummary {
+  return item.deleted !== true
+}
+
+/** Page size for the group list; the daemon accepts a limit of 1 to 200. */
+const GROUP_LIST_DEFAULT_LIMIT = 50
+const GROUP_LIST_MIN_LIMIT = 1
+const GROUP_LIST_MAX_LIMIT = 200
+
 /** daemon 全局 AI 助手配置（读取态）；API key 永不回传，只有 keyConfigured。 */
 export type AiConfig = {
   baseUrl: string
@@ -516,6 +590,61 @@ export const wechatApi = {
     )
   },
 
+  /**
+   * Pending inbound friend requests, newest first. Each item's `id` is the stored
+   * type-37 message id, while the three routes below take the applicant's
+   * `username` — never pass a list item's `id` to them.
+   * 待处理的好友申请（最新在前）。列表项的 `id` 是存储的消息 id，
+   * 下面按申请人的路由要用 `username`，绝不能传列表项的 `id`。
+   */
+  async listFriendRequests(accountId: string): Promise<FriendRequestList> {
+    const page = await request<FriendRequestList>(`/accounts/${enc(accountId)}/friend-requests`)
+    return { items: page.items ?? [] }
+  },
+
+  /**
+   * Read-only check for one applicant before accepting. `username` is the
+   * applicant, not the list item's message `id`.
+   * Run this before `acceptFriendRequest` and treat `ready === false` or a
+   * non-empty `blocking` (`not_pending`, `already_handled`, `already_friends`,
+   * `gate_closed`, `missing_scene`) as "skip, do not accept".
+   */
+  preflightFriendRequest(accountId: string, username: string): Promise<FriendRequestPreflight> {
+    return request<FriendRequestPreflight>(
+      `/accounts/${enc(accountId)}/friend-requests/${enc(username)}/preflight`,
+    )
+  },
+
+  /**
+   * Accept one applicant's newest stored request. Call `preflightFriendRequest`
+   * first and skip the applicant when it is not ready. The route needs an
+   * `Idempotency-Key`, answers 202 with an operation, and does the work
+   * asynchronously: poll it with `getOperation(accountId, operation.id)`; this
+   * client does not poll. `username` is the applicant, not the message `id`.
+   */
+  acceptFriendRequest(accountId: string, username: string): Promise<Operation> {
+    return jsonRequest<Operation>(
+      `/accounts/${enc(accountId)}/friend-requests/${enc(username)}/accept`,
+      'POST',
+      {},
+      { 'Idempotency-Key': idempotencyKey('friend-accept') },
+    )
+  },
+
+  /**
+   * Decline one applicant's newest stored request. Same contract as
+   * `acceptFriendRequest`: preflight first, `Idempotency-Key` required, 202 with
+   * an operation to poll, and the applicant `username` as the route parameter.
+   */
+  declineFriendRequest(accountId: string, username: string): Promise<Operation> {
+    return jsonRequest<Operation>(
+      `/accounts/${enc(accountId)}/friend-requests/${enc(username)}/decline`,
+      'POST',
+      {},
+      { 'Idempotency-Key': idempotencyKey('friend-decline') },
+    )
+  },
+
   /** Change relationship privacy or the remark against the inspected version. */
   updateContact(
     accountId: string,
@@ -707,6 +836,37 @@ export const wechatApi = {
       body,
       { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('send') },
     )
+  },
+
+  /**
+   * 群列表（只读 `GET /accounts/{a}/groups`，只需 read 权限）：带游标翻页和可选的关键词搜索。
+   * 返回体是不加标签的联合，墓碑条目 `{ id, deleted: true, version }` 在这里过滤掉，只保留在册的群。
+   * Never call `POST /accounts/{a}/groups` — that is createGroup and would create a
+   * visible group on WeChat; this area exposes the read-only listing only.
+   */
+  async listGroups(
+    accountId: string,
+    options: { limit?: number, cursor?: string | null, search?: string } = {},
+  ): Promise<ListResponse<GroupSummary>> {
+    const wanted = options.limit
+    const requested = typeof wanted === 'number' && Number.isFinite(wanted)
+      ? Math.round(wanted)
+      : GROUP_LIST_DEFAULT_LIMIT
+    const limit = Math.min(Math.max(requested, GROUP_LIST_MIN_LIMIT), GROUP_LIST_MAX_LIMIT)
+    const params = new URLSearchParams({ limit: String(limit) })
+    const cursor = options.cursor?.trim()
+    if (cursor)
+      params.set('cursor', cursor)
+    const keyword = options.search?.trim()
+    if (keyword)
+      params.set('search', keyword)
+    const page = await request<ListResponse<GroupPageItem>>(
+      `/accounts/${enc(accountId)}/groups?${params.toString()}`,
+      { method: 'GET' },
+    )
+    // Preserve the daemon's order and cursor; tombstones only keep a place in the page.
+    const items = (page.items ?? []).filter(isLiveGroup)
+    return { items, nextCursor: page.nextCursor ?? null }
   },
 
   /** 群成员列表（本地 catalog 读，带游标翻页和可选的服端搜索）；用于成员目录和 @ 提及选择器。 */
