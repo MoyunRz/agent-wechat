@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultSupportRules, defaultSupportRulesDocument, saveSupportRules, setMasterEnabled } from './support-rules'
 import type { SupportRules, SupportRulesDocument } from './support-rules'
+import { clearHumanMessage, humanAtStorageKey, lastHumanAt, recordHumanMessage } from './support-human-at'
 import { getAutoRecordsSnapshot } from './support-records'
 import { sentLedgerStorageKey } from './support-sent-ledger'
 import { supportEligible } from './support'
@@ -94,11 +95,6 @@ function messageStub(overrides: Partial<Message> = {}): Message {
   }
 }
 
-/** A human utterance in the group, after the trigger. */
-const humanUtterance = (minutesOffset = -0.5): Message => (
-  messageStub({ id: 'msg-human', direction: 'outgoing', senderId: null, createdAt: stampAt(minutesOffset) })
-)
-
 const emptyLedger = (): GroupSendLedger => ({ groups: {}, accountGroups: [], dedup: {} })
 
 /** A ledger holding `count` send stamps in one group scope. */
@@ -119,7 +115,8 @@ type GateCase = {
   groupId?: string
   message?: Message | null
   ledger?: GroupSendLedger
-  recent?: readonly Message[]
+  /** Seed this group's human anchor at this stamp before the decision. */
+  humanAt?: number
   mentionsKnown?: boolean
   ackAccount?: boolean
   ackGroup?: boolean
@@ -127,15 +124,39 @@ type GateCase = {
   reason?: GroupRejectReason
 }
 
-const decide = (input: GateCase = {}) => groupAuto.decideGroupArrival({
+/** Drop the two authorities' rows so one decision cannot inherit the last one's state. */
+const resetGroupState = (): void => {
+  window.localStorage.removeItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))
+  window.localStorage.removeItem(humanAtStorageKey(ACCOUNT))
+}
+
+/** Decide against whatever the two authorities currently hold: no reset, no seed. */
+const decideRaw = (input: Partial<GroupArrivalInput> = {}) => groupAuto.decideGroupArrival({
   doc: docWith(),
+  accountId: ACCOUNT,
   groupId: GROUP,
   message: messageStub(),
   now: NOW,
   ledger: emptyLedger(),
   ...input,
-  name: undefined,
-} as GroupArrivalInput)
+})
+
+/** One isolated gate case: clear the authorities, seed the anchor the case asks for. */
+const decide = (input: Omit<GateCase, 'name' | 'reason'> = {}): ReturnType<typeof groupAuto.decideGroupArrival> => {
+  const { humanAt, ...gate } = input
+  resetGroupState()
+  if (typeof humanAt === 'number')
+    recordHumanMessage({ accountId: ACCOUNT, threadId: GROUP, at: humanAt })
+  return decideRaw(gate)
+}
+
+/** One incoming message whose text contains the configured hand-to-human keyword. */
+const keywordMessage = (body = '我要退款，马上'): Message => messageStub({ body })
+
+/** Drive the C7-c keyword hold for one account through the gate itself. */
+const holdGroup = (groupId = GROUP, accountId = ACCOUNT): void => {
+  decideRaw({ accountId, groupId, message: keywordMessage() })
+}
 
 /** Let one engine callback finish its message read. */
 const flush = async (): Promise<void> => {
@@ -177,19 +198,31 @@ describe('module isolation', () => {
     expect(source).not.toMatch(/from ['"]\.[^'"]*support-auto['"]/)
     expect(source).not.toMatch(/\brecordSend\b|\bsentScopes\b|\bloadSentLedger\b/)
     expect(source).not.toMatch(/sendText\s*\(|setTimeout|setInterval/)
+    // HARD RULE C3.2 plus this commit's boundary: the group module reads the human
+    // anchor authority and never writes it, and it never widens that document.
+    expect(source).not.toMatch(/recordHumanMessage/)
+    expect(source).not.toMatch(/HUMAN_AT_VERSION|HumanAtDocument/)
+    expect(source).not.toMatch(/writeDocument|clearAllHumanAt|setItem\(humanAtStorageKey/)
     const exported = Object.keys(groupAuto).sort()
     expect(exported).not.toContain('noteSupportAutoIncoming')
     expect(exported).toEqual([
       'GROUP_LEDGER_VERSION',
       'GROUP_MESSAGE_LIST_LIMIT',
+      'GROUP_RUNTIME_VERSION',
       'MENTIONS_STATE_KNOWN',
       'MESSAGE_TYPE_TEXT',
       '__groupAutoPendingForTests',
+      'clearGroupHumanHold',
       'clearGroupLedger',
       'decideGroupArrival',
+      'groupAutoRuntimeStorageKey',
+      'groupHumanHoldKeyword',
       'groupLedgerStorageKey',
+      'groupPauseState',
       'groupSentScopes',
       'installGroupAuto',
+      'isGroupHumanHoldActive',
+      'loadGroupAutoRuntime',
       'loadGroupLedger',
       'normalizeQuestionText',
       'recordGroupQuestion',
@@ -207,6 +240,11 @@ describe('module isolation', () => {
     expect(groupAuto.GROUP_LEDGER_VERSION).toBe(1)
     expect(groupAuto.groupLedgerStorageKey(ACCOUNT)).toBe(`support-group-sends:v1:${ACCOUNT}`)
     expect(groupAuto.groupLedgerStorageKey(ACCOUNT)).not.toBe(sentLedgerStorageKey(ACCOUNT))
+    // The runtime key is this module's own: not the ledger, not the anchor, not rules.
+    expect(groupAuto.GROUP_RUNTIME_VERSION).toBe(1)
+    expect(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT)).toBe(`wx-support-group-auto-${ACCOUNT}`)
+    expect(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT)).not.toBe(groupAuto.groupLedgerStorageKey(ACCOUNT))
+    expect(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT)).not.toBe(humanAtStorageKey(ACCOUNT))
   })
 
   /**
@@ -295,7 +333,8 @@ describe('gate reasons', () => {
     {
       title: 'protective guards',
       cases: [
-        { name: 'human spoke in the group moments ago', recent: [humanUtterance()], reason: 'human_pause' },
+        { name: 'human spoke in the group moments ago', humanAt: NOW - 30_000, reason: 'human_pause' },
+        { name: 'keyword hit holds the group', message: messageStub({ body: '我要退款，马上' }), reason: 'human_hold' },
         {
           name: 'same question answered moments ago',
           ledger: { ...emptyLedger(), dedup: { [GROUP]: { text: 'how do i request a refund?', at: NOW - 2 * MINUTE } } },
@@ -323,13 +362,14 @@ describe('gate reasons', () => {
     })
   }
 
-  it('covers all thirteen reject reasons', () => {
+  it('covers all fourteen reject reasons', () => {
     const seen = new Set(cases.map(testCase => testCase.reason))
     expect([...seen].sort()).toEqual([
       'duplicate_question',
       'group_master_off',
       'group_mode_off',
       'group_unselected',
+      'human_hold',
       'human_pause',
       'limited_account',
       'limited_group',
@@ -340,7 +380,7 @@ describe('gate reasons', () => {
       'not_incoming',
       'not_text',
     ])
-    expect(seen.size).toBe(13)
+    expect(seen.size).toBe(14)
   })
 
   it('accepts an addressed mention with every guard clear', () => {
@@ -375,15 +415,19 @@ describe('gate reasons', () => {
     expect(decide({ doc: docWith({ C1: false, C2: [unreadable] }) })).toEqual({ allow: false, reason: 'group_master_off' })
   })
 
-  it('skips a guard that is off and never counts its own send as a human utterance', () => {
-    const utterance = humanUtterance()
-    const stamp = Date.parse(utterance.createdAt!)
-    expect(decide({ doc: docWith({ C7: { enabled: false, pause: 5 } }), recent: [utterance] }).allow).toBe(true)
+  it('skips a guard that is off and never counts our own group send as a human anchor', () => {
+    expect(decide({ humanAt: NOW - 30_000, doc: docWith({ C7: { enabled: false, pause: 5 } }) }).allow).toBe(true)
     expect(decide({
       doc: docWith({ C6: { enabled: false, window: 10 } }),
       ledger: { ...emptyLedger(), dedup: { [GROUP]: { text: 'how do i request a refund?', at: NOW - MINUTE } } },
     }).allow).toBe(true)
-    expect(decide({ recent: [utterance], ledger: { groups: { [GROUP]: [stamp] }, accountGroups: [stamp], dedup: {} } }).allow).toBe(true)
+    // The ledger is the automatic send record; hard rule C3.2 keeps it out of the
+    // human anchor document, so a full group bucket never pauses the automation.
+    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW - 30_000 }, NOW)
+    const stampLedger = groupAuto.loadGroupLedger(ACCOUNT, NOW)
+    expect(stampLedger.groups[GROUP]).toEqual([NOW - 30_000])
+    expect(lastHumanAt(ACCOUNT, GROUP)).toBeNull()
+    expect(decide({ ledger: stampLedger }).allow).toBe(true)
   })
 
   it('fails closed on damaged rules data without reading the wall clock', () => {
@@ -468,7 +512,8 @@ describe('C12.1 switch truth table', () => {
   it('keeps every risk control on a forced-on row while C1 is off', () => {
     const cellSeven = () => docWith({ C1: false, C2: [groupRow({ mode: 'on' })] })
     expect(decide({ doc: cellSeven() })).toEqual({ allow: true, reason: 'eligible' })
-    expect(decide({ doc: cellSeven(), recent: [humanUtterance()] })).toEqual({ allow: false, reason: 'human_pause' })
+    expect(decide({ doc: cellSeven(), humanAt: NOW - 30_000 })).toEqual({ allow: false, reason: 'human_pause' })
+    expect(decide({ doc: cellSeven(), message: messageStub({ body: '我要退款，马上' }) })).toEqual({ allow: false, reason: 'human_hold' })
     expect(decide({ doc: docWith({ C1: false, C8: 3, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('group', 3) }))
       .toEqual({ allow: false, reason: 'limited_group' })
     expect(decide({ doc: docWith({ C1: false, C9: 10, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('account', 10) }))
@@ -490,7 +535,7 @@ describe('gate priority', () => {
   it('keeps a forced-on group inside C8 and C7', () => {
     expect(decide({ doc: docWith({ C8: 3, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('group', 3) }))
       .toEqual({ allow: false, reason: 'limited_group' })
-    expect(decide({ doc: docWith({ C2: [groupRow({ mode: 'on' })] }), recent: [humanUtterance()] }))
+    expect(decide({ doc: docWith({ C2: [groupRow({ mode: 'on' })] }), humanAt: NOW - 30_000 }))
       .toEqual({ allow: false, reason: 'human_pause' })
   })
 
@@ -499,6 +544,150 @@ describe('gate priority', () => {
     // an empty one allows, whichever way a direct budget is configured.
     expect(decide({ doc: docWith({ C8: 1 }), ledger: filledLedger('group', 1) }).allow).toBe(false)
     expect(decide({ doc: docWith({ C8: 1 }) }).allow).toBe(true)
+  })
+})
+
+/**
+ * W4 C12.2-3/4: the group pause is decided by the shared authorities, and the
+ * C7-c keyword hold is this module's own runtime state. The anchor document and
+ * `isHumanPauseActive` are never reimplemented here, so these cases pin that the
+ * group path only reads them: the durations, the `manual` hold and the boundary all
+ * come from `support-risk.ts` and `support-human-at.ts` unchanged.
+ */
+describe('PRD C7 pause over the human anchor', () => {
+  it('holds a manual pause until the anchor is cleared by hand', () => {
+    const doc = docWith({ C7: { enabled: true, pause: 'manual' } })
+    recordHumanMessage({ accountId: ACCOUNT, threadId: GROUP, at: NOW - 40 * MINUTE })
+    expect(decideRaw({ doc, now: NOW })).toEqual({ allow: false, reason: 'human_pause' })
+    // A manual pause ignores elapsed time; only dropping the anchor resumes the group.
+    expect(decideRaw({ doc, now: NOW + 3 * 60 * MINUTE })).toEqual({ allow: false, reason: 'human_pause' })
+    expect(clearHumanMessage(ACCOUNT, GROUP)).toBe(true)
+    expect(decideRaw({ doc, now: NOW + 3 * 60 * MINUTE })).toEqual({ allow: true, reason: 'eligible' })
+  })
+
+  it('keeps the numeric window exactly as `isHumanPauseActive` defines it', () => {
+    const doc = docWith({ C7: { enabled: true, pause: 30 } })
+    expect(decide({ doc, humanAt: NOW - 29 * MINUTE })).toEqual({ allow: false, reason: 'human_pause' })
+    expect(decide({ doc, humanAt: NOW - 31 * MINUTE })).toEqual({ allow: true, reason: 'eligible' })
+    // The boundary belongs to the authority: `now - lastHumanAt < pause * MINUTE_MS`.
+    expect(decide({ doc, humanAt: NOW - 30 * MINUTE })).toEqual({ allow: true, reason: 'eligible' })
+    expect(decide({ doc, humanAt: NOW - 30 * MINUTE + 1 })).toEqual({ allow: false, reason: 'human_pause' })
+  })
+
+  it('passes `off` when the row is disabled, so an anchor alone cannot block', () => {
+    expect(decide({ doc: docWith({ C7: { enabled: false, pause: 'manual' } }), humanAt: NOW - MINUTE }))
+      .toEqual({ allow: true, reason: 'eligible' })
+    expect(decide({ doc: docWith({ C7: { enabled: false, pause: 30 } }), humanAt: NOW - MINUTE }))
+      .toEqual({ allow: true, reason: 'eligible' })
+  })
+
+  it('reads one anchor per group and never answers on a missing accountId', () => {
+    recordHumanMessage({ accountId: ACCOUNT, threadId: GROUP, at: NOW - MINUTE })
+    expect(decideRaw({ doc: docWith({ C7: { enabled: true, pause: 'manual' } }) }))
+      .toEqual({ allow: false, reason: 'human_pause' })
+    // A different `@chatroom` id is a different anchor row, so it stays live.
+    const otherRow = docWith({ C7: { enabled: true, pause: 'manual' }, C2: [groupRow({ id: 'other@chatroom' })] })
+    expect(decideRaw({ doc: otherRow, groupId: 'other@chatroom' }))
+      .toEqual({ allow: true, reason: 'eligible' })
+    // Without an account there is no anchor to read; the gate still needs its evidence.
+    expect(decideRaw({ accountId: '' })).toEqual({ allow: true, reason: 'eligible' })
+    expect(decideRaw({ accountId: '', doc: docWith({ C8: 0 }) })).toEqual({ allow: false, reason: 'limited_group' })
+  })
+})
+
+describe('PRD C7-c keyword hold', () => {
+  it('holds the group past every pause duration until a person resumes it', () => {
+    resetGroupState()
+    const doc = docWith({ C7: { enabled: true, pause: 5 } })
+    recordHumanMessage({ accountId: ACCOUNT, threadId: GROUP, at: NOW - MINUTE })
+    // The hitting message is not answered, and it is what sets the hold.
+    expect(decideRaw({ doc, message: keywordMessage() })).toEqual({ allow: false, reason: 'human_hold' })
+    // The keyword row is runtime state only; the anchor document is untouched.
+    expect(lastHumanAt(ACCOUNT, GROUP)).toBe(NOW - MINUTE)
+    expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, GROUP)).toBe(true)
+    expect(groupAuto.groupHumanHoldKeyword(ACCOUNT, GROUP)).toBe('退款')
+    // Even with the anchor cleared and the 5-minute window long gone, the hold stays.
+    clearHumanMessage(ACCOUNT, GROUP)
+    expect(groupAuto.groupPauseState({ accountId: ACCOUNT, groupId: GROUP, now: NOW + 6 * MINUTE })).toBe('human-hold')
+    expect(decideRaw({ doc, now: NOW + 6 * MINUTE })).toEqual({ allow: false, reason: 'human_hold' })
+    // Resuming clears both halves at once, which is the only way out.
+    expect(groupAuto.clearGroupHumanHold(ACCOUNT, GROUP)).toBe(true)
+    expect(lastHumanAt(ACCOUNT, GROUP)).toBeNull()
+    expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, GROUP)).toBe(false)
+    expect(groupAuto.groupPauseState({ accountId: ACCOUNT, groupId: GROUP, now: NOW + 6 * MINUTE })).toBe('live')
+    expect(decideRaw({ doc, now: NOW + 6 * MINUTE })).toEqual({ allow: true, reason: 'eligible' })
+    expect(groupAuto.clearGroupHumanHold(ACCOUNT, GROUP)).toBe(false)
+    expect(() => groupAuto.clearGroupHumanHold('', GROUP)).not.toThrow()
+    expect(() => groupAuto.clearGroupHumanHold(ACCOUNT, '')).not.toThrow()
+  })
+
+  it('holds only for a configured keyword, case-folded, and never for a blank one', () => {
+    resetGroupState()
+    const english = docWith({ A4: ['refund'] })
+    expect(decideRaw({ doc: english, message: messageStub({ body: 'Please REFUND now' }) }))
+      .toEqual({ allow: false, reason: 'human_hold' })
+    expect(groupAuto.groupHumanHoldKeyword(ACCOUNT, GROUP)).toBe('refund')
+    // A blank keyword is ignored; a Latin keyword still needs its word boundary.
+    resetGroupState()
+    expect(decideRaw({ doc: docWith({ A4: [''] }), message: keywordMessage() }))
+      .toEqual({ allow: true, reason: 'eligible' })
+    expect(decideRaw({ doc: english, message: messageStub({ body: 'already refunded' }) }))
+      .toEqual({ allow: true, reason: 'eligible' })
+    // An empty keyword list holds nothing at all.
+    expect(decideRaw({ doc: docWith({ A4: [] }), message: keywordMessage() }))
+      .toEqual({ allow: true, reason: 'eligible' })
+  })
+
+  it('reports the state the drawer needs from the authorities alone', () => {
+    resetGroupState()
+    saveSupportRules(ACCOUNT, docWith({ C7: { enabled: true, pause: 30 } }))
+    expect(groupAuto.groupPauseState({ accountId: ACCOUNT, groupId: GROUP, now: NOW })).toBe('live')
+    recordHumanMessage({ accountId: ACCOUNT, threadId: GROUP, at: NOW - 10 * MINUTE })
+    expect(groupAuto.groupPauseState({ accountId: ACCOUNT, groupId: GROUP, now: NOW })).toBe('human-pause')
+    // A hold outranks the timed pause, and a blank scope is always reported live.
+    holdGroup()
+    expect(groupAuto.groupPauseState({ accountId: ACCOUNT, groupId: GROUP, now: NOW })).toBe('human-hold')
+    expect(groupAuto.groupPauseState({ accountId: '', groupId: GROUP })).toBe('live')
+    expect(groupAuto.groupPauseState({ accountId: ACCOUNT, groupId: '' })).toBe('live')
+    expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, 'other@chatroom')).toBe(false)
+    // Disabled C7 still shows the pause as live while a keyword hold outranks it.
+    saveSupportRules(ACCOUNT, docWith({ C7: { enabled: false, pause: 30 } }))
+    groupAuto.clearGroupHumanHold(ACCOUNT, GROUP)
+    expect(groupAuto.groupPauseState({ accountId: ACCOUNT, groupId: GROUP, now: NOW })).toBe('live')
+  })
+
+  it('keeps runtime state per account and reads damaged bytes as empty', () => {
+    const other = 'acct-group-other'
+    holdGroup(GROUP, other)
+    expect(groupAuto.isGroupHumanHoldActive(other, GROUP)).toBe(true)
+    expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, GROUP)).toBe(false)
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {} })
+    const key = groupAuto.groupAutoRuntimeStorageKey(other)
+    expect(Object.keys(window.localStorage)).toEqual([key])
+    window.localStorage.setItem(key, JSON.stringify({ version: 1, holds: { [GROUP]: 'keyword' }, keywords: { [GROUP]: '退款' } }))
+    expect(groupAuto.loadGroupAutoRuntime(other).holds[GROUP]).toBe('keyword')
+    for (const broken of ['{not json', '', '[]', '"x"', 'null'])
+      window.localStorage.setItem(key, broken)
+    expect(() => groupAuto.loadGroupAutoRuntime(other)).not.toThrow()
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {} })
+    expect(groupAuto.isGroupHumanHoldActive(other, GROUP)).toBe(false)
+    expect(groupAuto.groupHumanHoldKeyword(other, GROUP)).toBeNull()
+    expect(groupAuto.groupPauseState({ accountId: other, groupId: GROUP, now: NOW })).toBe('live')
+    // An unknown version, an unknown cause and a blank group id all read empty.
+    window.localStorage.setItem(key, JSON.stringify({ version: 99, holds: { [GROUP]: 'keyword' } }))
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {} })
+    window.localStorage.setItem(key, JSON.stringify({
+      version: 1,
+      holds: { '': 'keyword', [GROUP]: 'forever', 'ok@chatroom': 'keyword' },
+      keywords: { [GROUP]: 'x' },
+      rules: { C7: { enabled: true, pause: 'manual' } },
+      threads: { [GROUP]: NOW },
+    }))
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: { 'ok@chatroom': 'keyword' }, keywords: {} })
+    // Nothing here writes the rules document or the anchor document.
+    expect(window.localStorage.getItem(humanAtStorageKey(other))).toBeNull()
+    holdGroup(GROUP, other)
+    expect(Object.keys(JSON.parse(window.localStorage.getItem(key)!) as Record<string, unknown>).sort()).toEqual(['holds', 'keywords', 'version'])
   })
 })
 

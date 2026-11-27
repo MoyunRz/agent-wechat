@@ -7,16 +7,23 @@
  * buckets. Stage 1 does not send, generate or schedule: an eligible arrival is
  * only observed at `__groupAutoPendingForTests`, which stage 3 replaces.
  *
+ * The PRD C7 pause is not decided here. This module reads the settled authority:
+ * `lastHumanAt` (who last spoke, and when) and `isHumanPauseActive` (how long a
+ * pause lasts, including `'manual'`). The only pause state this module owns is the
+ * PRD A4 keyword hold under `wx-support-group-auto-${accountId}`, because a keyword
+ * hold is this module's pending operational fact, not canonical conversation state.
+ *
  * Every "no" is fail-closed: an unreadable document, a failed message read, an
  * unknown mention state, an unknown range or a spent ceiling all mean "do not
  * answer", and damaged limits fall back to the tighter value, never to unlimited.
  */
 
 import { wechatApi } from './api'
+import { clearHumanMessage, lastHumanAt } from './support-human-at'
 import { resolveGroupMentionHit } from './support-group-mention'
 import { appendPauseSkip } from './support-records'
 import type { FrequencyLayer, SupportFrequencyLimits } from './support-risk'
-import { checkFrequency, countWithinWindow } from './support-risk'
+import { checkFrequency, countWithinWindow, hitHumanKeyword, isHumanPauseActive } from './support-risk'
 import type { SupportRulesDocument } from './support-rules'
 import { getSupportRulesSnapshot, hasEnabledAutoSwitch, mentionAllAckKey } from './support-rules'
 import {
@@ -28,7 +35,7 @@ import {
 import { registerSupportGroupAuto, type SupportGroupIncomingInput } from './store/engine'
 import type { Message } from './types'
 
-/** Recent window re-read for the authoritative message and the PRD C7 pause check. */
+/** Recent window re-read to get the authoritative stored message for this arrival. */
 export const GROUP_MESSAGE_LIST_LIMIT = 20
 /** `mentions.state` value that proves the daemon read the mention list. */
 export const MENTIONS_STATE_KNOWN = 'known'
@@ -36,9 +43,12 @@ export const MENTIONS_STATE_KNOWN = 'known'
 export const MESSAGE_TYPE_TEXT = 1
 /** Shape version of this module's own ledger document. */
 export const GROUP_LEDGER_VERSION = 1
+/** Shape version of this module's own runtime document. */
+export const GROUP_RUNTIME_VERSION = 1
 
 const MINUTE_MS = 60 * 1000
 const LEDGER_PREFIX = 'support-group-sends:v1:'
+const RUNTIME_PREFIX = 'wx-support-group-auto-'
 /** PRD defaults for C6 dedup and the PRD C7 pause, used when stored data is missing or unrecognised. */
 const DEFAULT_DEDUP_MINUTES = 10
 const DEFAULT_PAUSE_MINUTES = 5
@@ -47,6 +57,11 @@ const DEFAULT_PAUSE_MINUTES = 5
 export function groupLedgerStorageKey(accountId: string): string {
   const key = `${LEDGER_PREFIX}${accountId}`
   return key === sentLedgerStorageKey(accountId) ? `${key}-` : key
+}
+
+/** Key of one account's runtime state; the only reader/writer is this module. */
+export function groupAutoRuntimeStorageKey(accountId: string): string {
+  return `${RUNTIME_PREFIX}${accountId}`
 }
 
 /** Last question this group was answered, so C6 can recognise a repeat. */
@@ -256,6 +271,7 @@ export type GroupRejectReason =
   | 'no_mention'
   | 'needs_ack'
   | 'human_pause'
+  | 'human_hold'
   | 'duplicate_question'
   | 'limited_group'
   | 'limited_account'
@@ -264,8 +280,30 @@ export type GroupArrivalDecision =
   | { allow: false, reason: GroupRejectReason }
   | { allow: true, reason: 'eligible' }
 
+/**
+ * How long a group stays silent after a person speaks in it, in the one domain
+ * `isHumanPauseActive` accepts. An unusable stored number tightens to the default
+ * 5 minutes and never widens the pause, exactly as the single-chat path does.
+ */
+type GroupPauseChoice = 'off' | 5 | 15 | 30 | 'manual'
+
+/**
+ * PRD C7 as the pause authority wants it: `'off'` when the row is disabled,
+ * otherwise the stored duration or `'manual'`.
+ */
+function groupPauseValue(doc: SupportRulesDocument): GroupPauseChoice {
+  const pause = doc.rules.C7
+  if (!pause || pause.enabled === false)
+    return 'off'
+  return pause.pause === 'manual' || pause.pause === 5 || pause.pause === 15 || pause.pause === 30
+    ? pause.pause
+    : DEFAULT_PAUSE_MINUTES
+}
+
 export type GroupArrivalInput = {
   doc: SupportRulesDocument
+  /** Account whose human anchor and keyword hold decide the C7 pause. */
+  accountId: string
   /** The group as a scope key: its `@chatroom` id. */
   groupId: string
   /** Authoritative stored message; `null` means the read produced no evidence. */
@@ -279,8 +317,153 @@ export type GroupArrivalInput = {
   ackAccount?: boolean
   /** Operator confirmation for this group's @everyone override. */
   ackGroup?: boolean
-  /** Recent messages of the same group, read by the PRD C7 pause check. */
-  recent?: readonly Message[]
+}
+
+/** Why one group is held out of the automatic answer, as a stable code. */
+export type GroupHoldReason = 'keyword'
+
+/**
+ * This module's own runtime state, stored under `wx-support-group-auto-${accountId}`.
+ *
+ * Runtime only: the groups whose A4 keyword hit must be held until a person
+ * resumes, plus which keyword caused it. It never holds user configuration (that is
+ * `support-rules.ts`) and never holds a human utterance timestamp (that is
+ * `support-human-at.ts`, whose document and version this module must not widen).
+ * There is no failure counter: an automatic group send has no result yet in stage 1,
+ * and inventing one would be a second settled-state model.
+ */
+export type GroupAutoRuntimeDocument = {
+  version: 1
+  /** Held group id -> the keyword that held it. */
+  holds: Record<string, GroupHoldReason>
+  /** Held group id -> which `rules.A4` keyword hit, for the audit trail. */
+  keywords: Record<string, string>
+}
+
+const emptyRuntime = (): GroupAutoRuntimeDocument => ({ version: GROUP_RUNTIME_VERSION, holds: {}, keywords: {} })
+
+/** Unknown version or shape reads empty; blank keys and unknown causes are dropped. */
+function normalizeRuntime(raw: unknown): GroupAutoRuntimeDocument {
+  if (!isRecord(raw) || raw.version !== GROUP_RUNTIME_VERSION)
+    return emptyRuntime()
+  const holds: Record<string, GroupHoldReason> = {}
+  const keywords: Record<string, string> = {}
+  if (isRecord(raw.holds)) {
+    for (const [groupId, cause] of Object.entries(raw.holds)) {
+      if (!groupId || cause !== 'keyword')
+        continue
+      holds[groupId] = cause
+      const keyword = isRecord(raw.keywords) ? raw.keywords[groupId] : undefined
+      if (typeof keyword === 'string' && keyword)
+        keywords[groupId] = keyword
+    }
+  }
+  return { version: GROUP_RUNTIME_VERSION, holds, keywords }
+}
+
+/** Absent, blocked or damaged bytes read as "no runtime state", never a throw. */
+function readRuntime(accountId: string): GroupAutoRuntimeDocument {
+  try {
+    const raw = accountId ? store()?.getItem(groupAutoRuntimeStorageKey(accountId)) ?? null : null
+    return raw ? normalizeRuntime(JSON.parse(raw) as unknown) : emptyRuntime()
+  }
+  catch {
+    return emptyRuntime()
+  }
+}
+
+/** Write one account's runtime document; a blocked store only loses the hold. */
+function writeRuntime(accountId: string, document: GroupAutoRuntimeDocument): void {
+  if (!accountId)
+    return
+  try {
+    store()?.setItem(groupAutoRuntimeStorageKey(accountId), JSON.stringify(document))
+  }
+  catch {
+    // A blocked or full store holds nothing, so the group stays answerable by the
+    // ordinary C7 pause; the send pipeline still blocks a keyword reply on its own.
+  }
+}
+
+/** Read one account's runtime document. Never throws. */
+export function loadGroupAutoRuntime(accountId: string): GroupAutoRuntimeDocument {
+  return readRuntime(accountId)
+}
+
+/**
+ * Whether a keyword hit is still holding this group out of the automatic answer.
+ * A keyword hold ignores `rules.C7.pause`: it ends only when a person resumes the
+ * group, so the drawer must ask this instead of reimplementing the rule.
+ */
+export function isGroupHumanHoldActive(accountId: string, groupId: string): boolean {
+  if (!accountId || !groupId)
+    return false
+  return readRuntime(accountId).holds[groupId] !== undefined
+}
+
+/**
+ * The keyword that holds this group, or `null` when nothing does. The cause is
+ * reported for the audit trail only; a hold with no readable cause still holds.
+ */
+export function groupHumanHoldKeyword(accountId: string, groupId: string): string | null {
+  if (!accountId || !groupId || !isGroupHumanHoldActive(accountId, groupId))
+    return null
+  return readRuntime(accountId).keywords[groupId] ?? null
+}
+
+/** Put one group on a keyword hold and remember which configured keyword hit. */
+function setGroupHumanHold(accountId: string, groupId: string, keyword: string): void {
+  if (!accountId || !groupId)
+    return
+  const document = readRuntime(accountId)
+  if (document.holds[groupId] === 'keyword' && document.keywords[groupId] === keyword)
+    return
+  document.holds[groupId] = 'keyword'
+  if (keyword)
+    document.keywords[groupId] = keyword
+  writeRuntime(accountId, document)
+}
+
+/**
+ * Resume automatic group answers by hand: drop the keyword hold and the human
+ * anchor together. Either one alone keeps the group silent — a manual C7 pause is
+ * active for as long as an anchor exists — so the operator's "resume" clears both.
+ * This is the only release path, and only a person may call it.
+ */
+export function clearGroupHumanHold(accountId: string, groupId: string): boolean {
+  if (!accountId || !groupId)
+    return false
+  const document = readRuntime(accountId)
+  const held = document.holds[groupId] !== undefined
+  if (held) {
+    delete document.holds[groupId]
+    delete document.keywords[groupId]
+    writeRuntime(accountId, document)
+  }
+  clearHumanMessage(accountId, groupId)
+  return held
+}
+
+/**
+ * Why this group is not answering right now, in the same order the gate applies
+ * it: a keyword hold first, then the PRD C7 pause over the human anchor. Only the
+ * two authorities are used here, so the drawer's six states cannot drift from what
+ * `decideGroupArrival` does.
+ */
+export function groupPauseState(input: { accountId: string, groupId: string, now?: number }): 'live' | 'human-pause' | 'human-hold' {
+  const { accountId, groupId } = input
+  if (!accountId || !groupId)
+    return 'live'
+  if (isGroupHumanHoldActive(accountId, groupId))
+    return 'human-hold'
+  const now = finiteStamp(input.now, Date.now())
+  if (isHumanPauseActive({
+    now,
+    lastHumanAt: lastHumanAt(accountId, groupId),
+    pause: groupPauseValue(getSupportRulesSnapshot(accountId)),
+  }))
+    return 'human-pause'
+  return 'live'
 }
 
 /** Trim, collapse inner whitespace, lowercase: one comparable question form. */
@@ -299,42 +482,9 @@ function groupLimits(doc: SupportRulesDocument): SupportFrequencyLimits {
   return { perThreadHour: null, perCustomerDay: null, perGroupHour: ceiling(doc.rules.C8), accountGroupHour: ceiling(doc.rules.C9) }
 }
 
-/** Timestamp of a stored message, or `null` when it cannot be read. */
-function messageTime(message: Message | null): number | null {
-  const raw = typeof message?.createdAt === 'string' ? Date.parse(message.createdAt) : Number.NaN
-  return Number.isFinite(raw) ? raw : null
-}
-
 /**
- * Newest human utterance after the trigger, or `null` when there is none. An
- * outgoing stamp that is in this ledger is our own automatic send. An outgoing
- * message with no readable timestamp blocks as `now`: nothing proves it was ours,
- * and answering over an unexplained send is the unsafe side.
+ * Only the two group layers can block here; an unexpected one stays group-blocked.
  */
-function newestHumanOutgoingAt(input: {
-  recent: readonly Message[]
-  triggerAt: number
-  now: number
-  ledger: GroupSendLedger
-  groupId: string
-}): number | null {
-  const automatic = new Set([...(input.ledger.groups[input.groupId] ?? []), ...input.ledger.accountGroups])
-  let newest: number | null = null
-  for (const message of input.recent) {
-    if (message?.direction !== 'outgoing')
-      continue
-    const at = messageTime(message)
-    if (at === null)
-      return input.now
-    if (automatic.has(at) || at <= input.triggerAt)
-      continue
-    if (newest === null || at > newest)
-      newest = at
-  }
-  return newest
-}
-
-/** Only the two group layers can block here; an unexpected one stays group-blocked. */
 function layerReason(layer: FrequencyLayer): GroupRejectReason {
   return layer === 'account' ? 'limited_account' : 'limited_group'
 }
@@ -389,19 +539,20 @@ export function decideGroupArrival(input: GroupArrivalInput): GroupArrivalDecisi
   if (!mention.hit)
     return { allow: false, reason: mention.reason === 'needs_ack' ? 'needs_ack' : 'no_mention' }
 
-  const pause = doc.rules.C7
-  if (pause?.enabled !== false) {
-    const humanAt = newestHumanOutgoingAt({
-      recent: input.recent ?? [],
-      triggerAt: messageTime(message) ?? Number.NEGATIVE_INFINITY,
-      now,
-      ledger,
-      groupId,
-    })
-    const windowMs = finiteStamp(pause?.pause, DEFAULT_PAUSE_MINUTES) * MINUTE_MS
-    if (humanAt !== null && countWithinWindow([humanAt], now, windowMs) > 0)
-      return { allow: false, reason: 'human_pause' }
-  }
+  // C7-c: a keyword hit holds the group until a person resumes it, so it is checked
+  // before the timed pause and ignores `rules.C7.pause` entirely.
+  const keyword = hitHumanKeyword(message.body ?? '', doc.rules.A4 ?? [])
+  if (keyword !== null)
+    setGroupHumanHold(input.accountId, groupId, keyword)
+  if (isGroupHumanHoldActive(input.accountId, groupId))
+    return { allow: false, reason: 'human_hold' }
+  // C7-a/b: the pause itself belongs to the shared authorities, never a copy here.
+  if (isHumanPauseActive({
+    now,
+    lastHumanAt: lastHumanAt(input.accountId, groupId),
+    pause: groupPauseValue(doc),
+  }))
+    return { allow: false, reason: 'human_pause' }
 
   const dedup = doc.rules.C6
   const question = normalizeQuestionText(message.body)
@@ -483,10 +634,10 @@ async function evaluateIncoming(input: SupportGroupIncomingInput, deps: GroupAut
     const message = recent.find(item => item?.id === messageId) ?? null
     const decision = decideGroupArrival({
       doc,
+      accountId,
       groupId: threadId,
       message,
       now: input.at,
-      recent,
       ledger: loadGroupLedger(accountId, input.at),
       ackAccount: doc.acknowledged[mentionAllAckKey()] === true,
       ackGroup: doc.acknowledged[mentionAllAckKey(threadId)] === true,
