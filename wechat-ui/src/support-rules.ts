@@ -627,6 +627,22 @@ export function effectiveAutoReplyEnabled(
  * automatic switch, and a later all-off save never clears it (contract §3
  * ruling one; review §5.2 boundary ① — "saved", not merely toggled). The
  * incoming document's own `everEnabled` field is therefore advisory only.
+ *
+ * Acknowledgement invalidation here is directional (architect ruling C8.12):
+ * a mention-all key is cleared only when its scope stops carrying
+ * `mentions_self_or_all`, never when it starts carrying it. The rules drawer
+ * persists the acknowledgement first — `acceptAsk` writes it on top of the
+ * latest stored document, whose rules still hold the old scope — and saves the
+ * rule change afterwards, so a symmetric before/after diff would delete the
+ * confirmation the operator just gave and leave @everyone active with no ack
+ * record (PRD 6.4).
+ *
+ * Recorded boundary, intentional and not a bug: when an acknowledgement is on
+ * disk but its rule was never saved — the key is present while the stored
+ * scope is still `mentions_self` — no invalidation fires, because that scope
+ * never carried @everyone in persisted state. Going back off @everyone still
+ * retires the key, and re-enabling it asks for confirmation again through the
+ * drawer's own gate.
  */
 export function saveSupportRules(
   accountId: string,
@@ -636,14 +652,22 @@ export function saveSupportRules(
   const next = normalizeRulesDocument(document)
   next.everEnabled = stored.everEnabled || hasEnabledAutoSwitch(next.rules)
   // Acknowledgements are evidence for a specific scope configuration, not a
-  // permanent waiver. Clear only keys whose account/group range changed here,
-  // so every write path shares the same invalidation rule (C7).
-  if (stored.rules.C3 !== next.rules.C3)
+  // permanent waiver, so the scope that drops @everyone retires its key. A
+  // scope that only gains @everyone keeps the acknowledgement the operator
+  // just gave, and writes that never touch a range (the master switch, thread
+  // overrides) leave every acknowledgement in place (C7).
+  if (stored.rules.C3 === 'mentions_self_or_all'
+    && next.rules.C3 !== 'mentions_self_or_all')
     delete next.acknowledged[mentionAllAckKey()]
   const beforeGroups = new Map(stored.rules.C2.map(group => [group.id, group.range]))
   const afterGroups = new Map(next.rules.C2.map(group => [group.id, group.range]))
   for (const groupId of new Set([...beforeGroups.keys(), ...afterGroups.keys()])) {
-    if (beforeGroups.get(groupId) !== afterGroups.get(groupId))
+    // A row that disappears counts as "the new value does not include
+    // @everyone"; a row that appears or changes within the safe ranges keeps
+    // its acknowledgement, so a leftover key for a deleted safe row is not
+    // worth extra invalidation.
+    if (beforeGroups.get(groupId) === 'mentions_self_or_all'
+      && afterGroups.get(groupId) !== 'mentions_self_or_all')
       delete next.acknowledged[mentionAllAckKey(groupId)]
   }
   return writeRulesDocument(accountId, next)

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import {
   defaultSupportRules,
   defaultSupportRulesDocument,
@@ -535,44 +535,186 @@ describe('thread overrides (review F5)', () => {
 })
 
 describe('C7 group range and acknowledgements', () => {
-  it('normalizes legacy rows to follow and clears acknowledgements when saved scope changes', () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-11-27T10:00:00.000Z'))
-    try {
-      const stored = defaultSupportRulesDocument()
-      stored.acknowledged[mentionAllAckKey()] = true
-      stored.acknowledged[mentionAllAckKey('group-a')] = true
-      stored.rules.C2 = [{
-        id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'follow',
-      }]
-      saveSupportRules(ACCOUNT, stored)
+  // Invalidation is directional (architect ruling C8.12): only a scope that
+  // stops carrying `mentions_self_or_all` retires its acknowledgement.
+  it('M1 the account ack survives the save that turns @everyone on', () => {
+    // This is the real drawer order: acceptAsk stores the ack while the saved
+    // scope is still mentions_self, then the operator presses save.
+    const stored = defaultSupportRulesDocument()
+    stored.acknowledged[mentionAllAckKey()] = true
+    saveSupportRules(ACCOUNT, stored)
 
-      const loaded = loadSupportRules(ACCOUNT)
-      const changed = {
-        ...loaded,
-        rules: {
-          ...loaded.rules,
-          C3: 'mentions_self_or_all' as const,
-          C2: [{ ...loaded.rules.C2[0], range: 'mentions_self' as const }],
-        },
-      }
-      const saved = saveSupportRules(ACCOUNT, changed)
+    const loaded = loadSupportRules(ACCOUNT)
+    expect(loaded.rules.C3).toBe('mentions_self')
+    expect(mentionAllAckKey()).toBe('mention-all')
+    expect(mentionAllAckKey('group-a')).toBe('mention-all:group-a')
 
-      expect(mentionAllAckKey()).toBe('mention-all')
-      expect(mentionAllAckKey('group-a')).toBe('mention-all:group-a')
-      expect(saved.rules.C2[0].range).toBe('mentions_self')
-      expect(saved.acknowledged[mentionAllAckKey()]).toBeUndefined()
-      expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+    const saved = saveSupportRules(ACCOUNT, {
+      ...loaded,
+      rules: { ...loaded.rules, C3: 'mentions_self_or_all' as const },
+    })
+    // "The high-risk switch has been confirmed" keeps exactly one truth source.
+    expect(saved.rules.C3).toBe('mentions_self_or_all')
+    expect(saved.acknowledged[mentionAllAckKey()]).toBe(true)
+    const reloaded = loadSupportRules(ACCOUNT)
+    expect(reloaded.rules.C3).toBe('mentions_self_or_all')
+    expect(reloaded.acknowledged[mentionAllAckKey()]).toBe(true)
+  })
 
-      storeRaw(JSON.stringify({
-        ...saved,
-        rules: { ...saved.rules, C2: [{ id: 'legacy', name: 'Legacy', selected: true, mode: 'follow', prompt: '' }] },
-      }))
-      expect(loadSupportRules(ACCOUNT).rules.C2[0].range).toBe('follow')
-    }
-    finally {
-      vi.useRealTimers()
-    }
+  it('M2 the account ack is cleared when @everyone is saved off again', () => {
+    const stored = defaultSupportRulesDocument()
+    stored.rules.C3 = 'mentions_self_or_all'
+    stored.acknowledged[mentionAllAckKey()] = true
+    saveSupportRules(ACCOUNT, stored)
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey()]).toBe(true)
+
+    const loaded = loadSupportRules(ACCOUNT)
+    const saved = saveSupportRules(ACCOUNT, {
+      ...loaded,
+      rules: { ...loaded.rules, C3: 'mentions_self' as const },
+    })
+    expect(saved.acknowledged[mentionAllAckKey()]).toBeUndefined()
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey()]).toBeUndefined()
+  })
+
+  it('M3 a group ack survives the save that turns its range to @everyone', () => {
+    const stored = defaultSupportRulesDocument()
+    stored.rules.C2 = [{
+      id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'follow',
+    }]
+    stored.acknowledged[mentionAllAckKey('group-a')] = true
+    saveSupportRules(ACCOUNT, stored)
+
+    const loaded = loadSupportRules(ACCOUNT)
+    const saved = saveSupportRules(ACCOUNT, {
+      ...loaded,
+      rules: {
+        ...loaded.rules,
+        C2: [{ ...loaded.rules.C2[0], range: 'mentions_self_or_all' as const }],
+      },
+    })
+    expect(saved.rules.C2[0].range).toBe('mentions_self_or_all')
+    expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+  })
+
+  it('M4 a group ack is cleared when its range drops back off @everyone', () => {
+    const stored = defaultSupportRulesDocument()
+    stored.rules.C2 = [{
+      id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'mentions_self_or_all',
+    }]
+    stored.acknowledged[mentionAllAckKey('group-a')] = true
+    saveSupportRules(ACCOUNT, stored)
+
+    const loaded = loadSupportRules(ACCOUNT)
+    const saved = saveSupportRules(ACCOUNT, {
+      ...loaded,
+      rules: {
+        ...loaded.rules,
+        C2: [{ ...loaded.rules.C2[0], range: 'mentions_self' as const }],
+      },
+    })
+    expect(saved.rules.C2[0].range).toBe('mentions_self')
+    expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+  })
+
+  it('M5 deleting an @everyone group row clears only that group ack', () => {
+    const stored = defaultSupportRulesDocument()
+    stored.rules.C2 = [
+      { id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'mentions_self_or_all' },
+      { id: 'group-b', name: 'Group B', selected: true, mode: 'follow', prompt: '', range: 'mentions_self_or_all' },
+    ]
+    stored.acknowledged[mentionAllAckKey('group-a')] = true
+    stored.acknowledged[mentionAllAckKey('group-b')] = true
+    saveSupportRules(ACCOUNT, stored)
+
+    const loaded = loadSupportRules(ACCOUNT)
+    const saved = saveSupportRules(ACCOUNT, {
+      ...loaded,
+      rules: { ...loaded.rules, C2: [loaded.rules.C2[1]] },
+    })
+    expect(saved.rules.C2.map(group => group.id)).toEqual(['group-b'])
+    // A row that disappears counts as "no longer @everyone".
+    expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+    // The untouched scope keeps its evidence.
+    expect(saved.acknowledged[mentionAllAckKey('group-b')]).toBe(true)
+    expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-b')]).toBe(true)
+  })
+
+  it('M6 master-switch and thread-override writes never clear an ack', () => {
+    const stored = defaultSupportRulesDocument()
+    stored.rules.C3 = 'mentions_self_or_all'
+    stored.rules.C2 = [{
+      id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'mentions_self_or_all',
+    }]
+    stored.acknowledged[mentionAllAckKey()] = true
+    stored.acknowledged[mentionAllAckKey('group-a')] = true
+    saveSupportRules(ACCOUNT, stored)
+
+    const afterPause = setMasterEnabled(ACCOUNT, true)
+    expect(afterPause.acknowledged[mentionAllAckKey()]).toBe(true)
+    expect(afterPause.acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+
+    const afterOverride = setThreadOverride(ACCOUNT, 't-1', 'off')
+    expect(afterOverride.threadOverrides['t-1']).toBe('off')
+    expect(afterOverride.acknowledged[mentionAllAckKey()]).toBe(true)
+    expect(afterOverride.acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+    const reloaded = loadSupportRules(ACCOUNT)
+    expect(reloaded.acknowledged[mentionAllAckKey()]).toBe(true)
+    expect(reloaded.acknowledged[mentionAllAckKey('group-a')]).toBe(true)
+  })
+
+  it('M7 reset wipes both mention-all keys with the rest of acknowledged', () => {
+    const stored = defaultSupportRulesDocument()
+    stored.rules.C3 = 'mentions_self_or_all'
+    stored.rules.C2 = [{
+      id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'mentions_self_or_all',
+    }]
+    stored.acknowledged[mentionAllAckKey()] = true
+    stored.acknowledged[mentionAllAckKey('group-a')] = true
+    saveSupportRules(ACCOUNT, stored)
+
+    expect(resetSupportRules(ACCOUNT).acknowledged).toEqual({})
+    expect(loadSupportRules(ACCOUNT).acknowledged).toEqual({})
+  })
+
+  it('M8 the account ack is kept while the group ack of the same save is cleared', () => {
+    // Same save, two scopes, judged per key: the group drops @everyone and the
+    // account gains it.
+    const stored = defaultSupportRulesDocument()
+    stored.rules.C2 = [{
+      id: 'group-a', name: 'Group A', selected: true, mode: 'follow', prompt: '', range: 'mentions_self_or_all',
+    }]
+    stored.acknowledged[mentionAllAckKey()] = true
+    stored.acknowledged[mentionAllAckKey('group-a')] = true
+    saveSupportRules(ACCOUNT, stored)
+
+    const loaded = loadSupportRules(ACCOUNT)
+    const saved = saveSupportRules(ACCOUNT, {
+      ...loaded,
+      rules: {
+        ...loaded.rules,
+        C3: 'mentions_self_or_all' as const,
+        C2: [{ ...loaded.rules.C2[0], range: 'mentions_self' as const }],
+      },
+    })
+    expect(saved.rules.C3).toBe('mentions_self_or_all')
+    expect(saved.rules.C2[0].range).toBe('mentions_self')
+    expect(saved.acknowledged[mentionAllAckKey()]).toBe(true)
+    expect(saved.acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+  })
+
+  it('M9 a mixed old document normalizes legacy rows to follow', () => {
+    storeRaw(JSON.stringify({
+      ...defaultSupportRulesDocument(),
+      rules: {
+        ...defaultSupportRulesDocument().rules,
+        C2: [{ id: 'legacy', name: 'Legacy', selected: true, mode: 'follow', prompt: '' }],
+      },
+    }))
+    expect(loadSupportRules(ACCOUNT).rules.C2[0].range).toBe('follow')
   })
 })
 
