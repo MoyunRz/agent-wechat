@@ -4,6 +4,7 @@
 //     item's own `id` is the stored type-37 message id and must never be sent;
 //   * accept/decline answer 202 with a NativeOperation and require an
 //     Idempotency-Key (the caller polls `getOperation`, the client does not);
+//   * the contact-request gate is write-only — one POST, no GET to read it back;
 //   * the groups area is read only — `POST /accounts/{a}/groups` is createGroup
 //     and would create a visible group on WeChat, so no client may reach it.
 
@@ -156,6 +157,89 @@ describe('friend-request clients', () => {
     // One request only: the client hands back the operation and stops, so the
     // caller owns `getOperation` polling and any retry uses the same key.
     expect(calls).toHaveLength(1)
+  })
+})
+
+// The daemon serves the contact-request gate on exactly one route:
+// `POST /v1/accounts/{a}/contacts/verify-user/gate`. It is a plain state write
+// under the `send` scope with no idempotency key, it answers 200, and there is no
+// GET for it, so a client can never read the gate back — the only read signal is a
+// preflight that reports `blocking: ['gate_closed']`.
+describe('contact-request gate client', () => {
+  afterEach(() => {
+    setFetchTransport(null)
+  })
+
+  it('opens the gate with one POST on the verify-user gate route', async () => {
+    const calls = recordRequests({ enabled: true })
+
+    await expect(wechatApi.setContactRequestGate('acc-1', true)).resolves.toBeUndefined()
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0].method).toBe('POST')
+    expect(calls[0].url).toContain('/accounts/acc-1/contacts/verify-user/gate')
+    expect(calls[0].url).not.toContain('?')
+    expect(JSON.parse(calls[0].body ?? '')).toEqual({ enabled: true })
+    expect(calls[0].headers['Content-Type']).toBe('application/json')
+    // `Idempotency: No` in the route table: a gate toggle is not a submission, so
+    // the client sends no key and the route needs none.
+    expect(calls[0].headers['Idempotency-Key']).toBeUndefined()
+  })
+
+  it('closes the gate on the same route with enabled false', async () => {
+    const calls = recordRequests({ enabled: false })
+
+    await wechatApi.setContactRequestGate('acc-1', false)
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0].method).toBe('POST')
+    expect(calls[0].url).toContain('/accounts/acc-1/contacts/verify-user/gate')
+    expect(JSON.parse(calls[0].body ?? '')).toEqual({ enabled: false })
+  })
+
+  it('encodes the account id and tolerates an empty response body', async () => {
+    const calls: CapturedRequest[] = []
+    setFetchTransport((input, init) => {
+      calls.push({
+        url: String(input),
+        method: (init?.method ?? 'GET').toUpperCase(),
+        headers: { ...((init?.headers ?? {}) as unknown as Record<string, string>) },
+        body: init?.body == null ? undefined : String(init?.body),
+      })
+      return Promise.resolve(new Response('', { status: 200 }))
+    })
+
+    await expect(wechatApi.setContactRequestGate('acc+1/2', true)).resolves.toBeUndefined()
+
+    expect(calls[0].url).toContain('/accounts/acc%2B1%2F2/contacts/verify-user/gate')
+  })
+
+  it('sends no gate read of any kind, because the route table has none', async () => {
+    const calls = recordRequests({ enabled: true })
+
+    await wechatApi.setContactRequestGate('acc-1', true)
+    await wechatApi.setContactRequestGate('acc-1', false)
+
+    // Every call is the write. A reader would be a second route the daemon does
+    // not serve, so the state has to come from the preflight instead.
+    expect(calls).toHaveLength(2)
+    for (const call of calls) {
+      expect(call.method).toBe('POST')
+      expect(call.url).toMatch(/\/accounts\/acc-1\/contacts\/verify-user\/gate$/)
+    }
+    expect(Object.keys(wechatApi)).not.toContain('getContactRequestGate')
+    expect(Object.keys(wechatApi)).toContain('setContactRequestGate')
+  })
+
+  it('surfaces a rejected gate write to the caller as an error', async () => {
+    setFetchTransport(() => Promise.resolve(new Response(JSON.stringify({ error: 'forbidden' }), {
+      status: 403,
+      headers: { 'content-type': 'application/json' },
+    })))
+
+    // The client throws; `openFriendAcceptGate` is the helper that turns that into
+    // a `false` for the rules drawer.
+    await expect(wechatApi.setContactRequestGate('acc-1', true)).rejects.toThrow()
   })
 })
 

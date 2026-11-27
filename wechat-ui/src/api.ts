@@ -645,6 +645,27 @@ export const wechatApi = {
     )
   },
 
+  /**
+   * Open or close the account's contact-request acceptance gate. The daemon
+   * serves exactly one route for it —
+   * `POST /v1/accounts/{a}/contacts/verify-user/gate` with body `{ enabled }`,
+   * scope `send`, no `Idempotency-Key`, answer 200
+   * (`packages/native-client-rust/crates/wechat-api/src/http_route_table.rs:408-421`)
+   * — and the gate starts closed for every account.
+   *
+   * There is **no GET route**: the gate cannot be read back over HTTP, so the only
+   * read signal is a `preflightFriendRequest` that reports
+   * `blocking: ['gate_closed']`. An empty response body is tolerated; a failure
+   * rejects like any other route error.
+   */
+  async setContactRequestGate(accountId: string, enabled: boolean): Promise<void> {
+    await jsonRequest<{ enabled?: boolean } | undefined>(
+      `/accounts/${enc(accountId)}/contacts/verify-user/gate`,
+      'POST',
+      { enabled },
+    )
+  },
+
   /** Change relationship privacy or the remark against the inspected version. */
   updateContact(
     accountId: string,
