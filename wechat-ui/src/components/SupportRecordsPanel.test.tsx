@@ -6,6 +6,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setLocale } from '../i18n'
+import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
 import {
   appendActionRecord,
   autoRecordsStorageKey,
@@ -25,6 +26,7 @@ let container: HTMLDivElement
 let shell: HTMLDivElement
 let trigger: HTMLButtonElement
 let closes = 0
+let frames: AnimationFrames
 
 function panel(): HTMLElement | null {
   return document.querySelector<HTMLElement>('.support-records')
@@ -84,9 +86,13 @@ function render(accountId = ACCOUNT): void {
 
 async function mount(accountId?: string): Promise<void> {
   render(accountId)
+  // The render is synchronous inside act; the only deferred work is the
+  // overlay's one-frame initial focus, which drain() runs at a chosen moment.
   await act(async () => {
-    await new Promise(resolve => setTimeout(resolve, 20))
+    frames.drain()
   })
+  expect(panel()).not.toBeNull()
+  expect(frames.pending()).toBe(0)
 }
 
 function click(element: HTMLElement): void {
@@ -99,6 +105,9 @@ beforeEach(() => {
   window.localStorage.clear()
   setLocale('zh')
   closes = 0
+  // The overlay defers its initial focus by one animation frame (`useSupportModal`),
+  // so the test — not the wall clock — decides when that frame lands (architect C5).
+  frames = holdAnimationFrames()
   // `createRoot` clears its container on the first render, so the background
   // nodes live next to it on `document.body`.
   container = document.createElement('div')
@@ -117,6 +126,7 @@ afterEach(() => {
   root = null
   container.remove()
   shell.remove()
+  frames.restore()
   vi.restoreAllMocks()
 })
 
