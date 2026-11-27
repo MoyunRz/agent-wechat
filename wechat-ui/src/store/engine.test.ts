@@ -16,11 +16,17 @@ import {
   flags,
   registerMessageListHandle,
   resetCaches,
+  threadMessagesCache,
   timers,
 } from './caches'
 import { getState, initialState, setMessages, setSession, setThreads, setUi, store } from './state'
+import type { SupportFriendAutoSeam, SupportGroupAutoSeam, SupportGroupIncomingInput } from './engine'
 import {
+  ensureSupportFriendAuto,
   handleStreamEvent,
+  noteSupportGroupIncoming,
+  registerSupportFriendAuto,
+  registerSupportGroupAuto,
   startEngine,
   startStream,
   stopStream,
@@ -174,6 +180,9 @@ beforeEach(() => {
   resetStore()
   resetCaches()
   resetFlags()
+  // A seam registered by one test must not leak into the next one.
+  registerSupportFriendAuto(null)
+  registerSupportGroupAuto(null)
   registerMessageListHandle(null)
   vi.spyOn(wechatApi, 'listThreads').mockResolvedValue({ items: [], nextCursor: null })
   vi.spyOn(wechatApi, 'listMessages').mockResolvedValue({ items: [], nextCursor: null })
@@ -182,6 +191,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  registerSupportFriendAuto(null)
+  registerSupportGroupAuto(null)
   vi.restoreAllMocks()
   resetCaches()
   resetFlags()
@@ -700,5 +711,150 @@ describe('support automation wiring', () => {
     expect(target.unreadCount).toBe(2)
     await vi.advanceTimersByTimeAsync(400)
     expect(wechatApi.markThreadRead).not.toHaveBeenCalled()
+  })
+})
+
+describe('automation registration seams', () => {
+  const room = 'room-1@chatroom'
+
+  function groupThread(patch: Partial<Thread> = {}): Thread {
+    return thread({ id: room, peerId: room, kind: 'group', displayName: 'Room One', ...patch })
+  }
+
+  beforeEach(() => {
+    setSession({ account: account(), selfName: 'self' })
+    vi.mocked(noteSupportAutoIncoming).mockClear()
+  })
+
+  it('changes nothing while no seam is registered', async () => {
+    const target = groupThread({ unreadCount: 1, lastMessage: preview(new Date().toISOString()) })
+    setThreads({ items: [target], activeThreadId: 'other-thread' })
+
+    expect(() => startStream()).not.toThrow()
+    stopStream()
+    expect(() => handleStreamEvent(event(
+      'message.committed',
+      { threadId: room, direction: 'incoming', messageId: 'msg-1' },
+    ))).not.toThrow()
+    expect(() => ensureSupportFriendAuto('account-1')).not.toThrow()
+    const input: SupportGroupIncomingInput = {
+      accountId: 'account-1',
+      threadId: room,
+      threadName: 'Room One',
+      messageId: 'msg-1',
+      at: Date.now(),
+    }
+    expect(() => noteSupportGroupIncoming(input)).not.toThrow()
+
+    // Exactly the state the engine produced before these seams existed.
+    expect(target.unreadCount).toBe(2)
+    expect(getState().ui.toasts).toEqual([])
+    expect(getState().session.streamStatus).toBe('idle')
+    expect(flags.streamActive).toBe(false)
+    expect(vi.mocked(noteSupportAutoIncoming).mock.calls).toHaveLength(1)
+  })
+
+  it('hands the stream lifecycle to a registered friend seam', () => {
+    const ensure = vi.fn()
+    const stop = vi.fn()
+    const seam: SupportFriendAutoSeam = { ensure, stop }
+    registerSupportFriendAuto(seam)
+
+    startStream()
+    expect(ensure).toHaveBeenCalledTimes(1)
+    expect(ensure).toHaveBeenCalledWith('account-1')
+    // startStream resets the previous stream first, and that reset stops the seam.
+    expect(stop.mock.calls).toEqual([[]])
+
+    stopStream()
+    expect(stop.mock.calls).toEqual([[], []])
+
+    // Clearing the registration returns the engine to its no-op behaviour.
+    registerSupportFriendAuto(null)
+    startStream()
+    stopStream()
+    expect(ensure).toHaveBeenCalledTimes(1)
+    expect(stop).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports a fresh incoming group message with the fields the engine computed', () => {
+    const noteIncoming = vi.fn()
+    const seam: SupportGroupAutoSeam = { noteIncoming }
+    registerSupportGroupAuto(seam)
+    threadMessagesCache.set(room, {
+      items: [message({ id: 'msg-9', threadId: room, type: 49, body: '@me help' })],
+      cursor: null,
+    })
+    setThreads({ items: [groupThread()], activeThreadId: 'other-thread' })
+    const createdAt = new Date().toISOString()
+
+    handleStreamEvent(event(
+      'message.committed',
+      { threadId: room, direction: 'incoming', messageId: 'msg-9' },
+      createdAt,
+    ))
+
+    expect(noteIncoming).toHaveBeenCalledTimes(1)
+    expect(noteIncoming).toHaveBeenCalledWith({
+      accountId: 'account-1',
+      threadId: room,
+      threadName: 'Room One',
+      messageId: 'msg-9',
+      at: Date.parse(createdAt),
+      accountName: 'self',
+      messageType: 49,
+      text: '@me help',
+    })
+  })
+
+  it('names an unlisted chatroom by its id and never passes a broken timestamp', () => {
+    const noteIncoming = vi.fn()
+    registerSupportGroupAuto({ noteIncoming })
+    setThreads({ items: [], activeThreadId: null })
+
+    handleStreamEvent(event(
+      'message.committed',
+      { threadId: 'room-9@chatroom', direction: 'incoming', messageId: 'msg-7' },
+      'not-a-timestamp',
+    ))
+
+    expect(noteIncoming).toHaveBeenCalledTimes(1)
+    expect(noteIncoming).toHaveBeenCalledWith({
+      accountId: 'account-1',
+      threadId: 'room-9@chatroom',
+      threadName: 'room-9@chatroom',
+      messageId: 'msg-7',
+      // The event time is unreadable, so the seam gets the clock at arrival.
+      at: Date.now(),
+      accountName: 'self',
+    })
+  })
+
+  it('skips direct chats, replayed frames, updates and outgoing messages', () => {
+    const noteIncoming = vi.fn()
+    registerSupportGroupAuto({ noteIncoming })
+    setThreads({
+      items: [groupThread(), thread({ id: 'thread-1', kind: 'direct' })],
+      activeThreadId: 'other-thread',
+    })
+    const stale = new Date(Date.now() - 120_000).toISOString()
+
+    // A direct chat, listed or not, is never a group incoming.
+    handleStreamEvent(event('message.committed', { threadId: 'thread-1', direction: 'incoming', messageId: 'msg-1' }))
+    handleStreamEvent(event('message.committed', { threadId: 'thread-9', direction: 'incoming', messageId: 'msg-2' }))
+    // Replayed history after a reload or a reconnect.
+    handleStreamEvent(event('message.committed', { threadId: room, direction: 'incoming', messageId: 'msg-3' }, stale))
+    // Media completion, edits and read receipts on older messages.
+    handleStreamEvent(event('message.updated', { threadId: room, direction: 'incoming', messageId: 'msg-4' }))
+    // The operator's own group message.
+    handleStreamEvent(event('message.committed', { threadId: room, direction: 'outgoing', messageId: 'msg-5' }))
+
+    expect(noteIncoming).not.toHaveBeenCalled()
+    // Only the two fresh incoming frames still reach the existing executor path.
+    expect(vi.mocked(noteSupportAutoIncoming).mock.calls.map(call => call[0]?.messageId)).toEqual(['msg-1', 'msg-2'])
+
+    registerSupportGroupAuto(null)
+    handleStreamEvent(event('message.committed', { threadId: room, direction: 'incoming', messageId: 'msg-6' }))
+    expect(noteIncoming).not.toHaveBeenCalled()
   })
 })

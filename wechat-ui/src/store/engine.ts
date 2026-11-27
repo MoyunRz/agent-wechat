@@ -71,6 +71,87 @@ function isFreshEvent(createdAt: string): boolean {
   return time >= flags.bootedAt - 60_000
 }
 
+/**
+ * Registration seam for the automatic friend-accept module (W3).
+ *
+ * The engine owns only the account lifecycle position: `ensure` runs where the
+ * stream opens, `stop` where it closes. W3 registers exactly one seam for that
+ * lifecycle, and it must be idempotent for the same account and must not throw.
+ * Passing `null` clears it, which is also the state when the module is not
+ * built or loaded: the engine then behaves exactly as before.
+ */
+export type SupportFriendAutoSeam = {
+  ensure(accountId: string): void
+  stop(): void
+}
+
+let friendAutoSeam: SupportFriendAutoSeam | null = null
+
+/** Installs the friend-automation seam; `null` removes it again. */
+export function registerSupportFriendAuto(seam: SupportFriendAutoSeam | null): void {
+  friendAutoSeam = seam
+}
+
+/** Hands the account lifecycle to the friend-automation seam. No-op when unset. */
+export function ensureSupportFriendAuto(accountId: string): void {
+  friendAutoSeam?.ensure(accountId)
+}
+
+/** Same for the teardown side; called from `stopStream()`. */
+function stopSupportFriendAuto(): void {
+  friendAutoSeam?.stop()
+}
+
+/**
+ * One fresh incoming group message, as the engine sees it. `at` is the daemon
+ * event time, so a replayed history frame can never reach a due timer. The
+ * cached `messageType`/`text` pair is a best-effort prefilter only: the
+ * implementation must re-read the message from the authoritative source before
+ * it acts on either field.
+ */
+export type SupportGroupIncomingInput = {
+  accountId: string
+  threadId: string
+  threadName: string
+  messageId: string
+  /** Event arrival time, epoch ms (NaN already replaced by Date.now()). */
+  at: number
+  accountName?: string
+  /** Best-effort cache prefilter only; the implementation must re-read the message. */
+  messageType?: number
+  text?: string
+}
+
+/** Registration seam for the automatic group @-reply module (W4). */
+export type SupportGroupAutoSeam = {
+  noteIncoming(input: SupportGroupIncomingInput): void
+}
+
+let groupAutoSeam: SupportGroupAutoSeam | null = null
+
+/**
+ * Installs the group-automation seam; `null` removes it again. Registering
+ * replaces the previous seam rather than stacking beside it.
+ *
+ * Counting contract for W4: when it records a group send it must call the send
+ * ledger with `groupId`, so the stamp lands in `accountGroups` (C9). A direct
+ * reply must omit `groupId` — after commit d4fc5bcc C9 counts group sends only,
+ * so the full `account` bucket must never feed it.
+ */
+export function registerSupportGroupAuto(seam: SupportGroupAutoSeam | null): void {
+  groupAutoSeam = seam
+}
+
+/**
+ * Reports one fresh incoming group message to the group-automation seam.
+ * Called only for a new `message.committed` with `direction: 'incoming'` on a
+ * group thread; direct chats, outgoing sends, replayed frames and
+ * `message.updated` never reach it. No-op when no seam is registered.
+ */
+export function noteSupportGroupIncoming(input: SupportGroupIncomingInput): void {
+  groupAutoSeam?.noteIncoming(input)
+}
+
 function onGlobalKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && getState().messages.lightboxSrc)
     setLightboxSrc(null)
@@ -174,6 +255,9 @@ export function startStream(): void {
   // Start the automatic takeover for this account before the stream opens, so no
   // event can arrive without its executor. Idempotent for the same account.
   ensureSupportAuto(account.id)
+  // The friend-accept module (W3) gets the same lifecycle position. Nothing is
+  // registered yet, so this does nothing at all.
+  ensureSupportFriendAuto(account.id)
   flags.streamActive = true
   flags.lastCursor = null
   const token = ++counters.streamToken
@@ -235,6 +319,7 @@ export function stopStream(): void {
   // No stream means no incoming events and no wake source, so the executor and
   // its leadership go with it. Safe when nothing was ever started.
   stopSupportAuto()
+  stopSupportFriendAuto()
 }
 
 /** Applies one event from the stream. */
@@ -270,16 +355,40 @@ export function handleStreamEvent(event: WechatEvent): void {
           ?? recentMessages.get(threadId)?.items
           ?? []
         const cachedMessage = cachedMessages.find(message => message.id === messageId)
+        // Both automation seams read the same view of this message; computing it
+        // once keeps the prefilter the executor sees identical to the one W4 gets.
+        const at = Number.isFinite(createdAt) ? createdAt : Date.now()
+        const resolvedName = thread ? threadName(thread) : threadId
+        const accountName = getState().session.selfName
+        const cachedFields: { messageType?: number, text?: string } = cachedMessage
+          ? { messageType: cachedMessage.type, text: cachedMessage.body ?? '' }
+          : {}
         noteSupportAutoIncoming({
           accountId,
           threadId,
-          threadName: thread ? threadName(thread) : threadId,
+          threadName: resolvedName,
           messageId,
-          at: Number.isFinite(createdAt) ? createdAt : Date.now(),
-          ...(cachedMessage ? { messageType: cachedMessage.type, text: cachedMessage.body ?? '' } : {}),
+          at,
+          ...cachedFields,
           ...(thread ? { threadKind: thread.kind } : {}),
-          accountName: getState().session.selfName,
+          accountName,
         })
+        // Group threads only. When the conversation is not in the thread list
+        // yet, the `@chatroom` id is the only group evidence available.
+        const isGroupThread = thread
+          ? thread.kind === 'group'
+          : threadId.endsWith('@chatroom')
+        if (isGroupThread) {
+          noteSupportGroupIncoming({
+            accountId,
+            threadId,
+            threadName: resolvedName,
+            messageId,
+            at,
+            accountName,
+            ...cachedFields,
+          })
+        }
       }
     }
     // The support workbench keeps its own read-only list; tell it about every
