@@ -53,6 +53,99 @@ describe('automatic send ledger', () => {
     })
   })
 
+  it('keeps a direct-chat send out of the account group scope', () => {
+    recordSend({ accountId: ACCOUNT, threadId: 'wxid_direct', customerWxid: 'wxid_direct' })
+
+    const ledger = loadSentLedger(ACCOUNT)
+    expect(sentScopes(ACCOUNT, { threadId: 'wxid_direct', customerWxid: 'wxid_direct' }).accountSentAt).toEqual([])
+    expect(ledger.accountGroups).toEqual([])
+    expect(ledger.account).toEqual([NOW])
+    expect(ledger.threads['wxid_direct']).toEqual([NOW])
+  })
+
+  it('counts a group send account-wide and keeps each group bucket per group', () => {
+    recordSend({ accountId: ACCOUNT, threadId: '@chatroom-a', groupId: '@chatroom-a' })
+    expect(sentScopes(ACCOUNT, { threadId: '@chatroom-a', groupId: '@chatroom-a' }).accountSentAt).toEqual([NOW])
+
+    // A later direct reply adds to `account` only, so the C9 feed does not move.
+    recordSend({ accountId: ACCOUNT, threadId: 'wxid_direct', customerWxid: 'wxid_direct', at: NOW + 1_000 })
+    const afterDirect = sentScopes(ACCOUNT, { threadId: '@chatroom-a', groupId: '@chatroom-a' })
+    expect(afterDirect.accountSentAt).toEqual([NOW])
+    expect(afterDirect.groupSentAt).toEqual([NOW])
+    expect(loadSentLedger(ACCOUNT).account).toEqual([NOW, NOW + 1_000])
+
+    // C9 is account-wide across groups, so another group's send does count here.
+    recordSend({ accountId: ACCOUNT, threadId: '@chatroom-b', groupId: '@chatroom-b', at: NOW + 2_000 })
+    const secondGroup = sentScopes(ACCOUNT, { threadId: '@chatroom-b', groupId: '@chatroom-b' })
+    expect(secondGroup.accountSentAt).toEqual([NOW, NOW + 2_000])
+    expect(secondGroup.groupSentAt).toEqual([NOW + 2_000])
+    expect(sentScopes(ACCOUNT, { threadId: '@chatroom-a', groupId: '@chatroom-a' }).groupSentAt).toEqual([NOW])
+  })
+
+  it('spends the account group limit on group sends and never on direct sends', () => {
+    const limits = { perThreadHour: null, perCustomerDay: null, perGroupHour: null, accountGroupHour: 3 }
+    const groupTarget = { threadId: '@chatroom-a', groupId: '@chatroom-a' }
+    const checkGroup = (at: number): ReturnType<typeof checkFrequency> => {
+      const scopes = sentScopes(ACCOUNT, groupTarget, at)
+      return checkFrequency({
+        now: at,
+        limits,
+        threadSentAt: scopes.threadSentAt,
+        customerSentAt: scopes.customerSentAt,
+        groupSentAt: scopes.groupSentAt,
+        accountGroupSentAt: scopes.accountSentAt,
+      })
+    }
+
+    for (let index = 0; index < 3; index += 1) {
+      recordSend({
+        accountId: ACCOUNT,
+        threadId: `wxid_direct-${index}`,
+        customerWxid: `wxid_direct-${index}`,
+        at: NOW + index,
+      })
+    }
+    // The regression this ledger shape fixes: three direct replies used to fill the
+    // C9 window on their own and block the next group reply.
+    expect(checkGroup(NOW + 10)).toEqual({ allowed: true })
+
+    recordSend({ accountId: ACCOUNT, ...groupTarget, at: NOW + 20 })
+    recordSend({ accountId: ACCOUNT, threadId: '@chatroom-b', groupId: '@chatroom-b', at: NOW + 30 })
+    expect(checkGroup(NOW + 40)).toEqual({ allowed: true })
+
+    recordSend({ accountId: ACCOUNT, ...groupTarget, at: NOW + 50 })
+    expect(checkGroup(NOW + 60)).toEqual({ allowed: false, layer: 'account', limit: 3, count: 3 })
+    expect(sentScopes(ACCOUNT, groupTarget, NOW + 60).groupSentAt).toEqual([NOW + 20, NOW + 50])
+    expect(sentScopes(ACCOUNT, groupTarget, NOW + 60).accountSentAt).toHaveLength(3)
+  })
+
+  it('derives the account group scope from a legacy document without it', () => {
+    window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), JSON.stringify({
+      version: 1,
+      threads: { '@chatroom-a': [NOW - DAY + 1_000, NOW - 1_000] },
+      customers: { 'wxid_member': [NOW - 1_000] },
+      groups: { '@chatroom-a': [NOW - DAY + 1_000], '@chatroom-b': [NOW - 1_000] },
+      account: [NOW - DAY + 1_000, NOW - 1_000],
+    }))
+
+    // A pre-upgrade document keeps its group sends in `groups` only.
+    expect(sentScopes(ACCOUNT, { threadId: '@chatroom-a', groupId: '@chatroom-a' }).accountSentAt)
+      .toEqual([NOW - DAY + 1_000, NOW - 1_000])
+
+    recordSend({ accountId: ACCOUNT, threadId: '@chatroom-a', groupId: '@chatroom-a', at: NOW })
+    const stored = JSON.parse(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT)) ?? '{}')
+    expect(stored.accountGroups).toEqual([NOW - DAY + 1_000, NOW - 1_000, NOW])
+    expect(stored.account).toEqual([NOW - DAY + 1_000, NOW - 1_000, NOW])
+  })
+
+  it('drops a stamp exactly at the 24-hour boundary from the account group scope', () => {
+    recordSend({ accountId: ACCOUNT, threadId: '@chatroom-a', groupId: '@chatroom-a', at: NOW - DAY })
+
+    expect(loadSentLedger(ACCOUNT, NOW - DAY).accountGroups).toEqual([NOW - DAY])
+    expect(loadSentLedger(ACCOUNT, NOW).accountGroups).toEqual([])
+    expect(sentScopes(ACCOUNT, { threadId: '@chatroom-a', groupId: '@chatroom-a' }, NOW).accountSentAt).toEqual([])
+  })
+
   it('drops a stamp exactly at the 24-hour boundary and ignores future stamps', () => {
     recordSend({ accountId: ACCOUNT, threadId: 'thread-a', at: NOW - DAY })
     recordSend({ accountId: ACCOUNT, threadId: 'thread-a', at: NOW + 1_000 })
@@ -62,7 +155,8 @@ describe('automatic send ledger', () => {
 
   it('repairs damaged JSON on the next write and keeps the newest per-bucket entries', () => {
     window.localStorage.setItem(sentLedgerStorageKey(ACCOUNT), '{broken')
-    expect(loadSentLedger(ACCOUNT)).toEqual({ version: 1, threads: {}, customers: {}, groups: {}, account: [] })
+    expect(loadSentLedger(ACCOUNT))
+      .toEqual({ version: 1, threads: {}, customers: {}, groups: {}, accountGroups: [], account: [] })
     recordSend({ accountId: ACCOUNT, threadId: 'thread-a' })
     expect(loadSentLedger(ACCOUNT).threads['thread-a']).toEqual([NOW])
 
@@ -72,7 +166,7 @@ describe('automatic send ledger', () => {
     const ledger = loadSentLedger(ACCOUNT, NOW + SENT_BUCKET_LIMIT)
     expect(ledger.threads['thread-a']).toHaveLength(SENT_BUCKET_LIMIT)
     expect(ledger.threads['thread-a'][0]).toBe(NOW + 1)
-    let entries = ledger.account.length
+    let entries = ledger.account.length + ledger.accountGroups.length
     for (const values of Object.values(ledger.threads))
       entries += values.length
     for (const values of Object.values(ledger.customers))
@@ -102,6 +196,7 @@ describe('automatic send ledger', () => {
 
     const ledger = loadSentLedger(ACCOUNT)
     const total = ledger.account.length
+      + ledger.accountGroups.length
       + Object.values(ledger.threads).reduce((sum, stamps) => sum + stamps.length, 0)
       + Object.values(ledger.customers).reduce((sum, stamps) => sum + stamps.length, 0)
       + Object.values(ledger.groups).reduce((sum, stamps) => sum + stamps.length, 0)
@@ -112,6 +207,7 @@ describe('automatic send ledger', () => {
     expect(ledger.customers['new-customer']).toEqual([NOW])
     expect(ledger.groups['new-group']).toEqual([NOW])
     expect(ledger.account.at(-1)).toBe(NOW)
+    expect(ledger.accountGroups.at(-1)).toBe(NOW)
   })
 
   it('fails open on unreadable storage and swallows write failures', () => {

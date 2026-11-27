@@ -14,16 +14,20 @@
  *
  * ```json
  * { "version": 1,
- *   "threads":   { "[threadId]": [epochMs, ...] },
- *   "customers": { "[customerWxid]": [epochMs, ...] },
- *   "groups":    { "[@chatroomId]": [epochMs, ...] },
- *   "account":   [epochMs, ...] }
+ *   "threads":       { "[threadId]": [epochMs, ...] },
+ *   "customers":     { "[customerWxid]": [epochMs, ...] },
+ *   "groups":        { "[@chatroomId]": [epochMs, ...] },
+ *   "accountGroups": [epochMs, ...],
+ *   "account":       [epochMs, ...] }
  * ```
  *
  * A single-chat `threadId` is the customer wxid and a group `threadId` is the
  * `@chatroom` id, so `threads` and `customers`/`groups` overlap by design; the
  * derived buckets are written together because `checkFrequency` takes four arrays
- * in one call (C2.2). `account` is the account-wide list.
+ * in one call (C2.2). `accountGroups` holds every automatic send that landed in a
+ * group and is the C9 feed; `account` holds every automatic send, group or direct,
+ * and is used only for capacity and eviction accounting. A direct reply must never
+ * spend the account's group budget, so the two lists are kept apart.
  *
  * The ledger is fire-and-forget (C2.5): it never throws, it reads a damaged
  * document as empty and repairs it on the next write, and a caller that cannot
@@ -53,7 +57,14 @@ export type SentLedgerDocument = {
   customers: Record<string, number[]>
   /** Per-group send times, keyed by the `@chatroom` id. */
   groups: Record<string, number[]>
-  /** Every automatic send on this account, oldest first. */
+  /**
+   * Timestamps of automatic sends that landed in a group, account-wide: this is
+   * the C9 feed `checkFrequency` reads as `accountGroupSentAt`. `account` stays
+   * the complete list of automatic sends and is used only for capacity and
+   * eviction accounting, so a direct reply never spends the group budget.
+   */
+  accountGroups: number[]
+  /** Every automatic send on this account, oldest first; capacity accounting only. */
   account: number[]
 }
 
@@ -62,6 +73,7 @@ export type SentScopes = {
   threadSentAt: number[]
   customerSentAt: number[]
   groupSentAt: number[]
+  /** Group sends only, account-wide (C9); a direct send never appears here. */
   accountSentAt: number[]
 }
 
@@ -73,7 +85,14 @@ export function sentLedgerStorageKey(accountId: string): string {
 }
 
 function emptyLedger(): SentLedgerDocument {
-  return { version: SENT_LEDGER_VERSION, threads: {}, customers: {}, groups: {}, account: [] }
+  return {
+    version: SENT_LEDGER_VERSION,
+    threads: {},
+    customers: {},
+    groups: {},
+    accountGroups: [],
+    account: [],
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -108,14 +127,33 @@ function stampBuckets(value: unknown): Record<string, number[]> {
   return out
 }
 
+/** Union of every bucket's stamps, oldest first; duplicates are kept. */
+function unionStamps(buckets: Record<string, number[]>): number[] {
+  const all: number[] = []
+  for (const stamps of Object.values(buckets))
+    all.push(...stamps)
+  all.sort((left, right) => left - right)
+  return all
+}
+
 function normalizeLedger(raw: unknown): SentLedgerDocument {
   if (!isRecord(raw) || raw.version !== SENT_LEDGER_VERSION)
     return emptyLedger()
+  const groups = stampBuckets(raw.groups)
+  // One-time upgrade path: a document written before `accountGroups` existed
+  // records group sends only under `groups`, so read the account-wide group feed
+  // from the union of those buckets. Every stamp counts, duplicates included,
+  // because each group send is its own account-level send. The next write stores
+  // the derived list in its own field and the upgrade never runs again.
+  const accountGroups = Array.isArray(raw.accountGroups)
+    ? stampList(raw.accountGroups)
+    : stampList(unionStamps(groups))
   return {
     version: SENT_LEDGER_VERSION,
     threads: stampBuckets(raw.threads),
     customers: stampBuckets(raw.customers),
-    groups: stampBuckets(raw.groups),
+    groups,
+    accountGroups,
     account: stampList(raw.account),
   }
 }
@@ -137,6 +175,7 @@ function trimLedger(ledger: SentLedgerDocument, now: number): SentLedgerDocument
     threads: trimBuckets(ledger.threads),
     customers: trimBuckets(ledger.customers),
     groups: trimBuckets(ledger.groups),
+    accountGroups: keep(ledger.accountGroups),
     account: keep(ledger.account),
   }
 }
@@ -156,7 +195,7 @@ function mapBuckets(
 }
 
 function countStamps(ledger: SentLedgerDocument): number {
-  let total = ledger.account.length
+  let total = ledger.account.length + ledger.accountGroups.length
   for (const buckets of [ledger.threads, ledger.customers, ledger.groups]) {
     for (const list of Object.values(buckets))
       total += list.length
@@ -178,13 +217,14 @@ function capLedger(ledger: SentLedgerDocument): SentLedgerDocument {
     threads: mapBuckets(ledger.threads, capBucket),
     customers: mapBuckets(ledger.customers, capBucket),
     groups: mapBuckets(ledger.groups, capBucket),
+    accountGroups: capBucket(ledger.accountGroups),
     account: capBucket(ledger.account),
   }
   let overflow = countStamps(capped) - SENT_DOCUMENT_LIMIT
   if (overflow <= 0)
     return capped
 
-  const lists: number[][] = [capped.account]
+  const lists: number[][] = [capped.account, capped.accountGroups]
   for (const buckets of [capped.threads, capped.customers, capped.groups]) {
     for (const list of Object.values(buckets))
       lists.push(list)
@@ -213,6 +253,7 @@ function capLedger(ledger: SentLedgerDocument): SentLedgerDocument {
     threads: mapBuckets(capped.threads, list => list),
     customers: mapBuckets(capped.customers, list => list),
     groups: mapBuckets(capped.groups, list => list),
+    accountGroups: capped.accountGroups,
     account: capped.account,
   }
 }
@@ -276,7 +317,8 @@ export function loadSentLedger(accountId: string, now = Date.now()): SentLedgerD
 /**
  * Record one accepted automatic send. The timestamp is appended to every scope
  * that contains it, so a later `checkFrequency` call reads all four arrays from
- * one document. Retention trimming and capacity caps apply on write too (C2.4).
+ * one document; the account-wide bucket takes only sends that landed in a group.
+ * Retention trimming and capacity caps apply on write too (C2.4).
  */
 export function recordSend(input: {
   accountId: string
@@ -301,8 +343,12 @@ export function recordSend(input: {
   append(ledger.threads, threadId)
   if (customer)
     append(ledger.customers, customer)
-  if (group)
+  if (group) {
     append(ledger.groups, group)
+    // Only a send that reached a group spends the account's C9 group budget.
+    ledger.accountGroups = [...ledger.accountGroups, at].sort((left, right) => left - right)
+  }
+  // `account` keeps every send, direct included, for capacity and eviction accounting.
   ledger.account = [...ledger.account, at].sort((left, right) => left - right)
 
   writeLedger(accountId, capLedger(ledger))
@@ -311,7 +357,8 @@ export function recordSend(input: {
 /**
  * The four arrays `checkFrequency` expects, scoped to one send target. A scope
  * with no entries reads as an empty list, which the frequency check counts as
- * zero — the documented fail-open behaviour (C2.5).
+ * zero — the documented fail-open behaviour (C2.5). `accountSentAt` is the C9
+ * scope: group sends only, taken from all of the account's groups.
  */
 export function sentScopes(accountId: string, input: {
   threadId: string
@@ -325,7 +372,7 @@ export function sentScopes(accountId: string, input: {
     threadSentAt: input.threadId ? [...(ledger.threads[input.threadId] ?? [])] : [],
     customerSentAt: customer ? [...(ledger.customers[customer] ?? [])] : [],
     groupSentAt: group ? [...(ledger.groups[group] ?? [])] : [],
-    accountSentAt: [...ledger.account],
+    accountSentAt: [...ledger.accountGroups],
   }
 }
 
