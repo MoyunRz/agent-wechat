@@ -6,9 +6,14 @@
 // seam, so importing this module on its own changes nothing. The pipeline of
 // every scan is fixed (contract §3, review F9): read the rules, check the gates,
 // take or compare the baseline, apply the B3/B4 keywords, preflight, check the
-// B6/B7 ceilings, keep the five-second spacing, accept, poll the operation to a
-// terminal state, then write the ledger, the audit record and the optional B5
-// welcome.
+// B6/B7 ceilings against the daemon's own hard limits, keep the daemon's 60-second
+// spacing, accept, poll the operation to a terminal state, then write the ledger,
+// the audit record and the optional B5 welcome.
+//
+// A daemon failure ends the round (contract C8.5, PRD v1.7): see `halted` below.
+// Anything the daemon refuses or leaves unresolved stops automatic accepts for
+// this enabled instance and hands the account over to a human; the interval alone
+// never clears that state, only a genuine re-arm does.
 //
 // Two identities are deliberately kept apart. The daemon's routes
 // (`preflight`, `accept`) always take the applicant `username`; the list item's
@@ -39,15 +44,35 @@ export const FRIEND_AUTO_POLL_INTERVAL_MS = 20_000
 const HOUR_WINDOW_MS = 60 * 60 * 1000
 /** B7 counts them over a day, which is also the ledger's retention. */
 const DAY_WINDOW_MS = 24 * HOUR_WINDOW_MS
-/** PRD 6.4: the minimum spacing between two accept submissions. */
-const ACCEPT_THROTTLE_MS = 5_000
+
+// The daemon's own hard limits on accepting inbound contact requests, from
+// `packages/native-client-rust/crates/wechat-core/src/verify_user.rs:14-22`. An app
+// rule may only tighten these, never loosen them: a submission the daemon would
+// refuse buys a failure record and trips its account-wide breaker, so the stricter
+// value wins everywhere in this module.
+/** One accept submission per minute at most (`MIN_INTERVAL_SECS`, line 17). */
+export const DAEMON_ACCEPT_INTERVAL_MS = 60_000
+/** Twenty accept submissions per day at most (`DAILY_LIMIT`, line 14). */
+export const DAEMON_DAILY_ACCEPT_LIMIT = 20
+/** The same one-per-minute pacing read as an hourly ceiling: 60 submissions. */
+const DAEMON_HOURLY_ACCEPT_LIMIT = Math.floor(HOUR_WINDOW_MS / DAEMON_ACCEPT_INTERVAL_MS)
+/** PRD 6.4 spacing between two accept submissions. */
+const PRD_ACCEPT_SPACING_MS = 5_000
+/**
+ * Effective spacing: the larger of the PRD 5-second rule and the daemon's
+ * 60-second interval. Submitting sooner than the daemon only buys a refusal, so
+ * the app waits the full minute.
+ */
+export const ACCEPT_THROTTLE_MS = Math.max(PRD_ACCEPT_SPACING_MS, DAEMON_ACCEPT_INTERVAL_MS)
 /** `acceptFriendRequest` answers 202; the operation is polled to a terminal state. */
 const OPERATION_POLL_ATTEMPTS = 20
 const OPERATION_POLL_INTERVAL_MS = 1_500
 /** The direct thread a B5 welcome needs; the daemon caps this listing at 200. */
 const THREAD_LOOKUP_LIMIT = 100
-/** Dispatched when B8 is `stop` and a ceiling has just been hit. */
+/** Dispatched when a ceiling has just been hit, or a daemon failure ends the round. */
 const HALTED_EVENT = 'wx-support-friend-auto-halted'
+/** Halt reason for anything the daemon refused to answer: an error, not a state. */
+const DAEMON_HALT_REASON = 'daemon'
 /** B3/B4 keyword lists accept ASCII and full-width commas. */
 const KEYWORD_SEPARATORS = /[,，]/
 /** Terminal states of an accept operation; anything else is still running. */
@@ -68,6 +93,16 @@ type FriendAutoInstance = {
   attempted: Set<string>
   inFlight: boolean
   lastAcceptAt: number | null
+  /**
+   * C8.5: a daemon failure has ended automatic accepts for this enabled round.
+   * Every scan returns without touching the daemon until a re-arm (see
+   * `onRulesChanged`) or a new instance clears it.
+   */
+  halted: boolean
+  /** Why the round stopped: `'daemon'` for an error, otherwise the state. */
+  haltReason: string | null
+  /** Whether the gates were open at the last rules write, for the re-arm edge. */
+  armed: boolean
   /** Unfinished waits, so a teardown can release a polling scan at once. */
   waiters: Set<(proceed: boolean) => void>
 }
@@ -97,6 +132,34 @@ export function friendAutoEnabled(document: SupportRulesDocument): boolean {
     return false
   const acknowledged = document.acknowledged ?? {}
   return acknowledged.friend === true && acknowledged['source-scope'] === true
+}
+
+/**
+ * B1's first half: open the daemon's per-account contact-request gate.
+ *
+ * The gate is stored server-side and starts closed for every account
+ * (`packages/native-client-rust/crates/wechat-core/src/verify_user.rs:12`, `96-107`),
+ * and the route table serves one route for it — `POST
+ * /v1/accounts/{a}/contacts/verify-user/gate`
+ * (`packages/native-client-rust/crates/wechat-api/src/http_route_table.rs:408-421`)
+ * — with no GET alongside it. So this call is the only way to arm acceptance, and
+ * the only read signal is a preflight that reports `blocking: ['gate_closed']`.
+ *
+ * B1 is therefore a composite action: the rules drawer calls this first and stores
+ * `B1 = true` only when it returns `true`; on `false` it leaves the switch off and
+ * shows "未能开启好友验证通道". Never throws — a daemon that cannot be reached simply
+ * reports `false` and the drawer stays closed.
+ */
+export async function openFriendAcceptGate(accountId: string): Promise<boolean> {
+  try {
+    if (!accountId)
+      return false
+    await wechatApi.setContactRequestGate(accountId, true)
+    return true
+  }
+  catch {
+    return false
+  }
 }
 
 /** Keyword list split on either comma, case-folded, blanks and repeats dropped. */
@@ -178,7 +241,7 @@ function recordAction(active: FriendAutoInstance, target: RecordTarget, input: {
   }
 }
 
-function dispatchHalted(active: FriendAutoInstance, reason: 'B6' | 'B7'): void {
+function dispatchHalted(active: FriendAutoInstance, reason: string): void {
   if (typeof window === 'undefined' || typeof CustomEvent !== 'function')
     return
   try {
@@ -189,6 +252,28 @@ function dispatchHalted(active: FriendAutoInstance, reason: 'B6' | 'B7'): void {
   catch {
     // A listener that throws may not stop the scan.
   }
+}
+
+/**
+ * C8.5: ends automatic accepts for this enabled round after the daemon has
+ * failed or left an acceptance unresolved, and announces it once so the operator
+ * can take over. The caller writes the audit record first, so the record and the
+ * event describe the same fault.
+ *
+ * Nothing here retries. A submission that was refused, errored or never settled
+ * may already have been taken by the daemon, and re-sending it is exactly what the
+ * daemon's own one-hour failure breaker
+ * (`packages/native-client-rust/crates/wechat-core/src/verify_user.rs:22`) exists
+ * to punish; standing down is both the safer and the quieter answer. The flag
+ * stays set until the feature is re-armed (see `onRulesChanged`) or a fresh
+ * instance starts.
+ */
+function haltAfterFailure(active: FriendAutoInstance, reason: string): void {
+  if (active.halted)
+    return
+  active.halted = true
+  active.haltReason = reason
+  dispatchHalted(active, reason)
 }
 
 /**
@@ -241,17 +326,32 @@ async function readRequests(active: FriendAutoInstance): Promise<FriendRequestIt
 }
 
 /**
- * True when the B6 or B7 ceiling already blocks another accept, after writing
- * the record and, for B8 `stop`, the halt event.
+ * The ceiling a B6/B7 rule actually allows, or `null` when it blocks everything.
  *
- * An unusable ceiling — a zero, a negative or a malformed number — blocks too.
- * B6 and B7 are risk controls, so reading a broken value as "unlimited" would
- * turn a damaged setting into an uncapped run.
+ * A rule may only tighten the daemon's hard limits, so the effective value is the
+ * smaller of the two: at most 60 accepts an hour (one per
+ * `DAEMON_ACCEPT_INTERVAL_MS`) and at most `DAEMON_DAILY_ACCEPT_LIMIT` a day. A
+ * legacy document that still carries 50 for B7 therefore spends its budget at 20,
+ * where the daemon would refuse the rest anyway.
+ *
+ * An unusable ceiling — a zero, a negative or a malformed number — returns `null`,
+ * which blocks. B6 and B7 are risk controls, so a broken value must never read as
+ * "unlimited".
+ */
+export function effectiveAcceptLimit(reason: 'B6' | 'B7', limit: unknown): number | null {
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit <= 0)
+    return null
+  return Math.min(limit, reason === 'B6' ? DAEMON_HOURLY_ACCEPT_LIMIT : DAEMON_DAILY_ACCEPT_LIMIT)
+}
+
+/**
+ * True when the B6 or B7 ceiling already blocks another accept, after writing
+ * the record and, for B8 `stop`, the halt event. The ceiling compared against is
+ * the effective one, so the daemon's hard limit caps a looser rule.
  */
 function ceilingReached(active: FriendAutoInstance, document: SupportRulesDocument, reason: 'B6' | 'B7', count: number, now: number): boolean {
-  const limit = reason === 'B6' ? document.rules.B6 : document.rules.B7
-  const usable = typeof limit === 'number' && Number.isFinite(limit) && limit > 0
-  if (usable && count < limit)
+  const ceiling = effectiveAcceptLimit(reason, reason === 'B6' ? document.rules.B6 : document.rules.B7)
+  if (ceiling !== null && count < ceiling)
     return false
   const windowMs = reason === 'B6' ? HOUR_WINDOW_MS : DAY_WINDOW_MS
   const recordOnly = document.rules.B8 === 'record_only'
@@ -407,13 +507,17 @@ async function handleCandidate(active: FriendAutoInstance, item: FriendRequestIt
     blocking = Array.isArray(preflight?.blocking) ? preflight.blocking : []
   }
   catch {
-    // Nothing was accepted, so the request stays retryable on the next poll.
+    // C8.5: a preflight the daemon could not answer is a daemon error, not an
+    // answer about this request. The request itself stays un-`attempted`, but the
+    // round ends here: an unreadable account is not something to re-ask every
+    // twenty seconds, so the remaining candidates are left for a human.
     recordAction(active, target, {
       action: 'friend_preflight_failed',
       result: 'failed',
       reason: 'request_failed',
       dedupeKey: `friend-preflight-failed:${item.id}`,
     })
+    haltAfterFailure(active, DAEMON_HALT_REASON)
     return
   }
   if (!isLive(active))
@@ -445,9 +549,10 @@ async function handleCandidate(active: FriendAutoInstance, item: FriendRequestIt
   if (ceilingReached(active, document, 'B7', countWithinWindow(accepts, now, DAY_WINDOW_MS), now))
     return
 
-  // Five seconds between two accept submissions. The request is left un-
-  // attempted and the scan simply ends: nothing sleeps here, the interval owns
-  // the pacing and the next poll picks the candidate up.
+  // One daemon accept interval (`ACCEPT_THROTTLE_MS`, the larger of the PRD
+  // spacing and the daemon's 60 seconds) between two submissions. The request is
+  // left un-attempted and the scan simply ends: nothing sleeps here, the interval
+  // owns the pacing and a later poll picks the candidate up.
   if (active.lastAcceptAt !== null && now - active.lastAcceptAt < ACCEPT_THROTTLE_MS)
     return
 
@@ -470,12 +575,16 @@ async function handleCandidate(active: FriendAutoInstance, item: FriendRequestIt
     operation = await wechatApi.acceptFriendRequest(active.accountId, item.username)
   }
   catch {
+    // The reply never arrived, so the daemon may or may not have taken the
+    // request. It stays in `attempted` — it is never re-sent — and C8.5 ends the
+    // round: a human decides what to do with the rest of the queue.
     recordAction(active, target, {
       action: 'friend_accept',
       result: 'failed',
       reason: 'request_failed',
       dedupeKey,
     })
+    haltAfterFailure(active, DAEMON_HALT_REASON)
     return
   }
   if (!isLive(active))
@@ -504,19 +613,26 @@ async function handleCandidate(active: FriendAutoInstance, item: FriendRequestIt
     return
   }
 
-  // `failed`, `needs_review`, `cancelled` and a poll that never settled all
-  // write the audit and nothing else. `needs_review` is kept as `failed` rather
-  // than `paused` because the record store only ever writes `paused` through
-  // the pause-skip path, so a paused result here would be dropped.
+  // `failed`, `needs_review`, `cancelled` and a poll that never settled all write
+  // the audit and stop the round (C8.5). `needs_review` is kept as `failed` rather
+  // than `paused` because the record store only ever writes `paused` through the
+  // pause-skip path, so a paused result here would be dropped.
   recordAction(active, target, {
     action: 'friend_accept',
     result: 'failed',
     reason: state ?? 'needs_review',
     dedupeKey,
   })
+  haltAfterFailure(active, state ?? 'needs_review')
 }
 
 async function scan(active: FriendAutoInstance): Promise<void> {
+  if (active.halted) {
+    // C8.5: a halted round does not read the list, preflight or accept anything.
+    // The interval firing is not evidence that the daemon got better, so nothing
+    // here clears the flag; only a re-armed rules change or a new instance does.
+    return
+  }
   const document = loadSupportRules(active.accountId)
   if (!friendAutoEnabled(document)) {
     // Gates closed: the list is not even read, and the baseline is dropped so a
@@ -539,6 +655,10 @@ async function scan(active: FriendAutoInstance): Promise<void> {
   for (const item of items) {
     if (!isLive(active))
       return
+    // One failure ends the whole round, so the candidates behind it are not
+    // preflighted or submitted either.
+    if (active.halted)
+      return
     if (!item?.id || !item.username)
       continue
     if (baseline.has(item.username) || active.attempted.has(item.id))
@@ -549,7 +669,7 @@ async function scan(active: FriendAutoInstance): Promise<void> {
 
 /** One scan at a time; a rule change that lands mid-scan is simply folded in. */
 async function runScan(active: FriendAutoInstance): Promise<void> {
-  if (!isLive(active) || active.inFlight)
+  if (!isLive(active) || active.inFlight || active.halted)
     return
   active.inFlight = true
   try {
@@ -564,14 +684,47 @@ async function runScan(active: FriendAutoInstance): Promise<void> {
   }
 }
 
+/**
+ * Rules-write entry point, and the only thing that re-arms a halted instance.
+ *
+ * A write that leaves the feature enabled is not a re-arm: the operator changed
+ * some other section, and the daemon fault that stopped this round says nothing
+ * about anyone else. What clears the halt is the disabled-to-enabled edge itself
+ * — the master switch, B1, B2 or an acknowledgement going back on — because that
+ * is the operator re-arming section B after reading what went wrong. `attempted`
+ * deliberately survives: a request whose outcome is unknown must never become a
+ * second accept, and the fresh baseline keeps requests that were already waiting
+ * out of the new round too.
+ */
+function onRulesChanged(active: FriendAutoInstance): void {
+  if (!isLive(active))
+    return
+  let enabled = false
+  try {
+    enabled = friendAutoEnabled(loadSupportRules(active.accountId))
+  }
+  catch {
+    enabled = false
+  }
+  const wasArmed = active.armed
+  active.armed = enabled
+  if (active.halted && !wasArmed && enabled) {
+    active.halted = false
+    active.haltReason = null
+    active.baseline = null
+  }
+  void runScan(active)
+}
+
 // ---- lifecycle --------------------------------------------------------------
 
 /**
  * Starts the automation for one account and is a no-op while that account is
  * already covered. Another account takes over: the old instance is torn down
  * first, then this one starts and reads the current request list as its
- * baseline. Never throws — the seam contract keeps the engine's start path out
- * of the failure business.
+ * baseline. A fresh instance is also how a halted round is re-armed from the
+ * outside, so it always starts unhalted. Never throws — the seam contract keeps
+ * the engine's start path out of the failure business.
  */
 export function ensureFriendAuto(accountId: string): void {
   try {
@@ -589,6 +742,9 @@ export function ensureFriendAuto(accountId: string): void {
       attempted: new Set(),
       inFlight: false,
       lastAcceptAt: null,
+      halted: false,
+      haltReason: null,
+      armed: friendAutoEnabled(loadSupportRules(accountId)),
       waiters: new Set(),
     }
     // Published before any side effect, so a subscription or timer that fails
@@ -596,8 +752,9 @@ export function ensureFriendAuto(accountId: string): void {
     instance = active
     // A rule change is scanned immediately: the operator who turns B1 on should
     // not have to wait for the next tick, and the same scan path keeps the
-    // in-flight and gate rules intact.
-    active.unsubscribeRules = subscribeSupportRules(accountId, () => { void runScan(active) })
+    // in-flight and gate rules intact. It is also the only re-arm path, so it
+    // goes through `onRulesChanged` rather than straight to the scan.
+    active.unsubscribeRules = subscribeSupportRules(accountId, () => { onRulesChanged(active) })
     if (typeof window !== 'undefined')
       active.timer = window.setInterval(() => { void runScan(active) }, FRIEND_AUTO_POLL_INTERVAL_MS)
     void runScan(active)
@@ -633,6 +790,11 @@ export function stopFriendAuto(): void {
     active.attempted.clear()
     active.inFlight = false
     active.lastAcceptAt = null
+    // Hygiene only: the instance is no longer the live one, and the next
+    // `ensureFriendAuto` starts from an unhalted round anyway.
+    active.halted = false
+    active.haltReason = null
+    active.armed = false
   }
   catch {
     // The seam's teardown path never throws either.

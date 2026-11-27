@@ -5,8 +5,10 @@
  * importing the engine is what installs the automation; the first case drives it
  * through `ensureSupportFriendAuto` and the rest reach the exported lifecycle
  * directly. Everything runs on fake timers: the 20-second scan interval, the
- * five-second spacing and the 1.5-second operation poll are handed over by the
- * clock, never by waiting.
+ * daemon's 60-second accept spacing and the 1.5-second operation poll are handed
+ * over by the clock, never by waiting. Because `advanceTimersByTimeAsync` moves
+ * `Date.now()` with them, an assertion that reads a timestamp compares it against
+ * the time the test itself advanced to, not against `NOW`.
  *
  * One shape recurs throughout. `start()` opens the switches over an empty list,
  * so the baseline is empty and every request a test puts in the list afterwards
@@ -16,7 +18,9 @@
  *
  * The routes are the contract these tests watch most: `username` goes to
  * preflight and accept, while the stored request `id` only ever keys the
- * in-session handled set and the audit dedupe keys.
+ * in-session handled set and the audit dedupe keys. The other half of that
+ * contract is C8.5: a daemon failure or an unresolved accept ends the round, so
+ * the cases that break the daemon also check that nothing is asked afterwards.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -24,9 +28,14 @@ import type { FriendRequestItem, FriendRequestPreflight } from './api'
 import { wechatApi } from './api'
 import type { Operation, SendIntent, Thread } from './types'
 import {
+  ACCEPT_THROTTLE_MS,
+  DAEMON_ACCEPT_INTERVAL_MS,
+  DAEMON_DAILY_ACCEPT_LIMIT,
   FRIEND_AUTO_POLL_INTERVAL_MS,
+  effectiveAcceptLimit,
   ensureFriendAuto,
   friendAutoEnabled,
+  openFriendAcceptGate,
   stopFriendAuto,
 } from './support-friend-auto'
 import { ensureSupportFriendAuto } from './store/engine' // importing it registers the seam
@@ -45,7 +54,20 @@ const SECOND = 1000
 const MINUTE = 60 * SECOND
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
+/** The module's own operation-poll spacing, one step at a time. */
+const OPERATION_POLL_MS = 1_500
+/** How many polls an unresolved accept gets before it is reported as unknown. */
+const OPERATION_POLLS = 20
 const HALTED_EVENT = 'wx-support-friend-auto-halted'
+
+/**
+ * When a scan submits an accept for a request that appeared right after
+ * `start()`: the immediate scan takes the baseline at `from`, the first interval
+ * tick is still empty, and the tick after that is the one that acts.
+ */
+function submittedAt(from: number = NOW): number {
+  return from + 2 * FRIEND_AUTO_POLL_INTERVAL_MS
+}
 
 /** Requests the mocked list route answers with; tests reassign this in place. */
 let pending: FriendRequestItem[] = []
@@ -174,6 +196,14 @@ async function start(
 
 function records(action: string): AutoRecord[] {
   return loadAutoRecords(ACCOUNT).filter(record => record.action === action)
+}
+
+/**
+ * The accept stamps of the frequency ledger. `at` defaults to the fake clock's
+ * present, which is the time the test has advanced to rather than `NOW`.
+ */
+function acceptStamps(at: number = Date.now()): number[] {
+  return loadSentLedger(ACCOUNT, at).friendAccepts ?? []
 }
 
 /** The applicant `username` each accept route was called with, in call order. */
@@ -422,7 +452,10 @@ describe('the keyword filters', () => {
     await start(document => { document.rules.B3 = '' })
     pending = [item('req-1', 'wxid_a', '你好'), item('req-2', 'wxid_b', '售后')]
 
-    await tick(2 * FRIEND_AUTO_POLL_INTERVAL_MS)
+    // Both pass, so only the daemon's spacing keeps the second one waiting: one
+    // scan submits, and the first scan a full accept interval later submits the
+    // other.
+    await tick(2 * FRIEND_AUTO_POLL_INTERVAL_MS + ACCEPT_THROTTLE_MS)
 
     expect(acceptedUsernames().sort()).toEqual(['wxid_a', 'wxid_b'])
     expect(records('friend_skip_keyword')).toEqual([])
@@ -485,7 +518,7 @@ describe('the preflight', () => {
     expect(acceptedUsernames()).toEqual(['wxid_a'])
   })
 
-  it('leaves a request retryable when the preflight call itself fails', async () => {
+  it('halts the round when the preflight call itself fails', async () => {
     await start()
     pending = [item('req-1', 'wxid_a')]
     vi.mocked(wechatApi.preflightFriendRequest).mockRejectedValueOnce(new Error('404'))
@@ -494,9 +527,54 @@ describe('the preflight', () => {
 
     expect(wechatApi.acceptFriendRequest).not.toHaveBeenCalled()
     expect(records('friend_preflight_failed')).toHaveLength(1)
+    // C8.5: a preflight the daemon could not answer is a daemon error, not a
+    // statement about this request, so the round ends and hands over. The
+    // request is left out of the handled set — a human, or a fresh round, picks
+    // it up — but nothing here asks again on its own.
+    expect(halted).toEqual([{ accountId: ACCOUNT, reason: 'daemon' }])
 
+    const reads = readsFor(ACCOUNT)
     await tick()
-    expect(acceptedUsernames()).toEqual(['wxid_a'])
+    await tick()
+    expect(readsFor(ACCOUNT)).toBe(reads)
+    expect(preflightedUsernames()).toEqual(['wxid_a'])
+    expect(wechatApi.acceptFriendRequest).not.toHaveBeenCalled()
+  })
+
+  it('re-arms after a preflight failure when the gates close and open', async () => {
+    await start()
+    pending = [item('req-1', 'wxid_a')]
+    vi.mocked(wechatApi.preflightFriendRequest).mockRejectedValueOnce(new Error('404'))
+    await tick()
+    expect(halted).toHaveLength(1)
+
+    // The daemon answering again is not evidence for a re-arm: the round stays
+    // closed and asks for nothing.
+    vi.mocked(wechatApi.preflightFriendRequest).mockImplementation(
+      async (_accountId, username) => preflight(username, true, []),
+    )
+    const readsWhileHalted = readsFor(ACCOUNT)
+    await tick()
+    await tick()
+    expect(readsFor(ACCOUNT)).toBe(readsWhileHalted)
+
+    // Closing and reopening the switches is the re-arm. Its own pass takes the
+    // fresh baseline, so the request that was already waiting stays untouched.
+    armRules(document => { document.rules.B1 = false })
+    await tick()
+    armRules()
+    await tick()
+    expect(readsFor(ACCOUNT)).toBeGreaterThan(readsWhileHalted)
+    // The reopened pass only took a baseline: the preflight fault never reached
+    // the accept route at all.
+    expect(wechatApi.acceptFriendRequest).not.toHaveBeenCalled()
+
+    // And the round works again from there: a request behind that baseline is
+    // preflighted and accepted once more.
+    pending = [item('req-1', 'wxid_a'), item('req-2', 'wxid_b')]
+    await tick()
+    expect(acceptedUsernames()).toEqual(['wxid_b'])
+    expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -569,11 +647,77 @@ describe('the B6 and B7 ceilings', () => {
     expect(wechatApi.acceptFriendRequest).not.toHaveBeenCalled()
 
     // Seventy minutes on, those stamps have left the B6 hour and still fit the
-    // B7 day, and the request was never dropped while it waited.
+    // B7 day, and the request was never dropped while it waited. A reached
+    // ceiling is a pause, not the C8.5 halt, so this poll accepts again.
     vi.setSystemTime(NOW + 70 * MINUTE)
     await tick()
     expect(acceptedUsernames()).toEqual(['wxid_a'])
-    expect(loadSentLedger(ACCOUNT, NOW + 70 * MINUTE).friendAccepts).toHaveLength(5)
+    // The five seeded stamps plus the one this accept booked, and the new one
+    // carries the time the clock had actually reached.
+    const accepted = NOW + 70 * MINUTE + FRIEND_AUTO_POLL_INTERVAL_MS
+    const stamps = acceptStamps(accepted)
+    expect(stamps).toHaveLength(6)
+    expect(stamps[5]).toBe(accepted)
+  })
+
+  it('clamps a legacy B7 of 50 to the daemon daily limit of 20', async () => {
+    // Twenty accepts inside the day and none inside the hour, so only B7 applies.
+    for (let index = 0; index < DAEMON_DAILY_ACCEPT_LIMIT; index += 1)
+      recordFriendAccept(ACCOUNT, NOW - (2 + index) * HOUR)
+    await start((document) => {
+      document.rules.B6 = 20
+      document.rules.B7 = 50
+    })
+    pending = [item('req-1', 'wxid_a')]
+
+    await tick()
+
+    // The document asks for 50; the daemon serves 20 a day
+    // (`packages/native-client-rust/crates/wechat-core/src/verify_user.rs:14-22`),
+    // so the round stops at the smaller ceiling instead of burning submissions
+    // the daemon would refuse.
+    expect(wechatApi.acceptFriendRequest).not.toHaveBeenCalled()
+    expect(records('friend_limit_stop')[0]).toMatchObject({ reason: 'daily_friend_limit' })
+    expect(halted).toEqual([{ accountId: ACCOUNT, reason: 'B7' }])
+  })
+})
+
+describe('the daemon hard limits', () => {
+  it('paces accepts by the daemon interval and tightens each ceiling to it', () => {
+    expect(DAEMON_ACCEPT_INTERVAL_MS).toBe(60_000)
+    expect(DAEMON_DAILY_ACCEPT_LIMIT).toBe(20)
+    // The app's 5-second rule is subsumed: a submit before the daemon's minute
+    // would only be refused there.
+    expect(ACCEPT_THROTTLE_MS).toBe(60_000)
+
+    // A rule may only tighten the daemon, never loosen it.
+    expect(effectiveAcceptLimit('B6', 5)).toBe(5)
+    expect(effectiveAcceptLimit('B6', 500)).toBe(60)
+    expect(effectiveAcceptLimit('B7', 10)).toBe(10)
+    expect(effectiveAcceptLimit('B7', 50)).toBe(20)
+    expect(effectiveAcceptLimit('B7', 20)).toBe(20)
+
+    // And an unusable ceiling still blocks everything, as before.
+    expect(effectiveAcceptLimit('B7', 0)).toBeNull()
+    expect(effectiveAcceptLimit('B6', -3)).toBeNull()
+    expect(effectiveAcceptLimit('B6', Number.NaN)).toBeNull()
+    expect(effectiveAcceptLimit('B7', '10')).toBeNull()
+    expect(effectiveAcceptLimit('B7', undefined)).toBeNull()
+  })
+
+  it('does not tighten a rule that already sits inside the daemon limits', async () => {
+    // Twenty per hour is inside the daemon's one-per-minute pacing (60 at most)
+    // and six accepts are in the window, so the clamp may not block anything.
+    for (let index = 0; index < 6; index += 1)
+      recordFriendAccept(ACCOUNT, NOW - index * MINUTE)
+    await start(document => { document.rules.B6 = 20 })
+    pending = [item('req-1', 'wxid_a')]
+
+    await tick()
+
+    expect(acceptedUsernames()).toEqual(['wxid_a'])
+    expect(halted).toEqual([])
+    expect(acceptStamps()).toHaveLength(7)
   })
 })
 
@@ -581,16 +725,19 @@ describe('the accept and its outcome', () => {
   it('writes the ledger once and a success record for a terminal accepted', async () => {
     await start()
     pending = [item('req-2', 'wxid_b')]
+    const accepted = submittedAt()
 
     await tick()
     await tick()
 
-    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([NOW])
+    // The stamp is the fake clock's present at the scan that submitted, which the
+    // two polls above have moved on from `NOW`.
+    expect(acceptStamps(accepted)).toEqual([accepted])
     expect(records('friend_accept')).toHaveLength(1)
     expect(records('friend_accept')[0]).toMatchObject({ result: 'success', reason: 'accepted' })
     // An accept is not a send: it never enters the reply-frequency buckets.
-    expect(loadSentLedger(ACCOUNT, NOW).account).toEqual([])
-    expect(loadSentLedger(ACCOUNT, NOW).threads).toEqual({})
+    expect(loadSentLedger(ACCOUNT, accepted).account).toEqual([])
+    expect(loadSentLedger(ACCOUNT, accepted).threads).toEqual({})
   })
 
   it('polls an operation that starts queued, then records and books it', async () => {
@@ -603,11 +750,15 @@ describe('the accept and its outcome', () => {
       return operation(polls < 3 ? 'submitting' : 'accepted', id)
     })
 
+    // One poll interval submits the accept; the operation poll is its own
+    // 1.5-second timer chain, so the clock has to be handed over for that too.
+    const accepted = submittedAt() + 3 * OPERATION_POLL_MS
     await tick()
+    await tick(3 * OPERATION_POLL_MS)
 
     expect(wechatApi.getOperation).toHaveBeenCalledWith(ACCOUNT, 'op-polled')
     expect(polls).toBe(3)
-    expect(loadSentLedger(ACCOUNT, NOW + 3 * 1_500).friendAccepts).toHaveLength(1)
+    expect(acceptStamps(accepted)).toEqual([accepted])
     expect(records('friend_accept')[0]).toMatchObject({ result: 'success' })
   })
 
@@ -616,15 +767,26 @@ describe('the accept and its outcome', () => {
       stopFriendAuto()
       window.localStorage.clear()
       vi.clearAllMocks()
+      halted = []
+      // The list goes back to empty so the new instance takes an empty baseline;
+      // a request left in it from the previous round would count as pre-existing
+      // and never be attempted at all.
+      pending = []
       await start()
       pending = [item('req-1', 'wxid_a')]
       vi.mocked(wechatApi.acceptFriendRequest).mockImplementation(async () => operation(state))
 
       await tick()
 
-      expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([])
+      expect(acceptStamps()).toEqual([])
       expect(records('friend_accept')).toHaveLength(1)
       expect(records('friend_accept')[0]).toMatchObject({ result: 'failed', reason: state })
+      // C8.5: an accept that did not reach `accepted` ends the round, so the next
+      // poll does not read the list again.
+      expect(halted).toEqual([{ accountId: ACCOUNT, reason: state }])
+      const reads = readsFor(ACCOUNT)
+      await tick()
+      expect(readsFor(ACCOUNT)).toBe(reads)
     }
 
     // Never settling is needs_review: the daemon may still have taken the
@@ -632,20 +794,30 @@ describe('the accept and its outcome', () => {
     stopFriendAuto()
     window.localStorage.clear()
     vi.clearAllMocks()
+    halted = []
+    pending = []
     await start()
     pending = [item('req-1', 'wxid_a')]
     vi.mocked(wechatApi.acceptFriendRequest).mockImplementation(async () => operation('queued'))
     vi.mocked(wechatApi.getOperation).mockImplementation(async () => operation('queued'))
 
-    await expect(tick(31 * SECOND)).resolves.toBeUndefined()
+    // The scan submits two poll intervals into this advance, and the 20 attempts
+    // then take 20 * 1.5 seconds of clock on top of that.
+    await expect(tick(2 * FRIEND_AUTO_POLL_INTERVAL_MS + 21 * OPERATION_POLL_MS)).resolves.toBeUndefined()
 
-    expect(vi.mocked(wechatApi.getOperation)).toHaveBeenCalledTimes(20)
-    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([])
+    expect(vi.mocked(wechatApi.getOperation)).toHaveBeenCalledTimes(OPERATION_POLLS)
+    expect(acceptStamps()).toEqual([])
+    expect(records('friend_accept')).toHaveLength(1)
     expect(records('friend_accept')[0]).toMatchObject({ result: 'failed', reason: 'needs_review' })
+    expect(halted).toEqual([{ accountId: ACCOUNT, reason: 'needs_review' }])
 
-    // And the scan goes on working afterwards.
+    // And the round is over: instead of going on working, the halted instance
+    // leaves the queue to a human.
+    const reads = readsFor(ACCOUNT)
     await tick()
-    expect(readsFor(ACCOUNT)).toBeGreaterThan(2)
+    await tick()
+    expect(readsFor(ACCOUNT)).toBe(reads)
+    expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
   })
 
   it('never re-accepts a request whose submission threw', async () => {
@@ -657,19 +829,24 @@ describe('the accept and its outcome', () => {
 
     expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
     expect(records('friend_accept')[0]).toMatchObject({ result: 'failed', reason: 'request_failed' })
+    expect(halted).toEqual([{ accountId: ACCOUNT, reason: 'daemon' }])
 
-    // The id was remembered before the call, so an answer that never arrived
-    // cannot become a second accept for the same applicant.
+    // The id was remembered before the call and the round is halted, so an answer
+    // that never arrived cannot become a second accept for the same applicant —
+    // not even after the interval has fired a few times.
+    const reads = readsFor(ACCOUNT)
     await tick()
     await tick()
     expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
+    expect(readsFor(ACCOUNT)).toBe(reads)
   })
 
-  it('keeps five seconds between two accept submissions', async () => {
+  it('keeps sixty seconds between two accept submissions', async () => {
     await start()
     pending = [item('req-1', 'wxid_a'), item('req-2', 'wxid_b')]
 
     // One poll accepts a single candidate and gives up on the next for spacing.
+    const first = submittedAt()
     await tick()
     expect(acceptedUsernames()).toEqual(['wxid_a'])
 
@@ -678,8 +855,15 @@ describe('the accept and its outcome', () => {
     await tick(2 * SECOND)
     expect(acceptedUsernames()).toEqual(['wxid_a'])
 
-    await tick()
+    // Fifty-nine seconds after that submission the daemon would still refuse, so
+    // nothing goes out; the interval after it passes the minute and accepts.
+    await tick(ACCEPT_THROTTLE_MS - 3 * SECOND)
+    expect(acceptedUsernames()).toEqual(['wxid_a'])
+    expect(Date.now()).toBe(first + ACCEPT_THROTTLE_MS - SECOND)
+
+    await tick(FRIEND_AUTO_POLL_INTERVAL_MS)
     expect(acceptedUsernames()).toEqual(['wxid_a', 'wxid_b'])
+    expect(acceptStamps().length).toBe(2)
   })
 
   it('stops asking the daemon for anything once the instance is stopped', async () => {
@@ -688,10 +872,12 @@ describe('the accept and its outcome', () => {
     vi.mocked(wechatApi.acceptFriendRequest).mockImplementation(async () => operation('queued'))
     vi.mocked(wechatApi.getOperation).mockImplementation(async () => operation('queued'))
 
+    // Submit on the scan, then hand the clock to the operation poll it started.
     await tick()
+    await tick(2 * OPERATION_POLL_MS)
     const polls = vi.mocked(wechatApi.getOperation).mock.calls.length
     const reads = readsFor(ACCOUNT)
-    expect(polls).toBeGreaterThan(0)
+    expect(polls).toBe(2)
 
     stopFriendAuto()
     await tick(DAY)
@@ -700,7 +886,118 @@ describe('the accept and its outcome', () => {
     // another request after teardown, and the interval is gone.
     expect(vi.mocked(wechatApi.getOperation).mock.calls.length).toBe(polls)
     expect(readsFor(ACCOUNT)).toBe(reads)
-    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toEqual([])
+    expect(acceptStamps()).toEqual([])
+  })
+})
+
+describe('a daemon failure ends the round', () => {
+  it('attempts only the first of two candidates when its accept is rejected', async () => {
+    await start()
+    pending = [item('req-1', 'wxid_a'), item('req-2', 'wxid_b')]
+    vi.mocked(wechatApi.acceptFriendRequest).mockRejectedValue(new Error('502'))
+
+    await tick()
+
+    // One submission, and the candidate behind it is never even preflighted: the
+    // fault is the daemon's, not the applicant's.
+    expect(acceptedUsernames()).toEqual(['wxid_a'])
+    expect(preflightedUsernames()).toEqual(['wxid_a'])
+    expect(records('friend_accept')).toHaveLength(1)
+    expect(records('friend_accept')[0]).toMatchObject({ result: 'failed', reason: 'request_failed' })
+    expect(halted).toEqual([{ accountId: ACCOUNT, reason: 'daemon' }])
+    expect(acceptStamps()).toEqual([])
+
+    // The next tick does nothing at all — no list read, no preflight, no accept.
+    const reads = readsFor(ACCOUNT)
+    await tick()
+    await tick()
+    expect(readsFor(ACCOUNT)).toBe(reads)
+    expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('attempts only the first candidate when an accept ends needs_review', async () => {
+    await start()
+    pending = [item('req-1', 'wxid_a'), item('req-2', 'wxid_b')]
+    vi.mocked(wechatApi.acceptFriendRequest).mockImplementation(async () => operation('needs_review'))
+
+    await tick()
+
+    expect(acceptedUsernames()).toEqual(['wxid_a'])
+    expect(preflightedUsernames()).toEqual(['wxid_a'])
+    expect(records('friend_accept')[0]).toMatchObject({ result: 'failed', reason: 'needs_review' })
+    expect(halted).toEqual([{ accountId: ACCOUNT, reason: 'needs_review' }])
+
+    const reads = readsFor(ACCOUNT)
+    await tick()
+    expect(readsFor(ACCOUNT)).toBe(reads)
+  })
+
+  it('is not cleared by the interval firing', async () => {
+    await start()
+    pending = [item('req-1', 'wxid_a')]
+    vi.mocked(wechatApi.acceptFriendRequest).mockRejectedValue(new Error('502'))
+
+    await tick()
+    const reads = readsFor(ACCOUNT)
+    const preflights = vi.mocked(wechatApi.preflightFriendRequest).mock.calls.length
+
+    // Thirty minutes of ticks are thirty chances to ask again, and the daemon is
+    // asked none of them: only a re-arm starts a round again.
+    await tick(30 * MINUTE)
+
+    expect(readsFor(ACCOUNT)).toBe(reads)
+    expect(vi.mocked(wechatApi.preflightFriendRequest).mock.calls.length).toBe(preflights)
+    expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
+    expect(halted).toHaveLength(1)
+  })
+
+  it('is cleared by a fresh instance rather than by the same enabled document', async () => {
+    await start()
+    pending = [item('req-1', 'wxid_a')]
+    vi.mocked(wechatApi.acceptFriendRequest).mockRejectedValue(new Error('502'))
+    await tick()
+    const reads = readsFor(ACCOUNT)
+
+    // Writing the same armed document is not a re-arm.
+    armRules()
+    await tick()
+    expect(readsFor(ACCOUNT)).toBe(reads)
+
+    // A new instance starts the round over. `ensureFriendAuto` for the account
+    // that is already covered is a no-op, so the teardown has to come first.
+    stopFriendAuto()
+    ensureFriendAuto(ACCOUNT)
+    await tick()
+    expect(readsFor(ACCOUNT)).toBeGreaterThan(reads)
+    // Its first pass is a baseline pass: the request that failed the previous
+    // round was already waiting, so it is left for the human either way.
+    expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('accepts again once the gates have closed and opened', async () => {
+    await start()
+    pending = [item('req-1', 'wxid_a')]
+    vi.mocked(wechatApi.acceptFriendRequest).mockRejectedValueOnce(new Error('502'))
+
+    await tick()
+    expect(halted).toEqual([{ accountId: ACCOUNT, reason: 'daemon' }])
+
+    armRules(document => { document.rules.B1 = false })
+    await tick()
+    // Reopening the switches re-arms the round; the halt event is not repeated.
+    armRules()
+    expect(halted).toHaveLength(1)
+
+    pending = [item('req-1', 'wxid_a'), item('req-2', 'wxid_b')]
+    // The first pass after the re-arm is its fresh baseline, and the pass after it
+    // is still inside the daemon's minute of pacing (the first submit happened
+    // before the switches went off), so nothing is accepted yet.
+    await tick()
+    expect(wechatApi.acceptFriendRequest).toHaveBeenCalledTimes(1)
+
+    await tick(ACCEPT_THROTTLE_MS)
+    expect(acceptedUsernames()).toEqual(['wxid_a', 'wxid_b'])
+    expect(acceptStamps()).toHaveLength(1)
   })
 })
 
@@ -726,7 +1023,7 @@ describe('one instance per account', () => {
     await tick()
 
     expect(readsFor(ACCOUNT)).toBe(3)
-    expect(readsFor(OTHER)).toBe(3)
+    expect(readsFor(OTHER)).toBe(4)
   })
 
   it('ignores an empty account id', async () => {
@@ -858,14 +1155,20 @@ describe('one scan in call order', () => {
   it('goes list, preflight, accept, poll and then the ledger', async () => {
     await start()
     pending = [item('req-9', 'wxid_new')]
+    // The accept answers 202 with a still-running operation, so the order under
+    // test includes the poll that settles it.
+    vi.mocked(wechatApi.acceptFriendRequest).mockImplementation(async () => operation('queued'))
 
     await tick()
+    await tick(OPERATION_POLL_MS)
 
-    expect(readsFor(ACCOUNT)).toBe(2)
+    // Three reads by now: the baseline pass at start, the empty pass one interval
+    // later, and this one, which is the pass that acts.
+    expect(readsFor(ACCOUNT)).toBe(3)
     expect(preflightedUsernames()).toEqual(['wxid_new'])
     expect(acceptedUsernames()).toEqual(['wxid_new'])
     expect(vi.mocked(wechatApi.getOperation).mock.calls.map(call => call[1])).toEqual(['op-accept-1'])
-    expect(loadSentLedger(ACCOUNT, NOW).friendAccepts).toHaveLength(1)
+    expect(acceptStamps()).toEqual([submittedAt() + OPERATION_POLL_MS])
 
     // The audit trail is the whole story of the request, and the only identity
     // it carries is the applicant username.
@@ -875,5 +1178,36 @@ describe('one scan in call order', () => {
     expect((stored.records ?? []).map(record => record.action)).toEqual(['friend_accept'])
     expect((stored.records ?? []).map(record => record.objectId)).toEqual(['wxid_new'])
     expect((stored.records ?? []).every(record => record.type === 'friend_request')).toBe(true)
+  })
+})
+
+describe('the verify-user gate primitive', () => {
+  it('opens the account gate and reports true', async () => {
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
+
+    await expect(openFriendAcceptGate(ACCOUNT)).resolves.toBe(true)
+
+    // One POST, armed open. The gate has no read route, so this call is the only
+    // way to arm it; the drawer stores B1 only on `true`.
+    expect(gate).toHaveBeenCalledTimes(1)
+    expect(gate).toHaveBeenCalledWith(ACCOUNT, true)
+  })
+
+  it('reports false instead of throwing when the daemon refuses', async () => {
+    vi.spyOn(wechatApi, 'setContactRequestGate').mockRejectedValue(new Error('403 insufficient scope'))
+    await expect(openFriendAcceptGate(ACCOUNT)).resolves.toBe(false)
+
+    vi.spyOn(wechatApi, 'setContactRequestGate').mockImplementation(() => {
+      throw new Error('network down')
+    })
+    await expect(openFriendAcceptGate(ACCOUNT)).resolves.toBe(false)
+  })
+
+  it('does not call the daemon without an account id', async () => {
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
+
+    await expect(openFriendAcceptGate('')).resolves.toBe(false)
+
+    expect(gate).not.toHaveBeenCalled()
   })
 })
