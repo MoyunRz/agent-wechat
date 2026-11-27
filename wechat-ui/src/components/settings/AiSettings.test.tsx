@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import { subscribeAiConfigChanged } from '../../ai-config-events'
 import { wechatApi, type AiConfig } from '../../api'
 import { initialState, setSession, store } from '../../store/state'
+import { holdAnimationFrames, type AnimationFrames } from '../../test/animation-frames'
 import type { AccountSummary } from '../../types'
 import AiSettings from './AiSettings'
 
@@ -66,12 +67,16 @@ describe('AiSettings', () => {
   let root: Root | null = null
   let container: HTMLDivElement
   let onClose: Mock<() => void>
+  let frames: AnimationFrames
   const disposers: Array<() => void> = []
 
   beforeEach(() => {
     resetStore()
     container = document.createElement('div')
     document.body.appendChild(container)
+    // The form defers its mount-time focus by one animation frame; holding the
+    // frames lets each test run that frame exactly when it asserts about it.
+    frames = holdAnimationFrames()
     onClose = vi.fn<() => void>()
     vi.spyOn(wechatApi, 'getAiConfig').mockResolvedValue(config())
     vi.spyOn(wechatApi, 'saveAiConfig').mockResolvedValue({ updatedAt: 1 })
@@ -85,11 +90,14 @@ describe('AiSettings', () => {
     for (const dispose of disposers.splice(0))
       dispose()
     container.remove()
+    frames.restore()
     vi.restoreAllMocks()
     resetStore()
   })
 
   async function flush(): Promise<void> {
+    // A single real-loop turn so the mocked promise chains settle before the
+    // act flush; it waits on no wall-clock duration and is not frame-related.
     await act(async () => {
       await new Promise(resolve => setTimeout(resolve, 0))
     })
@@ -470,8 +478,9 @@ describe('AiSettings', () => {
 
   it('focuses the form container when it mounts', async () => {
     await mount()
+    // Run the held mount-time focus frame instead of waiting for a real paint.
     await act(async () => {
-      await new Promise(resolve => window.requestAnimationFrame(() => resolve(null)))
+      frames.drain()
     })
 
     expect(document.activeElement).toBe(container.querySelector('.ai-settings-form'))
@@ -484,9 +493,10 @@ describe('AiSettings', () => {
       model: 'm1',
     }))
     await mount()
-    // Let the mount-time focus frame finish before moving focus ourselves.
+    // Run the held mount-time focus frame so its focus lands before the test
+    // moves focus itself.
     await act(async () => {
-      await new Promise(resolve => window.requestAnimationFrame(() => resolve(null)))
+      frames.drain()
     })
 
     const focusable = Array.from(container.querySelectorAll<HTMLElement>(

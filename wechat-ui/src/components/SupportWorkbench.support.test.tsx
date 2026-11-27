@@ -12,6 +12,7 @@ import { emitSupportMessage, loadSupport, supportStorageKey, updateSupportThread
 import en from '../i18n/dict/en/index'
 import zh from '../i18n/dict/zh/index'
 import { installDictionaries, setLocale } from '../i18n'
+import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
 import type { AccountSummary, Message, Thread } from '../types'
 import SupportWorkbench from './SupportWorkbench'
 
@@ -19,6 +20,9 @@ import SupportWorkbench from './SupportWorkbench'
 
 const ACCOUNT = 'account-1'
 const THREAD = 'thread-1'
+
+/** Rounds the workbench is given to come to rest before the test is told it hung. */
+const SETTLE_ROUNDS = 8
 
 const account: AccountSummary = {
   id: ACCOUNT,
@@ -66,9 +70,16 @@ function setTextareaValue(element: HTMLTextAreaElement, value: string): void {
 describe('SupportWorkbench AI gating', () => {
   let root: Root | null = null
   let container: HTMLDivElement
+  let frames: AnimationFrames
 
   beforeEach(() => {
     window.localStorage.clear()
+    // The overlays hand focus moves to the next animation frame, so the frames
+    // are held by the shared fixture and only `setTimeout`/`clearTimeout` are
+    // faked — never `requestAnimationFrame`, which belongs to the fixture.
+    // Nothing here waits on wall time.
+    frames = holdAnimationFrames()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     store.setState(() => ({
       session: { ...initialState.session, account },
       threads: { ...initialState.threads, items: [thread], isNarrow: false },
@@ -88,18 +99,36 @@ describe('SupportWorkbench AI gating', () => {
       act(() => root?.unmount())
     root = null
     container.remove()
+    frames.restore()
+    vi.useRealTimers()
     vi.restoreAllMocks()
     setLocale('zh')
   })
+
+  /**
+   * Runs the deferred work to completion: the held animation frames (focus
+   * moves, chat autoscroll) and one real event-loop turn of the fake clock per
+   * round, so the mocked reads' promise chains settle. A committed update can
+   * queue more frames, hence the rounds.
+   */
+  async function settle(): Promise<void> {
+    for (let round = 0; round < SETTLE_ROUNDS; round++) {
+      await act(async () => {
+        frames.drain()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      if (frames.pending() === 0)
+        return
+    }
+    throw new Error(`workbench never settled: ${frames.pending()} frames still queued`)
+  }
 
   async function mount(): Promise<void> {
     root = createRoot(container)
     await act(async () => {
       root?.render(<SupportWorkbench account={account} />)
     })
-    await act(async () => {
-      await Promise.resolve()
-    })
+    await settle()
   }
 
   async function selectThread(): Promise<void> {
@@ -109,9 +138,7 @@ describe('SupportWorkbench AI gating', () => {
     await act(async () => {
       row.click()
     })
-    await act(async () => {
-      await Promise.resolve()
-    })
+    await settle()
   }
 
   it('shows the unconfigured banner and disables draft generation', async () => {
@@ -210,9 +237,7 @@ describe('SupportWorkbench AI gating', () => {
     await act(async () => {
       emitSupportMessage(ACCOUNT, THREAD)
     })
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 0))
-    })
+    await settle()
 
     expect(wechatApi.listMessages).toHaveBeenCalledWith(ACCOUNT, THREAD, 50)
     expect(container.textContent).toContain('新消息内容')
@@ -223,9 +248,7 @@ describe('SupportWorkbench AI gating', () => {
       emitSupportMessage('other-account', THREAD)
       emitSupportMessage(ACCOUNT, 'other-thread')
     })
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 0))
-    })
+    await settle()
     expect(wechatApi.listMessages).not.toHaveBeenCalled()
   })
 
@@ -264,9 +287,7 @@ describe('SupportWorkbench AI gating', () => {
     await act(async () => {
       configButton.click()
     })
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 50))
-    })
+    await settle()
 
     const dialog = container.querySelector<HTMLElement>('[role="dialog"]')
     expect(dialog).toBeTruthy()
@@ -274,8 +295,8 @@ describe('SupportWorkbench AI gating', () => {
 
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-      await new Promise(resolve => setTimeout(resolve, 50))
     })
+    await settle()
 
     expect(container.querySelector('[role="dialog"]')).toBeNull()
     expect(document.activeElement).toBe(configButton)
@@ -308,9 +329,7 @@ describe('SupportWorkbench AI gating', () => {
     await act(async () => {
       configButton.click()
     })
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 50))
-    })
+    await settle()
 
     const dialog = container.querySelector<HTMLElement>('[role="dialog"]')
     if (!dialog)
@@ -342,8 +361,8 @@ describe('SupportWorkbench AI gating', () => {
       throw new Error('AI settings link did not render')
     await act(async () => {
       aiSettings.click()
-      await new Promise(resolve => setTimeout(resolve, 50))
     })
+    await settle()
 
     expect(container.querySelector('[role="dialog"]')).toBeNull()
     expect(store.getState().ui.settingsOpen).toBe(true)
@@ -359,18 +378,14 @@ describe('SupportWorkbench AI gating', () => {
     await act(async () => {
       emitAiConfigChanged(ACCOUNT)
     })
-    await act(async () => {
-      await Promise.resolve()
-    })
+    await settle()
     expect(wechatApi.getAiConfig).toHaveBeenCalledWith(ACCOUNT)
 
     vi.mocked(wechatApi.getAiConfig).mockClear()
     await act(async () => {
       emitAiConfigChanged('other-account')
     })
-    await act(async () => {
-      await Promise.resolve()
-    })
+    await settle()
     expect(wechatApi.getAiConfig).not.toHaveBeenCalled()
   })
 })

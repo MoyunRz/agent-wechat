@@ -17,6 +17,7 @@ import {
   setThreadOverride,
   threadOverrideFor,
 } from '../support-rules'
+import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
 import type { AccountSummary, Thread } from '../types'
 import SupportWorkbench from './SupportWorkbench'
 
@@ -24,6 +25,9 @@ import SupportWorkbench from './SupportWorkbench'
 
 const ACCOUNT = 'account-1'
 const THREAD = 'thread-1'
+
+/** Rounds the workbench is given to come to rest before the test is told it hung. */
+const SETTLE_ROUNDS = 8
 
 /** Counts first-chunk imports: lazy means zero until the overlay opens. */
 const stubLoad = vi.hoisted(() => ({ drawer: vi.fn(), records: vi.fn() }))
@@ -132,9 +136,17 @@ function setSelectValue(element: HTMLSelectElement, value: string): void {
 describe('SupportWorkbench automatic rules integration', () => {
   let root: Root | null = null
   let container: HTMLDivElement
+  let frames: AnimationFrames
 
   beforeEach(() => {
     window.localStorage.clear()
+    // The overlays hand focus moves to the next animation frame and the lazy
+    // chunks resolve on promise chains, so the frames are held by the shared
+    // fixture and only `setTimeout`/`clearTimeout` are faked — never
+    // `requestAnimationFrame`, which belongs to the fixture. Nothing here
+    // waits on wall time.
+    frames = holdAnimationFrames()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     stubLoad.drawer.mockClear()
     stubLoad.records.mockClear()
     actionsSpy.openAiSettings.mockClear()
@@ -157,13 +169,27 @@ describe('SupportWorkbench automatic rules integration', () => {
       act(() => root?.unmount())
     root = null
     container.remove()
+    frames.restore()
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
-  async function flush(ms = 20): Promise<void> {
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, ms))
-    })
+  /**
+   * Runs the deferred work to completion: the held animation frames (focus
+   * moves) and one real event-loop turn of the fake clock per round, so
+   * promise chains — the mocked reads and the lazy chunk imports — settle.
+   * A committed update can queue more frames, hence the rounds.
+   */
+  async function settle(): Promise<void> {
+    for (let round = 0; round < SETTLE_ROUNDS; round++) {
+      await act(async () => {
+        frames.drain()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      if (frames.pending() === 0)
+        return
+    }
+    throw new Error(`workbench never settled: ${frames.pending()} frames still queued`)
   }
 
   async function mount(): Promise<void> {
@@ -171,7 +197,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       root?.render(<SupportWorkbench account={account} />)
     })
-    await flush()
+    await settle()
   }
 
   async function selectThread(): Promise<void> {
@@ -181,7 +207,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       row.click()
     })
-    await flush()
+    await settle()
   }
 
   function rulesButton(): HTMLButtonElement {
@@ -197,7 +223,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       rulesButton().click()
     })
-    await flush(50)
+    await settle()
   }
 
   it('keeps both header entries and mounts the lazy drawer with workbench props', async () => {
@@ -240,7 +266,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       close.click()
     })
-    await flush(50)
+    await settle()
 
     expect(container.querySelector('.rules-drawer-stub')).toBeNull()
     expect(trigger.getAttribute('aria-expanded')).toBe('false')
@@ -259,7 +285,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       openRecords.click()
     })
-    await flush(50)
+    await settle()
 
     const records = container.querySelector<HTMLElement>('.records-panel-stub')
     expect(records).toBeTruthy()
@@ -274,7 +300,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       closeRecords.click()
     })
-    await flush(50)
+    await settle()
 
     expect(container.querySelector('.records-panel-stub')).toBeNull()
     expect(container.querySelector('.rules-drawer-stub')).toBeTruthy()
@@ -297,7 +323,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       setMasterEnabled(ACCOUNT, true)
     })
-    await flush()
+    await settle()
 
     expect(banner.dataset.autoMaster).toBe('on')
     expect(banner.textContent).toContain('自动接管已开启')
@@ -325,7 +351,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       setThreadOverride(ACCOUNT, THREAD, 'off')
     })
-    await flush()
+    await settle()
 
     expect(select.value).toBe('off')
     const offBadge = container.querySelector<HTMLElement>('.support-override-badge[data-override="off"]')
@@ -335,7 +361,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       setSelectValue(select, 'on')
     })
-    await flush()
+    await settle()
 
     expect(threadOverrideFor(getSupportRulesSnapshot(ACCOUNT), THREAD)).toBe('on')
     const onBadge = container.querySelector<HTMLElement>('.support-override-badge[data-override="on"]')
@@ -346,7 +372,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       setSelectValue(select, 'follow')
     })
-    await flush()
+    await settle()
 
     expect(threadOverrideFor(getSupportRulesSnapshot(ACCOUNT), THREAD)).toBe('follow')
     expect(getSupportRulesSnapshot(ACCOUNT).threadOverrides[THREAD]).toBeUndefined()
@@ -364,7 +390,7 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       help.click()
     })
-    await flush(50)
+    await settle()
 
     const dialog = document.querySelector<HTMLElement>('.support-ai-help')
     if (!dialog)
@@ -385,21 +411,21 @@ describe('SupportWorkbench automatic rules integration', () => {
     await act(async () => {
       cancel.click()
     })
-    await flush()
+    await settle()
     expect(document.querySelector('.support-ai-help')).toBeNull()
     expect(actionsSpy.openAiSettings).not.toHaveBeenCalled()
 
     await act(async () => {
       help.click()
     })
-    await flush(50)
+    await settle()
     const openSettings = buttonByText(document.body, '打开 AI 设置')
     if (!openSettings)
       throw new Error('open settings action did not render')
     await act(async () => {
       openSettings.click()
     })
-    await flush()
+    await settle()
 
     expect(actionsSpy.openAiSettings).toHaveBeenCalledTimes(1)
     expect(document.querySelector('.support-ai-help')).toBeNull()

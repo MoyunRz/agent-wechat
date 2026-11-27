@@ -10,12 +10,24 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import { wechatApi, type AiConfig } from '../../api'
 import { openAiSettings } from '../../store/actions'
 import { initialState, store } from '../../store/state'
+import { holdAnimationFrames, type AnimationFrames } from '../../test/animation-frames'
 import type { AccountSummary, AccountSettings } from '../../types'
 import SettingsPanel from './SettingsPanel'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const ACCOUNT = 'account-1'
+
+/**
+ * The modal's leave fade, mirroring `FADE_MS` in SettingsPanel.tsx (the value
+ * passed to `usePresence`). `settle` advances the fake clock by exactly this,
+ * so if the component's fade ever changes the test notices instead of a sleep
+ * quietly becoming too short.
+ */
+const MODAL_FADE_MS = 160
+
+/** Rounds the layers are given to come to rest before the test is told it hung. */
+const SETTLE_ROUNDS = 8
 
 const account: AccountSummary = {
   id: ACCOUNT,
@@ -58,11 +70,19 @@ describe('SettingsPanel AI category', () => {
   let root: Root | null = null
   let container: HTMLDivElement
   let onClose: Mock<() => void>
+  let frames: AnimationFrames
 
   beforeEach(() => {
     resetStore()
     container = document.createElement('div')
     document.body.appendChild(container)
+    // The panel defers focus moves by one animation frame and runs the leave
+    // transition on a product timer, so both clocks are under the test's
+    // control: frames are held by the shared fixture, and only `setTimeout` /
+    // `clearTimeout` are faked (never `requestAnimationFrame`, which belongs to
+    // the fixture).
+    frames = holdAnimationFrames()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     onClose = vi.fn<() => void>()
     vi.spyOn(wechatApi, 'getAccountSettings').mockResolvedValue(settings)
     vi.spyOn(wechatApi, 'getAiConfig').mockResolvedValue(aiConfig)
@@ -78,21 +98,34 @@ describe('SettingsPanel AI category', () => {
     // Portaled layers must go with the panel; a leftover node would let a later
     // test match two directories.
     document.querySelectorAll('.settings-popover, .settings-overlay').forEach(node => node.remove())
+    frames.restore()
+    vi.useRealTimers()
     vi.restoreAllMocks()
     resetStore()
   })
 
   async function flush(): Promise<void> {
+    // A real event-loop turn under the fake clock: the mocked reads' promise
+    // chains settle without waiting on wall time.
     await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 0))
+      await vi.advanceTimersByTimeAsync(0)
     })
   }
 
-  /** Waits past the leave transition so a closed layer is really gone. */
+  /** Runs the queued frames and the leave transition to completion. */
   async function settle(): Promise<void> {
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 200))
-    })
+    // The leave fade is the product's own `setTimeout`; advancing the fake
+    // clock past it is exact, unlike sleeping and hoping a real 200 ms
+    // covered it. A committed leave can queue more frames, hence the rounds.
+    for (let round = 0; round < SETTLE_ROUNDS; round++) {
+      await act(async () => {
+        frames.drain()
+        await vi.advanceTimersByTimeAsync(MODAL_FADE_MS)
+      })
+      if (frames.pending() === 0)
+        return
+    }
+    throw new Error(`settings layers never settled: ${frames.pending()} frames still queued`)
   }
 
   async function mount(): Promise<void> {
@@ -226,8 +259,9 @@ describe('SettingsPanel AI category', () => {
       close?.click()
     })
     await flush()
+    // Run the held focus-return frame: closing the AI modal queues exactly one.
     await act(async () => {
-      await new Promise(resolve => window.requestAnimationFrame(() => resolve(null)))
+      frames.drain()
     })
 
     expect(store.getState().ui.settingsCategory).toBeNull()
