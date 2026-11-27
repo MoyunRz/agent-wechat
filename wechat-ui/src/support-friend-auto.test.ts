@@ -1,11 +1,12 @@
 /**
  * Tests for the W3 friend auto-accept slice (`support-friend-auto.ts`).
  *
- * The module installs itself on the engine's friend-accept seam, so the first
- * case drives it through `ensureSupportFriendAuto` and the rest reach the
- * exported lifecycle directly. Everything runs on fake timers: the 20-second
- * scan interval, the five-second spacing and the 1.5-second operation poll are
- * handed over by the clock, never by waiting.
+ * The engine imports this module and registers it on the friend-accept seam, so
+ * importing the engine is what installs the automation; the first case drives it
+ * through `ensureSupportFriendAuto` and the rest reach the exported lifecycle
+ * directly. Everything runs on fake timers: the 20-second scan interval, the
+ * five-second spacing and the 1.5-second operation poll are handed over by the
+ * clock, never by waiting.
  *
  * One shape recurs throughout. `start()` opens the switches over an empty list,
  * so the baseline is empty and every request a test puts in the list afterwards
@@ -28,7 +29,7 @@ import {
   friendAutoEnabled,
   stopFriendAuto,
 } from './support-friend-auto'
-import { ensureSupportFriendAuto } from './store/engine'
+import { ensureSupportFriendAuto } from './store/engine' // importing it registers the seam
 import {
   defaultSupportRulesDocument,
   saveSupportRules,
@@ -217,7 +218,7 @@ afterEach(() => {
 })
 
 describe('the engine seam', () => {
-  it('is installed by importing the module, and one engine start reads the list once', async () => {
+  it('is installed by importing the engine, and one engine start reads the list once', async () => {
     armRules()
     pending = [item('req-1', 'wxid_a')]
 

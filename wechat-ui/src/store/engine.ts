@@ -41,6 +41,7 @@ import {
   stopSupportAuto,
   wakeSupportAuto,
 } from '../support-auto'
+import { ensureFriendAuto, stopFriendAuto } from '../support-friend-auto'
 import {
   loadContactDirectory,
   loadContactProfile,
@@ -101,6 +102,12 @@ export function ensureSupportFriendAuto(accountId: string): void {
 function stopSupportFriendAuto(): void {
   friendAutoSeam?.stop()
 }
+
+// W3 owns this implementation, so the engine registers it here and the friend
+// module never imports the engine. The registration is unconditional: every seam
+// entry point is a no-op while the module is not active, and the module itself
+// only scans when its gates are on.
+registerSupportFriendAuto({ ensure: ensureFriendAuto, stop: stopFriendAuto })
 
 /**
  * One fresh incoming group message, as the engine sees it. `at` is the daemon
@@ -255,8 +262,8 @@ export function startStream(): void {
   // Start the automatic takeover for this account before the stream opens, so no
   // event can arrive without its executor. Idempotent for the same account.
   ensureSupportAuto(account.id)
-  // The friend-accept module (W3) gets the same lifecycle position. Nothing is
-  // registered yet, so this does nothing at all.
+  // The friend-accept module (W3) gets the same lifecycle position. It is
+  // registered at module load above, and stays idle until its own gates are on.
   ensureSupportFriendAuto(account.id)
   flags.streamActive = true
   flags.lastCursor = null

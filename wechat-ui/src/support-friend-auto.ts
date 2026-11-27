@@ -1,11 +1,14 @@
 // PRD 6.4 section B — automatic acceptance of inbound friend requests.
 //
 // One live instance for one account, driven by a 20-second interval plus the
-// rules subscription. The pipeline of every scan is fixed (contract §3, review
-// F9): read the rules, check the gates, take or compare the baseline, apply the
-// B3/B4 keywords, preflight, check the B6/B7 ceilings, keep the five-second
-// spacing, accept, poll the operation to a terminal state, then write the
-// ledger, the audit record and the optional B5 welcome.
+// rules subscription. The engine owns the lifecycle position: it imports this
+// module and registers `ensureFriendAuto`/`stopFriendAuto` on its friend-accept
+// seam, so importing this module on its own changes nothing. The pipeline of
+// every scan is fixed (contract §3, review F9): read the rules, check the gates,
+// take or compare the baseline, apply the B3/B4 keywords, preflight, check the
+// B6/B7 ceilings, keep the five-second spacing, accept, poll the operation to a
+// terminal state, then write the ledger, the audit record and the optional B5
+// welcome.
 //
 // Two identities are deliberately kept apart. The daemon's routes
 // (`preflight`, `accept`) always take the applicant `username`; the list item's
@@ -28,7 +31,6 @@ import {
   subscribeSupportRules,
   type SupportRulesDocument,
 } from './support-rules'
-import { registerSupportFriendAuto } from './store/engine'
 
 /** How often a running instance re-reads the friend-request list. */
 export const FRIEND_AUTO_POLL_INTERVAL_MS = 20_000
@@ -636,8 +638,3 @@ export function stopFriendAuto(): void {
     // The seam's teardown path never throws either.
   }
 }
-
-// The engine owns the account lifecycle position; this module supplies the
-// implementation for it. Loaded on its own it changes nothing until a host
-// imports it for the side effect.
-registerSupportFriendAuto({ ensure: ensureFriendAuto, stop: stopFriendAuto })
