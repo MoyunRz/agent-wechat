@@ -20,6 +20,8 @@ import { createPortal } from 'react-dom'
 import { wechatApi } from '../api'
 import { useT } from '../i18n/useT'
 import { AUTO_RECORD_LIMIT, getAutoRecordsSnapshot, subscribeAutoRecords } from '../support-records'
+import { clearHumanMessage } from '../support-human-at'
+import { groupPauseState } from '../support-group-auto'
 import { loadSupportLead, saveSupportLead } from '../support-leads'
 import type {
   SupportLead,
@@ -189,7 +191,7 @@ const GROUP_MODE_TEXT: Record<SupportThreadOverride, string> = {
   off: '关',
 }
 
-/** C7 per-group range; the two mention labels are the account-level C3 ones. */
+/** 契约 C7 per-group range; the two mention labels are the account-level C3 ones. */
 const GROUP_RANGE_TEXT: Record<SupportGroupRange, string> = {
   follow: '跟随账号默认',
   mentions_self: '仅 @我',
@@ -208,10 +210,12 @@ const C6_WINDOW_TEXT: Record<string, string> = {
   '30': '30 分钟',
 }
 
+/** PRD C7 pause choices; 5 | 15 | 30 minutes or 'manual' (until resumed). */
 const C7_PAUSE_TEXT: Record<string, string> = {
   '5': '5 分钟',
   '15': '15 分钟',
   '30': '30 分钟',
+  manual: '直到手动恢复',
 }
 
 const LEAD_INTENT_TEXT: Record<SupportLeadIntent, string> = {
@@ -369,6 +373,35 @@ function RuleSection({
   )
 }
 
+/**
+ * Release one group's manual PRD C7 pause. Rendered only for a selected row in
+ * the manual human-pause state; a timed pause expires on its own and a keyword
+ * hold is released by the workbench, so neither shows this button.
+ */
+function GroupRestoreButton({
+  group,
+  label,
+  notice,
+  onClick,
+}: {
+  group: string
+  label: string
+  notice: string
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      className="support-rules-quiet"
+      data-group-restore={group}
+      title={notice}
+      onClick={onClick}
+    >
+      {label}
+    </button>
+  )
+}
+
 function Toggle({
   label,
   checked,
@@ -451,7 +484,7 @@ function ChoiceSelect({
 }
 
 /**
- * C7 range select. Unlike `ChoiceSelect` it can disable a single option, which
+ * 契约 C7 range select. Unlike `ChoiceSelect` it can disable a single option, which
  * is how a group whose profile says `canMentionAll=false` refuses
  * 「@我或 @所有人」 without hiding the other choices (§11.5). A value that is
  * already stored stays selectable-visible: an illegal or now-unreachable stored
@@ -527,6 +560,11 @@ export default function SupportRulesDrawer({
   // a second copy of settled state: nothing here is persisted.
   const [groupDetails, setGroupDetails] = useState<GroupReadMap>({})
   const [groupUnavailable, setGroupUnavailable] = useState<GroupUnavailableMap>({})
+  // R2d: the manual C7 release is live pause state from `support-human-at`, not
+  // a rule, so it is outside the draft/save path. The drawer only reads it, and
+  // this counter forces the rerender that shows or hides a row's restore button
+  // the moment the anchor changes.
+  const [groupPauseRevision, setGroupPauseRevision] = useState(0)
 
   const drawerRef = useRef<HTMLElement | null>(null)
   const pendingAsk = useRef<PendingAsk | null>(null)
@@ -869,6 +907,15 @@ export default function SupportRulesDrawer({
     })
   }
 
+  /** Change the PRD C7 pause: a number of minutes or 'manual' until resumed. */
+  function changeGroupPausePause(value: string): void {
+    if (!draft)
+      return
+    patchRules({
+      C7: { ...draft.C7, pause: value === 'manual' ? 'manual' : Number(value) },
+    })
+  }
+
   // ---- section B ----------------------------------------------------------
 
   function changeFriendAuto(next: boolean): void {
@@ -1090,7 +1137,7 @@ export default function SupportRulesDrawer({
   }
 
   /**
-   * C7 per-group range. Only a change that adds @everyone needs the risk gate,
+   * 契约 C7 per-group range. Only a change that adds @everyone needs the risk gate,
    * and it shares the account-level `mention-all` kind with its own
    * `mentionAllAckKey(groupId)` acknowledgement, exactly like C3 does for the
    * account. The range never decides a send by itself here: group automatic
@@ -1913,6 +1960,26 @@ export default function SupportRulesDrawer({
                         {groupDetails[group.id]?.status === 'ready' ? t('重新读取群资料') : t('读取群资料')}
                       </button>
                     </div>
+                    {/* R2d: the manual PRD C7 pause has no timer to expire, so the
+                        row itself is the only way back to automatic replies. This
+                        is live pause state, not a rule: clicking clears the human
+                        anchor and never touches the draft or the saved document. */}
+                    {stored.rules.C7.enabled === true
+                      && stored.rules.C7.pause === 'manual'
+                      && groupPauseRevision >= 0
+                      && group.selected === true
+                      && !groupUnavailable[group.id]
+                      && groupPauseState({ accountId, groupId: group.id }) === 'human-pause' && (
+                      <GroupRestoreButton
+                        group={group.id}
+                        label={t('恢复自动回复')}
+                        notice={t('立即解除该群的人工发言暂停，并恢复自动回复。')}
+                        onClick={() => {
+                          clearHumanMessage(accountId, group.id)
+                          setGroupPauseRevision(value => value + 1)
+                        }}
+                      />
+                    )}
                     <p className="support-rules-muted">
                       {group.selected
                         ? t('已选入客服群清单，规则对这个群生效。')
@@ -2057,7 +2124,7 @@ export default function SupportRulesDrawer({
             code="C7"
             item="C7"
             label={t('人工发言后暂停')}
-            hint={t('群里人工发言后，自动回复暂停所选时长。')}
+            hint={t('群里有人发言后，自动回复暂停所选时长；选「直到手动恢复」则在该行点「恢复自动回复」前一直不发。')}
           >
             <div className="support-rules-compound">
               <CheckBox
@@ -2070,7 +2137,7 @@ export default function SupportRulesDrawer({
                 value={String(draft.C7.pause)}
                 choices={choicesFromTexts(C7_PAUSE_TEXT, t)}
                 disabled={!draft.C7.enabled}
-                onChange={value => patchRules({ C7: { ...draft.C7, pause: Number(value) } })}
+                onChange={changeGroupPausePause}
               />
             </div>
           </RuleRow>

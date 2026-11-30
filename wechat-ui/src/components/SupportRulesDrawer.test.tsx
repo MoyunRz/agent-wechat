@@ -12,6 +12,7 @@ import {
   supportRulesStorageKey,
 } from '../support-rules'
 import type { SupportGroupRule } from '../support-rules'
+import { lastHumanAt, recordHumanMessage } from '../support-human-at'
 import { loadSupportLead } from '../support-leads'
 import { appendActionRecord, loadAutoRecords } from '../support-records'
 import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
@@ -153,6 +154,11 @@ function seedGroups(rows: SupportGroupRule[]): ReturnType<typeof loadSupportRule
 
 function groupRangeSelect(name: string): HTMLSelectElement | undefined {
   return labeledSelect(`${name} 本群响应范围`, row('C2'))
+}
+
+/** The PRD C7 pause selector, scoped to its own rule row (A12 shares the label). */
+function groupPauseSelect(): HTMLSelectElement | undefined {
+  return labeledSelect('人工发言后暂停', row('C7'))
 }
 
 function groupNode(groupId: string): HTMLElement | undefined {
@@ -654,6 +660,110 @@ describe('SupportRulesDrawer', () => {
     })
     await act(async () => buttonByText('保存')?.click())
     expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+  })
+
+  it('stores the PRD C7 manual pause as manual across a save and a remount', async () => {
+    await mount()
+    const pause = groupPauseSelect()
+    expect(pause).toBeTruthy()
+    expect(Array.from(pause?.querySelectorAll('option') ?? []).map(option => option.value))
+      .toEqual(['5', '15', '30', 'manual'])
+    expect(Array.from(pause?.querySelectorAll('option') ?? []).map(option => option.textContent))
+      .toContain('直到手动恢复')
+    expect(pause?.value).toBe('5')
+
+    await act(async () => {
+      if (pause)
+        setSelect(pause, 'manual')
+    })
+    await act(async () => buttonByText('保存')?.click())
+
+    // The old inline `Number(value)` turned this choice into NaN, which the
+    // store then downgraded to a numeric pause.
+    const saved = loadSupportRules(ACCOUNT).rules.C7
+    expect(saved.pause).toBe('manual')
+    expect(Number.isNaN(saved.pause)).toBe(false)
+
+    await act(async () => root?.unmount())
+    root = null
+    await mount()
+    expect(groupPauseSelect()?.value).toBe('manual')
+  })
+
+  it('returns the PRD C7 pause from manual to a number of minutes', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    storeRawRules({
+      ...current,
+      rules: { ...current.rules, C7: { enabled: true, pause: 'manual' } },
+    })
+    await mount()
+    expect(groupPauseSelect()?.value).toBe('manual')
+
+    await act(async () => {
+      const pause = groupPauseSelect()
+      if (pause)
+        setSelect(pause, '5')
+    })
+    await act(async () => buttonByText('保存')?.click())
+
+    const saved = loadSupportRules(ACCOUNT).rules.C7
+    expect(saved.pause).toBe(5)
+    expect(typeof saved.pause).toBe('number')
+
+    await act(async () => root?.unmount())
+    root = null
+    await mount()
+    expect(groupPauseSelect()?.value).toBe('5')
+  })
+
+  it('disables the PRD C7 pause selector when the rule is off', async () => {
+    await mount()
+    expect(groupPauseSelect()?.disabled).toBe(false)
+    await act(async () => labeledInput('启用', row('C7'))?.click())
+    expect(row('C7').querySelector<HTMLInputElement>('[aria-label="启用"]')?.checked).toBe(false)
+    expect(groupPauseSelect()?.disabled).toBe(true)
+  })
+
+  /** Seed one selected C2 group whose stored C7 is enabled with a chosen pause. */
+  function seedManualPauseGroup(groupId: string, pause: unknown): void {
+    const stored = seedGroups([groupRow(groupId, '售后服务群')])
+    storeRawRules({
+      ...stored,
+      rules: { ...stored.rules, C7: { enabled: true, pause } },
+    })
+  }
+
+  it('releases the manual C7 pause from the group row without touching the rules', async () => {
+    seedManualPauseGroup('group-a', 'manual')
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+    await mount()
+
+    const restore = document.querySelector<HTMLElement>('[data-group-restore="group-a"]')
+    expect(restore?.textContent).toBe('恢复自动回复')
+    expect(lastHumanAt(ACCOUNT, 'group-a')).not.toBeNull()
+    // The restore is live pause state, not a rule edit: nothing here is dirty.
+    expect(document.querySelector('[data-dirty="true"]')).toBeNull()
+    const before = window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))
+
+    await act(async () => restore?.click())
+
+    // The anchor is gone, so the row no longer offers a release.
+    expect(lastHumanAt(ACCOUNT, 'group-a')).toBeNull()
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+    // Clicking never rewrites or saves the rule document.
+    expect(window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))).toBe(before)
+    expect(loadSupportRules(ACCOUNT).rules.C7.pause).toBe('manual')
+    expect(document.querySelector('[data-dirty="true"]')).toBeNull()
+  })
+
+  it('offers no restore control for a timed C7 pause that is still holding', async () => {
+    seedManualPauseGroup('group-a', 5)
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+    // The group really is paused; only the manual choice is resumable by hand.
+    expect(lastHumanAt(ACCOUNT, 'group-a')).not.toBeNull()
+    await mount()
+
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
   })
 
   it('announces the save in the footer status region', async () => {
