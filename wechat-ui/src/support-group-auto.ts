@@ -1,11 +1,15 @@
 /**
- * Automatic group replies (W4 stage 1): the group gate core plus its own ledger.
- * `decideGroupArrival` answers, purely from the data it is given, whether one
- * fresh incoming group message may be answered automatically. The ledger keeps the
- * group send stamps and the C6 watermark under this module's own key, so a group
- * arrival never spends (or reads) the direct pipeline's thread or customer
- * buckets. Stage 1 does not send, generate or schedule: an eligible arrival is
- * only observed at `__groupAutoPendingForTests`, which stage 3 replaces.
+ * Automatic group replies (W4 stage 1): the group gate core plus the group view of
+ * the shared send ledger. `decideGroupArrival` answers, purely from the data it is
+ * given, whether one fresh incoming group message may be answered automatically.
+ * Group send stamps live in the one shared ledger (`support-sent-ledger.ts`): a
+ * group send is recorded with `recordSend` and C8/C9 are read back with
+ * `sentScopes`, so a group arrival never spends (or reads) the direct pipeline's
+ * thread or customer buckets, and no second frequency account is kept here. What
+ * this module owns under its own key is its runtime state: the PRD A4 keyword holds
+ * and the C6 question watermarks. Stage 1 does not send, generate or schedule: an
+ * eligible arrival is only observed at `__groupAutoPendingForTests`, which stage 3
+ * replaces.
  *
  * The PRD C7 pause is not decided here. This module reads the settled authority:
  * `lastHumanAt` (who last spoke, and when) and `isHumanPauseActive` (how long a
@@ -35,9 +39,9 @@ import type { SupportRulesDocument } from './support-rules'
 import { getSupportRulesSnapshot, hasEnabledAutoSwitch, mentionAllAckKey } from './support-rules'
 import {
   SENT_BUCKET_LIMIT,
-  SENT_DOCUMENT_LIMIT,
   SENT_LEDGER_RETENTION_MS,
-  sentLedgerStorageKey,
+  recordSend,
+  sentScopes,
 } from './support-sent-ledger'
 import { registerSupportGroupAuto, type SupportGroupHumanSendInput, type SupportGroupIncomingInput } from './store/engine'
 import type { Message } from './types'
@@ -48,23 +52,14 @@ export const GROUP_MESSAGE_LIST_LIMIT = 20
 export const MENTIONS_STATE_KNOWN = 'known'
 /** The only message kind answered here: 1 = plain text. */
 export const MESSAGE_TYPE_TEXT = 1
-/** Shape version of this module's own ledger document. */
-export const GROUP_LEDGER_VERSION = 1
 /** Shape version of this module's own runtime document. */
 export const GROUP_RUNTIME_VERSION = 1
 
 const MINUTE_MS = 60 * 1000
-const LEDGER_PREFIX = 'support-group-sends:v1:'
 const RUNTIME_PREFIX = 'wx-support-group-auto-'
 /** PRD defaults for C6 dedup and the PRD C7 pause, used when stored data is missing or unrecognised. */
 const DEFAULT_DEDUP_MINUTES = 10
 const DEFAULT_PAUSE_MINUTES = 5
-
-/** Key of one account's group ledger; kept apart from `sentLedgerStorageKey`. */
-export function groupLedgerStorageKey(accountId: string): string {
-  const key = `${LEDGER_PREFIX}${accountId}`
-  return key === sentLedgerStorageKey(accountId) ? `${key}-` : key
-}
 
 /** Key of one account's runtime state; the only reader/writer is this module. */
 export function groupAutoRuntimeStorageKey(accountId: string): string {
@@ -74,18 +69,6 @@ export function groupAutoRuntimeStorageKey(accountId: string): string {
 /** Last question this group was answered, so C6 can recognise a repeat. */
 export type GroupDedupEntry = { text: string, at: number }
 
-/** This module's ledger: the two group scopes plus the C6 watermark. */
-export type GroupSendLedger = {
-  /** Group send times per `@chatroom` id (C8 feed). */
-  groups: Record<string, number[]>
-  /** Every group send on this account, oldest first (C9 feed). */
-  accountGroups: number[]
-  /** Newest answered question per group (C6 feed). */
-  dedup: Record<string, GroupDedupEntry>
-}
-
-const emptyLedger = (): GroupSendLedger => ({ groups: {}, accountGroups: [], dedup: {} })
-
 const isRecord = (value: unknown): value is Record<string, unknown> => (
   typeof value === 'object' && value !== null && !Array.isArray(value)
 )
@@ -94,82 +77,11 @@ const finiteStamp = (value: unknown, fallback: number): number => (
   typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback
 )
 
-const append = (list: number[], at: number): number[] => [...list, at].sort((left, right) => left - right)
-
-/** Finite stamps only, ascending: the trim and the head-drop caps rely on order. */
-function stampList(value: unknown): number[] {
-  const items = Array.isArray(value) ? value : []
-  return items.filter((item): item is number => typeof item === 'number' && Number.isFinite(item)).map(Math.floor).sort((left, right) => left - right)
-}
-
-/** One bucket map from unknown bytes; blank keys and emptied lists are dropped. */
-function buckets(value: unknown, read: (entry: unknown) => number[]): Record<string, number[]> {
-  const out: Record<string, number[]> = {}
-  if (!isRecord(value))
-    return out
-  for (const [key, entry] of Object.entries(value)) {
-    const list = key ? read(entry) : []
-    if (list.length)
-      out[key] = list
-  }
-  return out
-}
-
 /** Read one stored question watermark; anything malformed drops the entry. */
 function readDedup(entry: unknown): GroupDedupEntry | null {
   if (!isRecord(entry) || typeof entry.text !== 'string' || !entry.text)
     return null
   return typeof entry.at === 'number' && Number.isFinite(entry.at) ? { text: entry.text, at: Math.floor(entry.at) } : null
-}
-
-/** Unknown version or shape reads empty; direct buckets are absent by construction. */
-function normalizeLedger(raw: unknown): GroupSendLedger {
-  if (!isRecord(raw) || raw.version !== GROUP_LEDGER_VERSION)
-    return emptyLedger()
-  const dedup: Record<string, GroupDedupEntry> = {}
-  if (isRecord(raw.dedup)) {
-    for (const [key, entry] of Object.entries(raw.dedup)) {
-      const question = key ? readDedup(entry) : null
-      if (question)
-        dedup[key] = question
-    }
-  }
-  return { groups: buckets(raw.groups, stampList), accountGroups: stampList(raw.accountGroups), dedup }
-}
-
-/**
- * Keep the ledger inside its agreed bounds in one pass: drop stamps and
- * watermarks older than the shared 24-hour retention, cap every bucket at 500,
- * then evict globally oldest stamps until the whole document fits 5000. The
- * newest entries always survive, so the live windows stay intact.
- */
-function pruneLedger(ledger: GroupSendLedger, now: number): GroupSendLedger {
-  const fresh = (list: number[]): number[] => list.filter(at => now - at < SENT_LEDGER_RETENTION_MS).slice(-SENT_BUCKET_LIMIT)
-  const groups: Record<string, number[]> = {}
-  for (const [key, list] of Object.entries(ledger.groups)) {
-    const stamps = fresh(list)
-    if (stamps.length)
-      groups[key] = stamps
-  }
-  const dedup: Record<string, GroupDedupEntry> = {}
-  for (const [key, entry] of Object.entries(ledger.dedup)) {
-    if (now - entry.at < SENT_LEDGER_RETENTION_MS)
-      dedup[key] = entry
-  }
-  const next: GroupSendLedger = { groups, accountGroups: fresh(ledger.accountGroups), dedup }
-  const lists = [next.accountGroups, ...Object.values(next.groups)]
-  // Lists are ascending, so the non-empty list with the oldest head is next to go.
-  while (lists.reduce((sum, list) => sum + list.length, 0) > SENT_DOCUMENT_LIMIT) {
-    const oldest = lists.filter(list => list.length).sort((left, right) => left[0] - right[0])[0]
-    if (!oldest)
-      break
-    oldest.shift()
-  }
-  for (const [key, list] of Object.entries(next.groups)) {
-    if (!list.length)
-      delete next.groups[key]
-  }
-  return next
 }
 
 /** Absent or blocked storage reads as "no ledger"; nothing here may throw. */
@@ -181,88 +93,6 @@ function store(): Storage | null {
   }
   catch {
     return null
-  }
-}
-
-/** Fire-and-forget: a full or blocked store loses the entry, never the caller. */
-function writeLedger(accountId: string, ledger: GroupSendLedger): void {
-  if (!accountId)
-    return
-  try {
-    store()?.setItem(groupLedgerStorageKey(accountId), JSON.stringify({ version: GROUP_LEDGER_VERSION, ...ledger }))
-  }
-  catch {
-    // The gates then count zero for this entry; daemon send pacing stays the backstop.
-  }
-}
-
-/** Read one account's ledger: absent, blocked or damaged bytes all read empty, never a throw. */
-function readLedger(accountId: string, now: number): GroupSendLedger {
-  try {
-    const raw = accountId ? store()?.getItem(groupLedgerStorageKey(accountId)) ?? null : null
-    return raw ? pruneLedger(normalizeLedger(JSON.parse(raw) as unknown), now) : emptyLedger()
-  }
-  catch {
-    return emptyLedger()
-  }
-}
-
-/** Read the account's group ledger, pruned to retention and capacity. Never throws. */
-export function loadGroupLedger(accountId: string, now = Date.now()): GroupSendLedger {
-  return readLedger(accountId, finiteStamp(now, Date.now()))
-}
-
-/** Read-modify-write; a blank account writes nothing and every write is pruned before store. */
-function mutateLedger(accountId: string, now: number, mutate: (ledger: GroupSendLedger, at: number) => void): void {
-  const at = finiteStamp(now, Date.now())
-  if (!accountId)
-    return
-  const ledger = readLedger(accountId, at)
-  mutate(ledger, at)
-  writeLedger(accountId, pruneLedger(ledger, at))
-}
-
-/** Record one accepted automatic group send: only the two group scopes are written. */
-export function recordGroupSend(input: { accountId: string, groupId: string, at?: number }, now = Date.now()): void {
-  const { accountId, groupId } = input
-  if (!groupId)
-    return
-  mutateLedger(accountId, now, (ledger, at) => {
-    const stamp = finiteStamp(input.at, at)
-    ledger.groups[groupId] = append(ledger.groups[groupId] ?? [], stamp)
-    ledger.accountGroups = append(ledger.accountGroups, stamp)
-  })
-}
-
-/** Store the question a group was last answered: the only writer of `dedup`. */
-export function recordGroupQuestion(input: { accountId: string, groupId: string, text: string, at?: number }, now = Date.now()): void {
-  const { accountId, groupId } = input
-  const text = normalizeQuestionText(input.text)
-  if (!groupId || !text)
-    return
-  mutateLedger(accountId, now, (ledger, at) => {
-    ledger.dedup[groupId] = { text, at: finiteStamp(input.at, at) }
-  })
-}
-
-/** The two arrays `checkFrequency` reads for a group; missing keys read empty. */
-export function groupSentScopes(accountId: string, groupId: string, now = Date.now()): {
-  groupSentAt: number[]
-  accountGroupSentAt: number[]
-} {
-  const ledger = loadGroupLedger(accountId, now)
-  return { groupSentAt: [...(ledger.groups[groupId] ?? [])], accountGroupSentAt: [...ledger.accountGroups] }
-}
-
-/** Forget an account's group ledger. Used by the teardown path and by tests. */
-export function clearGroupLedger(accountId: string): void {
-  if (!accountId)
-    return
-  try {
-    store()?.removeItem(groupLedgerStorageKey(accountId))
-  }
-  catch {
-    // Nothing left to clear.
   }
 }
 
@@ -317,7 +147,8 @@ export type GroupArrivalInput = {
   message: Message | null
   /** Decision clock, epoch ms. The decision never reads the wall clock itself. */
   now: number
-  ledger: GroupSendLedger
+  /** Group send stamps from the shared ledger plus this module's C6 watermarks. */
+  scopes: GroupArrivalScopes
   /** Seam hint only; a stored message with an unknown state still blocks. */
   mentionsKnown?: boolean
   /** Operator confirmation for the account-wide @everyone scope (C3). */
@@ -330,12 +161,30 @@ export type GroupArrivalInput = {
 export type GroupHoldReason = 'keyword'
 
 /**
+ * Everything a decision needs about what was already sent or answered in groups: the
+ * two C8/C9 feeds read from the shared ledger and this module's C6 watermarks.
+ * `decideGroupArrival` stays a pure function over this, so a test can drive any
+ * ceiling without a second account of record.
+ */
+export type GroupArrivalScopes = {
+  /** This group's send stamps (C8 feed). */
+  groupSentAt: number[]
+  /** Every group send on this account (C9 feed). */
+  accountGroupSentAt: number[]
+  /** Newest answered question per group (C6 feed). */
+  dedup: Record<string, GroupDedupEntry>
+}
+
+/**
  * This module's own runtime state, stored under `wx-support-group-auto-${accountId}`.
  *
  * Runtime only: the groups whose A4 keyword hit must be held until a person
  * resumes, plus which keyword caused it. It never holds user configuration (that is
  * `support-rules.ts`) and never holds a human utterance timestamp (that is
  * `support-human-at.ts`, whose document and version this module must not widen).
+ * It also holds the C6 watermark: the question this module last answered per group.
+ * Send stamps are *not* here — they live in the shared ledger, so this document keeps
+ * no frequency counts of its own.
  * There is no failure counter: an automatic group send has no result yet in stage 1,
  * and inventing one would be a second settled-state model.
  */
@@ -345,12 +194,22 @@ export type GroupAutoRuntimeDocument = {
   holds: Record<string, GroupHoldReason>
   /** Held group id -> which `rules.A4` keyword hit, for the audit trail. */
   keywords: Record<string, string>
+  /** Group id -> the last question answered there (C6 feed). */
+  dedup: Record<string, GroupDedupEntry>
 }
 
-const emptyRuntime = (): GroupAutoRuntimeDocument => ({ version: GROUP_RUNTIME_VERSION, holds: {}, keywords: {} })
+const emptyRuntime = (): GroupAutoRuntimeDocument => ({ version: GROUP_RUNTIME_VERSION, holds: {}, keywords: {}, dedup: {} })
 
-/** Unknown version or shape reads empty; blank keys and unknown causes are dropped. */
-function normalizeRuntime(raw: unknown): GroupAutoRuntimeDocument {
+/**
+ * Unknown version or shape reads empty; blank keys and unknown causes are dropped.
+ * The C6 watermarks are pruned to the same 24-hour retention the shared ledger uses
+ * for send stamps, capped at `SENT_BUCKET_LIMIT` groups newest-first, so a document
+ * that is rewritten on every keyword hold can never grow without bound. Without a
+ * clock the age prune is skipped and only the count cap applies: the gate-facing reads
+ * always pass their decision clock, and `recordGroupQuestion` writes a pruned document,
+ * so this never lets the watermark list drift upward.
+ */
+function normalizeRuntime(raw: unknown, now: number | null): GroupAutoRuntimeDocument {
   if (!isRecord(raw) || raw.version !== GROUP_RUNTIME_VERSION)
     return emptyRuntime()
   const holds: Record<string, GroupHoldReason> = {}
@@ -365,14 +224,28 @@ function normalizeRuntime(raw: unknown): GroupAutoRuntimeDocument {
         keywords[groupId] = keyword
     }
   }
-  return { version: GROUP_RUNTIME_VERSION, holds, keywords }
+  const entries: Array<[string, GroupDedupEntry]> = []
+  if (isRecord(raw.dedup)) {
+    for (const [groupId, entry] of Object.entries(raw.dedup)) {
+      const question = groupId ? readDedup(entry) : null
+      if (question && (now === null || now - question.at < SENT_LEDGER_RETENTION_MS))
+        entries.push([groupId, question])
+    }
+  }
+  const dedup: Record<string, GroupDedupEntry> = {}
+  for (const [groupId, entry] of entries.sort((left, right) => right[1].at - left[1].at).slice(0, SENT_BUCKET_LIMIT))
+    dedup[groupId] = entry
+  return { version: GROUP_RUNTIME_VERSION, holds, keywords, dedup }
 }
 
-/** Absent, blocked or damaged bytes read as "no runtime state", never a throw. */
-function readRuntime(accountId: string): GroupAutoRuntimeDocument {
+/**
+ * Absent, blocked or damaged bytes read as "no runtime state", never a throw.
+ * `now` is the caller's decision clock; omitting it keeps every watermark that parses.
+ */
+function readRuntime(accountId: string, now?: number): GroupAutoRuntimeDocument {
   try {
     const raw = accountId ? store()?.getItem(groupAutoRuntimeStorageKey(accountId)) ?? null : null
-    return raw ? normalizeRuntime(JSON.parse(raw) as unknown) : emptyRuntime()
+    return raw ? normalizeRuntime(JSON.parse(raw) as unknown, Number.isFinite(now) ? Math.floor(now as number) : null) : emptyRuntime()
   }
   catch {
     return emptyRuntime()
@@ -395,6 +268,77 @@ function writeRuntime(accountId: string, document: GroupAutoRuntimeDocument): vo
 /** Read one account's runtime document. Never throws. */
 export function loadGroupAutoRuntime(accountId: string): GroupAutoRuntimeDocument {
   return readRuntime(accountId)
+}
+
+/**
+ * Record one accepted automatic group send in the shared ledger.
+ *
+ * This is the module's only send-accounting exit, and it writes exactly one
+ * `recordSend` entry. `customerWxid` is deliberately omitted: a group id is not a
+ * customer wxid, so passing it would spend the A11 per-customer bucket on a chatroom,
+ * and passing the asker's wxid would burn that person's 24-hour single-chat budget on
+ * one group reply. The group path is explicitly exempt from A10/A11, so the only
+ * scopes a group send touches are the group bucket, the account-wide group bucket and
+ * the ledger's capacity-only account bucket. A blank account or group id writes
+ * nothing, which is also `recordSend`'s own fail-closed behaviour.
+ */
+export function recordGroupSend(input: { accountId: string, groupId: string, at?: number }, now = Date.now()): void {
+  const { accountId, groupId } = input
+  if (!accountId || !groupId)
+    return
+  // Both clocks are sanitized: a non-finite trim clock would empty the shared
+  // ledger on read and lose every other bucket with it.
+  const clock = finiteStamp(now, Date.now())
+  recordSend({ accountId, threadId: groupId, groupId, at: finiteStamp(input.at, clock) }, clock)
+}
+
+/**
+ * Store the question a group was last answered, in this module's runtime document.
+ * The watermark is pending gate state, not a send count, so it stays out of the
+ * shared ledger. A blank group id or an empty normalized question writes nothing.
+ */
+export function recordGroupQuestion(input: { accountId: string, groupId: string, text: string, at?: number }, now = Date.now()): void {
+  const { accountId, groupId } = input
+  const text = normalizeQuestionText(input.text)
+  if (!accountId || !groupId || !text)
+    return
+  const at = finiteStamp(now, Date.now())
+  const document = readRuntime(accountId, at)
+  document.dedup[groupId] = { text, at: finiteStamp(input.at, at) }
+  writeRuntime(accountId, document)
+}
+
+/**
+ * The two arrays `checkFrequency` reads for a group, taken from the shared ledger.
+ * `accountGroupSentAt` is the ledger's account-wide `accountSentAt`: a mapping owned
+ * by this module, never a second set of counters.
+ */
+export function groupSentScopes(accountId: string, groupId: string, now = Date.now()): {
+  groupSentAt: number[]
+  accountGroupSentAt: number[]
+} {
+  const scopes = sentScopes(accountId, { threadId: groupId, groupId }, now)
+  return { groupSentAt: scopes.groupSentAt, accountGroupSentAt: scopes.accountSentAt }
+}
+
+/**
+ * Forget this module's own group runtime document: the keyword holds, their causes and
+ * the C6 question watermarks.
+ *
+ * It deliberately does *not* clear the shared send ledger. That document also holds
+ * the direct pipeline's thread and customer buckets, so clearing it from the group
+ * side would wipe single-chat frequency state the group module does not own; only the
+ * account teardown path may clear an account-wide ledger (via `clearSentLedger`).
+ */
+export function clearGroupLedger(accountId: string): void {
+  if (!accountId)
+    return
+  try {
+    store()?.removeItem(groupAutoRuntimeStorageKey(accountId))
+  }
+  catch {
+    // Nothing left to clear.
+  }
 }
 
 /**
@@ -517,7 +461,7 @@ function layerReason(layer: FrequencyLayer): GroupRejectReason {
  * stay enforced by the send pipeline this gate feeds into.
  */
 export function decideGroupArrival(input: GroupArrivalInput): GroupArrivalDecision {
-  const { doc, groupId, message, now, ledger } = input
+  const { doc, groupId, message, now, scopes } = input
   if (!isRecord(doc) || !isRecord(doc.rules) || !Number.isFinite(now))
     return { allow: false, reason: 'master_off' }
   if (!doc.masterEnabled)
@@ -564,7 +508,7 @@ export function decideGroupArrival(input: GroupArrivalInput): GroupArrivalDecisi
   const dedup = doc.rules.C6
   const question = normalizeQuestionText(message.body)
   if (dedup?.enabled !== false && question) {
-    const entry = ledger.dedup[groupId]
+    const entry = scopes.dedup[groupId]
     const windowMs = finiteStamp(dedup?.window, DEFAULT_DEDUP_MINUTES) * MINUTE_MS
     if (entry && entry.text === question && countWithinWindow([entry.at], now, windowMs) > 0)
       return { allow: false, reason: 'duplicate_question' }
@@ -575,8 +519,8 @@ export function decideGroupArrival(input: GroupArrivalInput): GroupArrivalDecisi
     limits: groupLimits(doc),
     threadSentAt: [],
     customerSentAt: [],
-    groupSentAt: ledger.groups[groupId] ?? [],
-    accountGroupSentAt: ledger.accountGroups,
+    groupSentAt: scopes.groupSentAt,
+    accountGroupSentAt: scopes.accountGroupSentAt,
   })
   if (!check.allowed)
     return { allow: false, reason: layerReason(check.layer) }
@@ -645,7 +589,7 @@ async function evaluateIncoming(input: SupportGroupIncomingInput, deps: GroupAut
       groupId: threadId,
       message,
       now: input.at,
-      ledger: loadGroupLedger(accountId, input.at),
+      scopes: { ...groupSentScopes(accountId, threadId, input.at), dedup: readRuntime(accountId, input.at).dedup },
       ackAccount: doc.acknowledged[mentionAllAckKey()] === true,
       ackGroup: doc.acknowledged[mentionAllAckKey(threadId)] === true,
     })

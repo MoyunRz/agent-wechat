@@ -1,7 +1,12 @@
 /**
  * Tests for the W4 stage-1 group module: the gate core `decideGroupArrival`, the
- * module's own ledger, and the isolation boundaries that keep a group arrival out
- * of the direct auto-reply pipeline.
+ * group view of the shared send ledger, and the isolation boundaries that keep a
+ * group arrival out of the direct auto-reply pipeline.
+ *
+ * Send accounting is asserted bucket by bucket in the one shared ledger document
+ * (`support-sent-ledger.ts`): a group send has to land in the group scopes and
+ * nowhere else, above all not in the customer buckets. This module's own runtime
+ * document keeps only the keyword holds and the C6 question watermarks.
  *
  * Every clock is a fixed constant passed in explicitly, so no case reads real time.
  * The engine and the API client are mocked: importing the module must register
@@ -16,10 +21,11 @@ import { defaultSupportRules, defaultSupportRulesDocument, saveSupportRules, set
 import type { SupportRules, SupportRulesDocument } from './support-rules'
 import { clearHumanMessage, humanAtStorageKey, lastHumanAt, recordHumanMessage } from './support-human-at'
 import { getAutoRecordsSnapshot } from './support-records'
-import { sentLedgerStorageKey } from './support-sent-ledger'
+import { SENT_LEDGER_VERSION, clearSentLedger, loadSentLedger, sentLedgerStorageKey } from './support-sent-ledger'
+import type { SentLedgerDocument } from './support-sent-ledger'
 import { supportEligible } from './support'
 import type { Message } from './types'
-import type { GroupArrivalInput, GroupRejectReason, GroupSendLedger } from './support-group-auto'
+import type { GroupArrivalInput, GroupArrivalScopes, GroupDedupEntry, GroupRejectReason } from './support-group-auto'
 import * as groupAuto from './support-group-auto'
 import { wechatApi } from './api'
 
@@ -34,6 +40,26 @@ const engine = vi.hoisted(() => {
 })
 vi.mock('./store/engine', () => ({ registerSupportGroupAuto: engine.register }))
 vi.mock('./api', () => ({ wechatApi: { listMessages: vi.fn(), sendText: vi.fn() } }))
+
+/**
+ * Call capture for the shared ledger's single write exit. The group module must
+ * record a send exactly once per accepted send and must never name a customer, so
+ * the real implementation still runs and only the arguments are recorded.
+ */
+const sentLedger = vi.hoisted(() => ({ recordSend: [] as Array<{ input: Record<string, unknown>, now: number | undefined }> }))
+vi.mock('./support-sent-ledger', async importOriginal => {
+  const actual = await importOriginal<typeof import('./support-sent-ledger')>()
+  return {
+    ...actual,
+    recordSend: (input: Parameters<typeof actual.recordSend>[0], now?: number) => {
+      sentLedger.recordSend.push({ input: input as unknown as Record<string, unknown>, now })
+      return actual.recordSend(input, now)
+    },
+  }
+})
+
+/** Every send the module handed to the shared ledger, oldest call first. */
+const sendCalls = (): Array<{ input: Record<string, unknown>, now: number | undefined }> => sentLedger.recordSend
 
 type SeamInput = {
   accountId: string
@@ -99,17 +125,34 @@ function messageStub(overrides: Partial<Message> = {}): Message {
   }
 }
 
-const emptyLedger = (): GroupSendLedger => ({ groups: {}, accountGroups: [], dedup: {} })
+/** An empty decision input: no group send, no answered question. */
+const emptyScopes = (): GroupArrivalScopes => ({ groupSentAt: [], accountGroupSentAt: [], dedup: {} })
 
-/** A ledger holding `count` send stamps in one group scope. */
-function filledLedger(scope: 'group' | 'account', count: number): GroupSendLedger {
-  const ledger = emptyLedger()
+/** Write a whole shared-ledger document, so one case can fill exactly one bucket. */
+function seedSentLedger(accountId: string, patch: Partial<SentLedgerDocument>): void {
+  const document: SentLedgerDocument = {
+    version: SENT_LEDGER_VERSION,
+    threads: {},
+    customers: {},
+    groups: {},
+    accountGroups: [],
+    account: [],
+    friendAccepts: [],
+    ...patch,
+  }
+  window.localStorage.setItem(sentLedgerStorageKey(accountId), JSON.stringify(document))
+}
+
+/**
+ * Seed `count` send stamps into exactly one shared group bucket, then read the pair
+ * back through the module's own view. C8 and C9 are filled one at a time so a case
+ * that expects `limited_account` cannot first trip the group ceiling, and the read
+ * goes through `groupSentScopes`, so the test proves the shared ledger is the source.
+ */
+function filledScopes(scope: 'group' | 'account', count: number, accountId = ACCOUNT, groupId = GROUP): GroupArrivalScopes {
   const stamps = Array.from({ length: count }, (_, index) => NOW - (index + 1) * MINUTE)
-  if (scope === 'group')
-    ledger.groups[GROUP] = stamps
-  else
-    ledger.accountGroups = stamps
-  return ledger
+  seedSentLedger(accountId, scope === 'group' ? { groups: { [groupId]: stamps } } : { accountGroups: stamps })
+  return { ...groupAuto.groupSentScopes(accountId, groupId, NOW), dedup: {} }
 }
 
 type GateCase = {
@@ -118,7 +161,10 @@ type GateCase = {
   doc?: SupportRulesDocument
   groupId?: string
   message?: Message | null
-  ledger?: GroupSendLedger
+  /** Decision scopes, already read from the shared ledger or hand-made for C6. */
+  scopes?: GroupArrivalScopes
+  /** Fill one shared group bucket with this many stamps before the decision. */
+  seeded?: { scope: 'group' | 'account', count: number }
   /** Seed this group's human anchor at this stamp before the decision. */
   humanAt?: number
   mentionsKnown?: boolean
@@ -132,6 +178,11 @@ type GateCase = {
 const resetGroupState = (): void => {
   window.localStorage.removeItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))
   window.localStorage.removeItem(humanAtStorageKey(ACCOUNT))
+  // The shared ledger is the send account of record; a case only sees what it seeds.
+  clearSentLedger(ACCOUNT)
+  clearSentLedger('acct-group-other')
+  clearSentLedger('acct-other')
+  sentLedger.recordSend.splice(0)
 }
 
 /** Decide against whatever the two authorities currently hold: no reset, no seed. */
@@ -141,14 +192,17 @@ const decideRaw = (input: Partial<GroupArrivalInput> = {}) => groupAuto.decideGr
   groupId: GROUP,
   message: messageStub(),
   now: NOW,
-  ledger: emptyLedger(),
+  scopes: emptyScopes(),
   ...input,
 })
 
 /** One isolated gate case: clear the authorities, seed the anchor the case asks for. */
 const decide = (input: Omit<GateCase, 'name' | 'reason'> = {}): ReturnType<typeof groupAuto.decideGroupArrival> => {
-  const { humanAt, ...gate } = input
+  const { humanAt, seeded, ...gate } = input
   resetGroupState()
+  // Seed after the reset, so the fill is what the gate then reads back.
+  if (seeded)
+    gate.scopes = filledScopes(seeded.scope, seeded.count)
   if (typeof humanAt === 'number')
     recordHumanMessage({ accountId: ACCOUNT, threadId: GROUP, at: humanAt })
   return decideRaw(gate)
@@ -200,7 +254,18 @@ describe('module isolation', () => {
     expect(source).not.toMatch(/noteSupportGroupAutoIncoming/)
     expect(source).not.toMatch(/updateSupportThread/)
     expect(source).not.toMatch(/from ['"]\.[^'"]*support-auto['"]/)
-    expect(source).not.toMatch(/\brecordSend\b|\bsentScopes\b|\bloadSentLedger\b/)
+    // C13: the shared ledger is the one frequency account of record, so the group
+    // module must reach it by name — both the writer and the reader are imported,
+    // and the ledger's account-wide clear stays out of a module that does not own it.
+    expect(source).toMatch(/import\s*\{[^}]*\brecordSend\b[^}]*\}\s*from\s*['"]\.\/support-sent-ledger['"]/)
+    expect(source).toMatch(/import\s*\{[^}]*\bsentScopes\b[^}]*\}\s*from\s*['"]\.\/support-sent-ledger['"]/)
+    // Reading the whole document or clearing the account-wide ledger are not this
+    // module's business: `clearGroupLedger` only drops its own runtime bytes.
+    expect(source).not.toMatch(/\bloadSentLedger\s*\(|\bclearSentLedger\s*\(/)
+    // The second frequency account is gone: no private group-ledger prefix, key,
+    // document or storage read survives anywhere in the shipped source.
+    for (const pattern of [/support-group-sends/, /groupLedgerStorageKey/, /GroupSendLedger/, /loadGroupLedger/, /GROUP_LEDGER_VERSION/])
+      expect(source).not.toMatch(pattern)
     expect(source).not.toMatch(/sendText\s*\(|setTimeout|setInterval/)
     // HARD RULE C3.2 plus contract C12.2-5: the group module writes the human anchor
     // from exactly one place — the seam's human-send entry point — and it never
@@ -227,7 +292,6 @@ describe('module isolation', () => {
     const exported = Object.keys(groupAuto).sort()
     expect(exported).not.toContain('noteSupportAutoIncoming')
     expect(exported).toEqual([
-      'GROUP_LEDGER_VERSION',
       'GROUP_MESSAGE_LIST_LIMIT',
       'GROUP_RUNTIME_VERSION',
       'MENTIONS_STATE_KNOWN',
@@ -238,13 +302,11 @@ describe('module isolation', () => {
       'decideGroupArrival',
       'groupAutoRuntimeStorageKey',
       'groupHumanHoldKeyword',
-      'groupLedgerStorageKey',
       'groupPauseState',
       'groupSentScopes',
       'installGroupAuto',
       'isGroupHumanHoldActive',
       'loadGroupAutoRuntime',
-      'loadGroupLedger',
       'normalizeQuestionText',
       'recordGroupQuestion',
       'recordGroupSend',
@@ -261,13 +323,18 @@ describe('module isolation', () => {
     expect(groupAuto.GROUP_MESSAGE_LIST_LIMIT).toBe(20)
     expect(groupAuto.MENTIONS_STATE_KNOWN).toBe('known')
     expect(groupAuto.MESSAGE_TYPE_TEXT).toBe(1)
-    expect(groupAuto.GROUP_LEDGER_VERSION).toBe(1)
-    expect(groupAuto.groupLedgerStorageKey(ACCOUNT)).toBe(`support-group-sends:v1:${ACCOUNT}`)
-    expect(groupAuto.groupLedgerStorageKey(ACCOUNT)).not.toBe(sentLedgerStorageKey(ACCOUNT))
+    // C13: the private group ledger is gone, so its key helper and its shape version
+    // no longer exist, and no `support-group-sends` bytes are ever written. Stamps
+    // live only in the shared ledger, which is keyed by the account alone.
+    expect(groupAuto).not.toHaveProperty('groupLedgerStorageKey')
+    expect(groupAuto).not.toHaveProperty('loadGroupLedger')
+    expect(groupAuto).not.toHaveProperty('GROUP_LEDGER_VERSION')
+    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW }, NOW)
+    expect(Object.keys(window.localStorage)).toEqual([sentLedgerStorageKey(ACCOUNT)])
+    expect(sentLedgerStorageKey(ACCOUNT)).not.toBe(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))
     // The runtime key is this module's own: not the ledger, not the anchor, not rules.
     expect(groupAuto.GROUP_RUNTIME_VERSION).toBe(1)
     expect(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT)).toBe(`wx-support-group-auto-${ACCOUNT}`)
-    expect(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT)).not.toBe(groupAuto.groupLedgerStorageKey(ACCOUNT))
     expect(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT)).not.toBe(humanAtStorageKey(ACCOUNT))
   })
 
@@ -361,7 +428,7 @@ describe('gate reasons', () => {
         { name: 'keyword hit holds the group', message: messageStub({ body: '我要退款，马上' }), reason: 'human_hold' },
         {
           name: 'same question answered moments ago',
-          ledger: { ...emptyLedger(), dedup: { [GROUP]: { text: 'how do i request a refund?', at: NOW - 2 * MINUTE } } },
+          scopes: { ...emptyScopes(), dedup: { [GROUP]: { text: 'how do i request a refund?', at: NOW - 2 * MINUTE } } },
           reason: 'duplicate_question',
         },
       ],
@@ -369,8 +436,8 @@ describe('gate reasons', () => {
     {
       title: 'ceilings',
       cases: [
-        { name: 'C8 group ceiling reached', doc: docWith({ C8: 3 }), ledger: filledLedger('group', 3), reason: 'limited_group' },
-        { name: 'C9 account ceiling reached', doc: docWith({ C9: 10 }), ledger: filledLedger('account', 10), reason: 'limited_account' },
+        { name: 'C8 group ceiling reached', doc: docWith({ C8: 3 }), seeded: { scope: 'group', count: 3 }, reason: 'limited_group' },
+        { name: 'C9 account ceiling reached', doc: docWith({ C9: 10 }), seeded: { scope: 'account', count: 10 }, reason: 'limited_account' },
       ],
     },
   ]
@@ -443,15 +510,17 @@ describe('gate reasons', () => {
     expect(decide({ humanAt: NOW - 30_000, doc: docWith({ C7: { enabled: false, pause: 5 } }) }).allow).toBe(true)
     expect(decide({
       doc: docWith({ C6: { enabled: false, window: 10 } }),
-      ledger: { ...emptyLedger(), dedup: { [GROUP]: { text: 'how do i request a refund?', at: NOW - MINUTE } } },
+      scopes: { ...emptyScopes(), dedup: { [GROUP]: { text: 'how do i request a refund?', at: NOW - MINUTE } } },
     }).allow).toBe(true)
-    // The ledger is the automatic send record; hard rule C3.2 keeps it out of the
-    // human anchor document, so a full group bucket never pauses the automation.
+    // The shared ledger is the automatic send record; hard rule C3.2 keeps it out of
+    // the human anchor document, so a full group bucket never pauses the automation.
     groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW - 30_000 }, NOW)
-    const stampLedger = groupAuto.loadGroupLedger(ACCOUNT, NOW)
-    expect(stampLedger.groups[GROUP]).toEqual([NOW - 30_000])
+    expect(loadSentLedger(ACCOUNT, NOW).groups[GROUP]).toEqual([NOW - 30_000])
     expect(lastHumanAt(ACCOUNT, GROUP)).toBeNull()
-    expect(decide({ ledger: stampLedger }).allow).toBe(true)
+    // Both C8/C9 feeds come back out of the shared document, and only those two.
+    const stampScopes = groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)
+    expect(stampScopes).toEqual({ groupSentAt: [NOW - 30_000], accountGroupSentAt: [NOW - 30_000] })
+    expect(decide({ scopes: { ...stampScopes, dedup: {} } }).allow).toBe(true)
   })
 
   it('fails closed on damaged rules data without reading the wall clock', () => {
@@ -473,7 +542,7 @@ describe('gate reasons', () => {
 
 /**
  * Contract C12.1-2, pinned cell by cell. `docWith`, `messageStub` and
- * `emptyLedger()` are the "every other gate passes" fixture, so `allow` here is
+ * `emptyScopes()` are the "every other gate passes" fixture, so `allow` here is
  * decided only by the four switch variables in the table.
  */
 describe('C12.1 switch truth table', () => {
@@ -538,9 +607,9 @@ describe('C12.1 switch truth table', () => {
     expect(decide({ doc: cellSeven() })).toEqual({ allow: true, reason: 'eligible' })
     expect(decide({ doc: cellSeven(), humanAt: NOW - 30_000 })).toEqual({ allow: false, reason: 'human_pause' })
     expect(decide({ doc: cellSeven(), message: messageStub({ body: '我要退款，马上' }) })).toEqual({ allow: false, reason: 'human_hold' })
-    expect(decide({ doc: docWith({ C1: false, C8: 3, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('group', 3) }))
+    expect(decide({ doc: docWith({ C1: false, C8: 3, C2: [groupRow({ mode: 'on' })] }), seeded: { scope: 'group', count: 3 } }))
       .toEqual({ allow: false, reason: 'limited_group' })
-    expect(decide({ doc: docWith({ C1: false, C9: 10, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('account', 10) }))
+    expect(decide({ doc: docWith({ C1: false, C9: 10, C2: [groupRow({ mode: 'on' })] }), seeded: { scope: 'account', count: 10 } }))
       .toEqual({ allow: false, reason: 'limited_account' })
     expect(decide({
       doc: cellSeven(),
@@ -552,21 +621,26 @@ describe('C12.1 switch truth table', () => {
 
 describe('gate priority', () => {
   it('reports the group ceiling when both C8 and C9 are full', () => {
-    const ledger: GroupSendLedger = { groups: { [GROUP]: [NOW - MINUTE, NOW - 2 * MINUTE] }, accountGroups: [NOW - MINUTE, NOW - 2 * MINUTE], dedup: {} }
-    expect(decide({ doc: docWith({ C8: 2, C9: 2 }), ledger })).toEqual({ allow: false, reason: 'limited_group' })
+    // The ledger stores every bucket ascending, so the feed comes back oldest first.
+    const stamps = [NOW - 2 * MINUTE, NOW - MINUTE]
+    resetGroupState()
+    seedSentLedger(ACCOUNT, { groups: { [GROUP]: stamps }, accountGroups: stamps })
+    const scopes = groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)
+    expect(scopes).toEqual({ groupSentAt: stamps, accountGroupSentAt: stamps })
+    expect(decide({ doc: docWith({ C8: 2, C9: 2 }), scopes: { ...scopes, dedup: {} } })).toEqual({ allow: false, reason: 'limited_group' })
   })
 
   it('keeps a forced-on group inside C8 and C7', () => {
-    expect(decide({ doc: docWith({ C8: 3, C2: [groupRow({ mode: 'on' })] }), ledger: filledLedger('group', 3) }))
+    expect(decide({ doc: docWith({ C8: 3, C2: [groupRow({ mode: 'on' })] }), seeded: { scope: 'group', count: 3 } }))
       .toEqual({ allow: false, reason: 'limited_group' })
     expect(decide({ doc: docWith({ C2: [groupRow({ mode: 'on' })] }), humanAt: NOW - 30_000 }))
       .toEqual({ allow: false, reason: 'human_pause' })
   })
 
   it('meters a group only against group buckets', () => {
-    // The direct scopes are passed empty on purpose: a full group ledger blocks and
-    // an empty one allows, whichever way a direct budget is configured.
-    expect(decide({ doc: docWith({ C8: 1 }), ledger: filledLedger('group', 1) }).allow).toBe(false)
+    // The direct scopes are never passed to the group check at all: a full group
+    // bucket blocks and an empty one allows, whichever way a direct budget is set.
+    expect(decide({ doc: docWith({ C8: 1 }), seeded: { scope: 'group', count: 1 } }).allow).toBe(false)
     expect(decide({ doc: docWith({ C8: 1 }) }).allow).toBe(true)
   })
 })
@@ -658,7 +732,7 @@ describe('human send anchor (C12.2-5 production write path)', () => {
     expect(Object.keys(window.localStorage).sort()).toEqual([key])
     expect(JSON.parse(String(rawAnchor()))).toEqual({ version: 1, threads: { [GROUP]: NOW } })
     expect(groupAuto.groupSentScopes(ACCOUNT, GROUP)).toEqual({ groupSentAt: [], accountGroupSentAt: [] })
-    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {} })
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
   })
 
   it('rejects a blank account, a blank group id and whitespace-only ids without storing', () => {
@@ -774,7 +848,7 @@ describe('PRD C7-c keyword hold', () => {
     holdGroup(GROUP, other)
     expect(groupAuto.isGroupHumanHoldActive(other, GROUP)).toBe(true)
     expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, GROUP)).toBe(false)
-    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {} })
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
     const key = groupAuto.groupAutoRuntimeStorageKey(other)
     expect(Object.keys(window.localStorage)).toEqual([key])
     window.localStorage.setItem(key, JSON.stringify({ version: 1, holds: { [GROUP]: 'keyword' }, keywords: { [GROUP]: '退款' } }))
@@ -782,13 +856,13 @@ describe('PRD C7-c keyword hold', () => {
     for (const broken of ['{not json', '', '[]', '"x"', 'null'])
       window.localStorage.setItem(key, broken)
     expect(() => groupAuto.loadGroupAutoRuntime(other)).not.toThrow()
-    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {} })
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
     expect(groupAuto.isGroupHumanHoldActive(other, GROUP)).toBe(false)
     expect(groupAuto.groupHumanHoldKeyword(other, GROUP)).toBeNull()
     expect(groupAuto.groupPauseState({ accountId: other, groupId: GROUP, now: NOW })).toBe('live')
     // An unknown version, an unknown cause and a blank group id all read empty.
     window.localStorage.setItem(key, JSON.stringify({ version: 99, holds: { [GROUP]: 'keyword' } }))
-    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {} })
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
     window.localStorage.setItem(key, JSON.stringify({
       version: 1,
       holds: { '': 'keyword', [GROUP]: 'forever', 'ok@chatroom': 'keyword' },
@@ -796,126 +870,221 @@ describe('PRD C7-c keyword hold', () => {
       rules: { C7: { enabled: true, pause: 'manual' } },
       threads: { [GROUP]: NOW },
     }))
-    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: { 'ok@chatroom': 'keyword' }, keywords: {} })
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: { 'ok@chatroom': 'keyword' }, keywords: {}, dedup: {} })
     // Nothing here writes the rules document or the anchor document.
     expect(window.localStorage.getItem(humanAtStorageKey(other))).toBeNull()
     holdGroup(GROUP, other)
-    expect(Object.keys(JSON.parse(window.localStorage.getItem(key)!) as Record<string, unknown>).sort()).toEqual(['holds', 'keywords', 'version'])
+    // The runtime document is the only place the group module writes, and it now also
+    // carries the C6 watermarks — still exactly one document under this key.
+    expect(Object.keys(JSON.parse(window.localStorage.getItem(key)!) as Record<string, unknown>).sort()).toEqual(['dedup', 'holds', 'keywords', 'version'])
   })
 })
 
-describe('group ledger', () => {
-  it('writes only the group scopes, under its own key and account', () => {
+/**
+ * W4 C13: the group module has no frequency account of its own. Every stamp it
+ * writes goes into the one shared ledger document, and every C8/C9 count it reads
+ * comes back out of that same document, so these cases are a per-bucket accounting
+ * table (architect ruling C13.3) rather than tests of a private document.
+ *
+ * Deliberately *not* here: retention trimming, the per-bucket 500 cap, the 5000
+ * document cap and the damaged-bytes repair of the shared ledger. Those are the
+ * ledger's own behaviour and `support-sent-ledger.test.ts` pins them (retention,
+ * capacity, malformed bytes, throwing storage); repeating them on the group side
+ * would only couple the two modules' tests. What the group side does pin is that it
+ * never reaches past the ledger's own API, and that its runtime document stays bounded.
+ */
+describe('shared send ledger (group side)', () => {
+  /** The keys this module's storage writes are limited to these two documents. */
+  const storedKeys = (): string[] => Object.keys(window.localStorage).sort()
+
+  it('writes one accepted group send into exactly the group buckets', () => {
+    resetGroupState()
     groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW - MINUTE }, NOW)
-    const key = groupAuto.groupLedgerStorageKey(ACCOUNT)
-    const stored = JSON.parse(window.localStorage.getItem(key)!) as Record<string, unknown>
-    expect(Object.keys(stored).sort()).toEqual(['accountGroups', 'dedup', 'groups', 'version'])
-    expect(stored.groups).toEqual({ [GROUP]: [NOW - MINUTE] })
-    expect(stored.accountGroups).toEqual([NOW - MINUTE])
-    expect(Object.keys(window.localStorage)).toEqual([key])
-    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).toBeNull()
-    groupAuto.recordGroupSend({ accountId: 'acct-other', groupId: GROUP, at: NOW - MINUTE }, NOW)
-    expect(groupAuto.loadGroupLedger(ACCOUNT, NOW).accountGroups).toEqual([NOW - MINUTE])
-    expect(groupAuto.loadGroupLedger('acct-other', NOW).accountGroups).toEqual([NOW - MINUTE])
-  })
 
-  it('drops stamps and watermarks older than the 24-hour retention', () => {
-    const old = NOW - 25 * 60 * MINUTE
-    window.localStorage.setItem(groupAuto.groupLedgerStorageKey(ACCOUNT), JSON.stringify({
-      version: groupAuto.GROUP_LEDGER_VERSION,
-      groups: { [GROUP]: [old, NOW - MINUTE] },
-      accountGroups: [old, NOW - MINUTE],
-      dedup: { [GROUP]: { text: 'stale question', at: old }, 'other@chatroom': { text: 'fresh question', at: NOW - MINUTE } },
-    }))
-    const ledger = groupAuto.loadGroupLedger(ACCOUNT, NOW)
-    expect(ledger.groups[GROUP]).toEqual([NOW - MINUTE])
+    const ledger = loadSentLedger(ACCOUNT, NOW)
+    // +1 in each of the four buckets a group send legitimately occupies.
+    expect(ledger.threads).toEqual({ [GROUP]: [NOW - MINUTE] })
+    expect(ledger.groups).toEqual({ [GROUP]: [NOW - MINUTE] })
     expect(ledger.accountGroups).toEqual([NOW - MINUTE])
-    expect(Object.keys(ledger.dedup)).toEqual(['other@chatroom'])
+    // The account bucket is capacity and eviction accounting only (C13.3 allows it).
+    expect(ledger.account).toEqual([NOW - MINUTE])
+    // Nothing customer-shaped: not the chatroom id, not the asker, no key at all.
+    expect(ledger.customers).toEqual({})
+    expect(ledger.friendAccepts).toEqual([])
+
+    // One document only, and no trace of the deleted private group ledger.
+    expect(storedKeys()).toEqual([sentLedgerStorageKey(ACCOUNT)])
+    expect(storedKeys().filter(key => key.startsWith('support-group-sends'))).toEqual([])
+
+    // The single write exit: exactly one `recordSend`, named as a group send, with no
+    // customer scope. The chatroom id must never be passed as a customer wxid, and the
+    // asker's wxid must never be passed either, or a group reply would spend A10/A11.
+    expect(sendCalls()).toHaveLength(1)
+    const call = sendCalls()[0]!
+    expect(call.input).toEqual({ accountId: ACCOUNT, threadId: GROUP, groupId: GROUP, at: NOW - MINUTE })
+    expect(call.input.groupId).toBe(GROUP)
+    expect(call.input.customerWxid ?? null).toBeNull()
+    expect('customerWxid' in call.input).toBe(false)
   })
 
-  it('caps one bucket at 500 and the whole document at 5000', () => {
-    // Newest-first seeding, so the oldest stamps are the ones that must go.
-    const overfull = Array.from({ length: 600 }, (_, index) => NOW - index * 1000)
-    window.localStorage.setItem(groupAuto.groupLedgerStorageKey(ACCOUNT), JSON.stringify({
-      version: groupAuto.GROUP_LEDGER_VERSION,
-      groups: { [GROUP]: overfull },
+  it('keeps group stamps per account and leaves other groups untouched', () => {
+    resetGroupState()
+    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW - MINUTE }, NOW)
+    groupAuto.recordGroupSend({ accountId: 'acct-other', groupId: GROUP, at: NOW - MINUTE }, NOW)
+
+    expect(loadSentLedger(ACCOUNT, NOW).accountGroups).toEqual([NOW - MINUTE])
+    expect(loadSentLedger('acct-other', NOW).accountGroups).toEqual([NOW - MINUTE])
+    expect(storedKeys()).toEqual([sentLedgerStorageKey('acct-other'), sentLedgerStorageKey(ACCOUNT)].sort())
+    // A second group on the same account is its own C8 bucket but shares C9.
+    expect(groupAuto.groupSentScopes(ACCOUNT, 'other@chatroom', NOW))
+      .toEqual({ groupSentAt: [], accountGroupSentAt: [NOW - MINUTE] })
+  })
+
+  it('writes nothing for a blank account or blank group id', () => {
+    resetGroupState()
+    expect(() => groupAuto.recordGroupSend({ accountId: '', groupId: GROUP }, NOW)).not.toThrow()
+    expect(() => groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: '' }, NOW)).not.toThrow()
+    expect(sendCalls()).toEqual([])
+    expect(storedKeys()).toEqual([])
+    // The module's own guard is not the only backstop: `recordSend` is fail-closed too.
+    const empty = loadSentLedger(ACCOUNT, NOW)
+    expect(empty).toEqual({
+      version: SENT_LEDGER_VERSION,
+      threads: {},
+      customers: {},
+      groups: {},
       accountGroups: [],
-      dedup: {},
-    }))
-    const capped = groupAuto.loadGroupLedger(ACCOUNT, NOW)
-    expect(capped.groups[GROUP]).toHaveLength(500)
-    expect(capped.groups[GROUP]).toContain(NOW - 1000)
-    expect(capped.groups[GROUP]).not.toContain(overfull[overfull.length - 1])
-    const manyGroups: Record<string, number[]> = {}
-    for (let index = 0; index < 11; index += 1)
-      manyGroups[`group-${index}@chatroom`] = Array.from({ length: 500 }, (_, stamp) => NOW - stamp * 1000)
-    window.localStorage.setItem(groupAuto.groupLedgerStorageKey(ACCOUNT), JSON.stringify({
-      version: groupAuto.GROUP_LEDGER_VERSION,
-      groups: manyGroups,
-      accountGroups: [],
-      dedup: {},
-    }))
-    const fitted = groupAuto.loadGroupLedger(ACCOUNT, NOW)
-    const total = Object.values(fitted.groups).reduce((sum, list) => sum + list.length, 0)
-    expect(total).toBeLessThanOrEqual(5000)
-    expect(Object.values(fitted.groups).flat()).toContain(NOW - 1000)
+      account: [],
+      friendAccepts: [],
+    })
   })
 
-  it('writes nothing for a blank account, group id or question', () => {
-    groupAuto.recordGroupSend({ accountId: '', groupId: GROUP }, NOW)
-    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: '' }, NOW)
-    groupAuto.recordGroupQuestion({ accountId: '', groupId: GROUP, text: 'question' }, NOW)
-    groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: '', text: 'question' }, NOW)
-    groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: GROUP, text: '   ' }, NOW)
-    expect(Object.keys(window.localStorage)).toEqual([])
-    expect(groupAuto.loadGroupLedger(ACCOUNT, NOW)).toEqual(emptyLedger())
-  })
+  it('returns copied scopes, isolates other groups and clears only its own runtime', () => {
+    resetGroupState()
+    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW }, NOW)
+    // A keyword hold and a question watermark live in the runtime document.
+    holdGroup()
+    groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: GROUP, text: 'how do I refund?', at: NOW }, NOW)
 
-  it('reads damaged stored bytes as an empty ledger without throwing', () => {
-    const key = groupAuto.groupLedgerStorageKey(ACCOUNT)
-    window.localStorage.setItem(key, '{not json')
-    expect(() => groupAuto.loadGroupLedger(ACCOUNT, NOW)).not.toThrow()
-    expect(groupAuto.loadGroupLedger(ACCOUNT, NOW)).toEqual(emptyLedger())
-    window.localStorage.setItem(key, JSON.stringify({ version: 99, groups: { [GROUP]: [NOW] }, accountGroups: [NOW], dedup: {} }))
-    expect(groupAuto.loadGroupLedger(ACCOUNT, NOW)).toEqual(emptyLedger())
-    window.localStorage.setItem(key, JSON.stringify({
-      version: groupAuto.GROUP_LEDGER_VERSION,
-      groups: 'nope',
-      threads: { [GROUP]: [NOW] },
-      customers: { wxid_visitor: [NOW] },
-      accountGroups: [NOW, 'x', null, Number.POSITIVE_INFINITY],
-      dedup: { [GROUP]: { text: '', at: NOW }, other: { text: 'kept' } },
-    }))
-    expect(groupAuto.loadGroupLedger(ACCOUNT, NOW)).toEqual({ groups: {}, accountGroups: [NOW], dedup: {} })
-    expect(() => groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP }, NOW)).not.toThrow()
-  })
-
-  it('returns copied scopes, isolates other groups and clears on request', () => {
-    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP }, NOW)
-    const missing = groupAuto.groupSentScopes(ACCOUNT, 'other@chatroom', NOW)
-    expect(missing.groupSentAt).toEqual([])
-    expect(missing.accountGroupSentAt).toEqual([NOW])
     const scopes = groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)
     expect(scopes).toEqual({ groupSentAt: [NOW], accountGroupSentAt: [NOW] })
+    // Both feeds are copies: mutating them cannot reach the ledger of record.
     scopes.groupSentAt.push(0)
     scopes.accountGroupSentAt.push(0)
-    expect(groupAuto.loadGroupLedger(ACCOUNT, NOW).accountGroups).toHaveLength(1)
+    expect(loadSentLedger(ACCOUNT, NOW).accountGroups).toEqual([NOW])
+    expect(groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)).toEqual({ groupSentAt: [NOW], accountGroupSentAt: [NOW] })
+
+    // The new C13 semantics: clearing the group module forgets its own runtime state
+    // only. The account-wide shared ledger, which also holds the direct pipeline's
+    // thread and customer buckets, is not the group side's to erase.
     groupAuto.clearGroupLedger(ACCOUNT)
-    expect(window.localStorage.getItem(groupAuto.groupLedgerStorageKey(ACCOUNT))).toBeNull()
-    expect(groupAuto.loadGroupLedger(ACCOUNT, NOW)).toEqual(emptyLedger())
+    expect(window.localStorage.getItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))).toBeNull()
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, GROUP)).toBe(false)
+    expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).not.toBeNull()
+    expect(loadSentLedger(ACCOUNT, NOW).groups[GROUP]).toEqual([NOW])
+    expect(groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)).toEqual({ groupSentAt: [NOW], accountGroupSentAt: [NOW] })
     expect(() => groupAuto.clearGroupLedger('')).not.toThrow()
   })
 
-  it('records the question watermark without touching a stamp bucket', () => {
+  it('records the question watermark in the runtime key, never in a send bucket', () => {
+    resetGroupState()
     groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW - MINUTE }, NOW)
-    const before = groupAuto.loadGroupLedger(ACCOUNT, NOW)
+    const before = loadSentLedger(ACCOUNT, NOW)
+    const anchorBefore = window.localStorage.getItem(humanAtStorageKey(ACCOUNT))
+    const callsBefore = sendCalls().length
+
     groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: GROUP, text: '  How   DO I\n refund? ', at: NOW }, NOW)
-    const after = groupAuto.loadGroupLedger(ACCOUNT, NOW)
-    expect(after.groups).toEqual(before.groups)
-    expect(after.accountGroups).toEqual(before.accountGroups)
-    expect(after.dedup[GROUP]).toEqual({ text: 'how do i refund?', at: NOW })
+
+    // One document changed: the group runtime key, and the watermark is in it.
+    expect(JSON.parse(window.localStorage.getItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))!).dedup)
+      .toEqual({ [GROUP]: { text: 'how do i refund?', at: NOW } })
+    const after = loadSentLedger(ACCOUNT, NOW)
+    expect(after).toEqual(before)
+    expect(sendCalls()).toHaveLength(callsBefore)
+    expect(window.localStorage.getItem(humanAtStorageKey(ACCOUNT))).toBe(anchorBefore)
+    // The same watermark is what the pure gate reads back through `scopes`.
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT).dedup[GROUP]).toEqual({ text: 'how do i refund?', at: NOW })
     expect(groupAuto.normalizeQuestionText('  A\t B \n C ')).toBe('a b c')
     expect(groupAuto.normalizeQuestionText(null)).toBe('')
+  })
+
+  /**
+   * The watermark trim is the group module's own rule now — the shared ledger never
+   * held a question watermark, so this cannot be delegated to
+   * `support-sent-ledger.test.ts`. Only the clock-driven paths trim, which is where
+   * the gate reads watermarks from; the display read keeps every parseable entry and
+   * relies on the count cap instead.
+   */
+  it('drops an expired question watermark while recording the next question', () => {
+    resetGroupState()
+    const stale = NOW - 25 * 60 * MINUTE
+    const fresh = NOW - MINUTE
+    window.localStorage.setItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT), JSON.stringify({
+      version: groupAuto.GROUP_RUNTIME_VERSION,
+      holds: { [GROUP]: 'keyword' },
+      keywords: { [GROUP]: '退款' },
+      dedup: {
+        'stale@chatroom': { text: 'an old question', at: stale },
+        'fresh@chatroom': { text: 'a recent question', at: fresh },
+      },
+    }))
+    // The clock-free display read keeps both and still reports the hold.
+    const displayed = groupAuto.loadGroupAutoRuntime(ACCOUNT)
+    expect(Object.keys(displayed.dedup).sort()).toEqual(['fresh@chatroom', 'stale@chatroom'])
+    expect(displayed.holds[GROUP]).toBe('keyword')
+
+    groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: GROUP, text: 'new question', at: NOW }, NOW)
+
+    // The rewritten document keeps only in-window watermarks, plus the new one.
+    const stored = JSON.parse(window.localStorage.getItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))!) as {
+      dedup: Record<string, GroupDedupEntry>
+      holds: Record<string, string>
+      keywords: Record<string, string>
+    }
+    expect(Object.keys(stored.dedup).sort()).toEqual([GROUP, 'fresh@chatroom'])
+    expect(stored.dedup[GROUP]).toEqual({ text: 'new question', at: NOW })
+    // Trimming watermarks leaves the hold alone: one document, three independent fields.
+    expect(stored.holds).toEqual({ [GROUP]: 'keyword' })
+    expect(stored.keywords).toEqual({ [GROUP]: '退款' })
+  })
+
+  it('writes nothing for a blank question scope and reads damaged runtime bytes as empty', () => {
+    resetGroupState()
+    expect(() => groupAuto.recordGroupQuestion({ accountId: '', groupId: GROUP, text: 'question' }, NOW)).not.toThrow()
+    expect(() => groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: '', text: 'question' }, NOW)).not.toThrow()
+    expect(() => groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: GROUP, text: '   ' }, NOW)).not.toThrow()
+    expect(storedKeys()).toEqual([])
+
+    // Damaged runtime bytes still read empty, and the send feed is unaffected.
+    window.localStorage.setItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT), '{not json')
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW }, NOW)
+    expect(groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)).toEqual({ groupSentAt: [NOW], accountGroupSentAt: [NOW] })
+  })
+
+  it('reads empty and never throws when storage is blocked', () => {
+    resetGroupState()
+    groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW }, NOW)
+    const getProbe = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Storage access blocked', 'SecurityError')
+    })
+    const setProbe = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage quota exceeded', 'QuotaExceededError')
+    })
+    try {
+      expect(groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)).toEqual({ groupSentAt: [], accountGroupSentAt: [] })
+      expect(() => groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW + 1 }, NOW)).not.toThrow()
+      expect(() => groupAuto.recordGroupQuestion({ accountId: ACCOUNT, groupId: GROUP, text: 'question', at: NOW }, NOW)).not.toThrow()
+      expect(() => groupAuto.clearGroupLedger(ACCOUNT)).not.toThrow()
+      expect(groupAuto.loadGroupAutoRuntime(ACCOUNT).dedup).toEqual({})
+    }
+    finally {
+      getProbe.mockRestore()
+      setProbe.mockRestore()
+    }
+    // The unreadable read lost nothing that was already stored.
+    expect(loadSentLedger(ACCOUNT, NOW).groups[GROUP]).toEqual([NOW])
   })
 })
 

@@ -817,7 +817,7 @@ describe('SupportRulesDrawer', () => {
         mentions: { state: 'known', userIds: [], self: true, all: false },
       },
       now,
-      ledger: { groups: {}, accountGroups: [], dedup: {} },
+      scopes: { groupSentAt: [], accountGroupSentAt: [], dedup: {} },
     }
     expect(decideGroupArrival(arrival)).toEqual({ allow: false, reason: 'human_pause' })
 
@@ -885,7 +885,7 @@ describe('SupportRulesDrawer', () => {
         mentions: { state: 'known', userIds: [], self: true, all: false },
       },
       now,
-      ledger: { groups: {}, accountGroups: [], dedup: {} },
+      scopes: { groupSentAt: [], accountGroupSentAt: [], dedup: {} },
     }
   }
 
