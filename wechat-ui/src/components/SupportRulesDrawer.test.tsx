@@ -15,6 +15,8 @@ import type { SupportGroupRule } from '../support-rules'
 import { lastHumanAt, recordHumanMessage } from '../support-human-at'
 import { loadSupportLead } from '../support-leads'
 import { appendActionRecord, loadAutoRecords } from '../support-records'
+import { decideGroupArrival } from '../support-group-auto'
+import type { GroupArrivalInput } from '../support-group-auto'
 import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
 import SupportRulesDrawer from './SupportRulesDrawer'
 
@@ -764,6 +766,63 @@ describe('SupportRulesDrawer', () => {
     await mount()
 
     expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+  })
+
+  /**
+   * The manual C7 release seen end to end from the decision side: one group
+   * arrival is held by the human anchor before the row's restore control is
+   * clicked, and the same arrival is eligible after it, with no rule change and
+   * the engine never started.
+   */
+  it('resumes group decisions once the manual C7 restore is clicked', async () => {
+    const stored = seedGroups([groupRow('group-a', '产品咨询群', 'mentions_self')])
+    saveSupportRules(ACCOUNT, {
+      ...stored,
+      masterEnabled: true,
+      rules: { ...stored.rules, C1: true, C7: { enabled: true, pause: 'manual' } },
+    })
+    const doc = loadSupportRules(ACCOUNT)
+    expect(doc.masterEnabled).toBe(true)
+    expect(doc.rules.C1).toBe(true)
+    expect(doc.rules.C7).toEqual({ enabled: true, pause: 'manual' })
+
+    // A person spoke in the group, so the manual pause holds it until resumed.
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+
+    const now = Date.now()
+    const arrival: GroupArrivalInput = {
+      doc,
+      accountId: ACCOUNT,
+      groupId: 'group-a',
+      message: {
+        id: 'msg-group-1',
+        accountId: ACCOUNT,
+        threadId: 'group-a',
+        serverId: 'srv-group-1',
+        senderId: 'wxid_visitor',
+        type: 1,
+        direction: 'incoming',
+        body: '这个功能怎么开通？',
+        createdAt: new Date(now).toISOString(),
+        version: 'v1',
+        mentions: { state: 'known', userIds: [], self: true, all: false },
+      },
+      now,
+      ledger: { groups: {}, accountGroups: [], dedup: {} },
+    }
+    expect(decideGroupArrival(arrival)).toEqual({ allow: false, reason: 'human_pause' })
+
+    await mount()
+    const restore = document.querySelector<HTMLElement>('[data-group-restore="group-a"]')
+    expect(restore?.textContent).toBe('恢复自动回复')
+    const before = window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))
+
+    await act(async () => restore?.click())
+
+    expect(lastHumanAt(ACCOUNT, 'group-a')).toBeNull()
+    expect(decideGroupArrival(arrival)).toEqual({ allow: true, reason: 'eligible' })
+    // The release is pause state only: the saved document is byte-identical.
+    expect(window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))).toBe(before)
   })
 
   it('announces the save in the footer status region', async () => {
