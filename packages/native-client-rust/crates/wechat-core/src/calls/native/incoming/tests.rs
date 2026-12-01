@@ -759,9 +759,13 @@ async fn incoming_call_can_answer_then_exit_without_media() {
         .iter()
         .filter(|action| action.outcome == "not_submitted")
         .collect::<Vec<_>>();
-    assert_eq!(unsent.len(), 1);
-    assert_eq!(unsent[0].route, 9262);
-    assert!(unsent[0].encrypted_request.is_some() && unsent[0].encrypted_reply.is_none());
+    // A teardown can fence more than one sequential read-only poll attempt.
+    // Each keeps its own spent action, and none may carry a reply.
+    assert!(!unsent.is_empty());
+    for action in &unsent {
+        assert_eq!(action.route, 9262);
+        assert!(action.encrypted_request.is_some() && action.encrypted_reply.is_none());
+    }
 }
 
 #[tokio::test]

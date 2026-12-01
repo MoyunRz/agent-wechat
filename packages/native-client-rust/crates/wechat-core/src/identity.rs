@@ -181,6 +181,19 @@ impl Core {
         }
     }
     pub(super) fn check_state_profile(&self, account: &str, state: &AccountState) -> Result<()> {
+        self.check_state_profile_with(account, state, false)
+    }
+    /// `allow_rotation` is set only by a fresh server-login install. The server
+    /// may rotate an account's database password between sessions, which leaves
+    /// the cached keys opening every database while the new password no longer
+    /// derives them. Every other caller requires the password to derive the
+    /// existing databases.
+    pub(super) fn check_state_profile_with(
+        &self,
+        account: &str,
+        state: &AccountState,
+        allow_rotation: bool,
+    ) -> Result<()> {
         let Some(binding) = self.identity_binding(account)? else {
             if self.populated_profile(account)? {
                 bail!("profile_identity_unavailable");
@@ -254,35 +267,29 @@ impl Core {
                 stamp.update(header);
             }
             let stamp = format!("{:x}", stamp.finalize());
-            if self
-                .password_proofs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("identity proof unavailable"))?
-                .get(account)
-                != Some(&stamp)
-            {
-                // The keys file stores each database's derived page key, so the
-                // profile opens with the stored keys alone. A fresh login
-                // carries the server's current AuthSect field 9 password, which
-                // need not match the password these databases were first
-                // encrypted with; when the stored keys cover every database
-                // with matching salts, admit by coverage instead of by
-                // re-deriving from the incoming password.
-                let storage = location.root().join("db_storage");
-                let mut covered = true;
-                for relative in &actual {
-                    let Some(entry) = keys.databases.get(relative) else {
-                        covered = false;
-                        break;
-                    };
-                    let mut salt = [0; 16];
-                    std::fs::File::open(storage.join(relative))?.read_exact(&mut salt)?;
-                    if salt != entry.salt {
-                        covered = false;
-                        break;
+            if self.password_proof(account)?.as_deref() != Some(stamp.as_str()) {
+                // Only a fresh login install may admit a password that no
+                // longer derives the keys, and only while the stored keys still
+                // cover every database at its current salt generation.
+                let mut admitted = false;
+                if allow_rotation {
+                    admitted = true;
+                    let storage = location.root().join("db_storage");
+                    for relative in &actual {
+                        let Some(entry) = keys.databases.get(relative) else {
+                            admitted = false;
+                            break;
+                        };
+                        let mut salt = [0; 16];
+                        let opened = std::fs::File::open(storage.join(relative))
+                            .and_then(|mut file| file.read_exact(&mut salt));
+                        if opened.is_err() || salt != entry.salt {
+                            admitted = false;
+                            break;
+                        }
                     }
                 }
-                if !covered {
+                if !admitted {
                     wechat_profile::verify_profile_password(
                         &location,
                         &keys,
@@ -290,13 +297,47 @@ impl Core {
                     )
                     .map_err(password_admission_error)?;
                 }
-                self.password_proofs
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("identity proof unavailable"))?
-                    .insert(account.into(), stamp);
+                self.remember_password_proof(account, &stamp)?;
             }
         }
         Ok(())
+    }
+    /// The in-memory proof is backed by a sealed durable record so a rotated
+    /// password admitted by a fresh login stays valid across restarts.
+    fn password_proof(&self, account: &str) -> Result<Option<String>> {
+        if let Some(proof) = self
+            .password_proofs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("identity proof unavailable"))?
+            .get(account)
+            .cloned()
+        {
+            return Ok(Some(proof));
+        }
+        let Some(sealed) = self.store.runtime(account, "password-proof")? else {
+            return Ok(None);
+        };
+        let Ok(plain) = self.vault.open_record(account, "password-proof", &sealed) else {
+            return Ok(None);
+        };
+        let Ok(proof) = serde_json::from_slice::<String>(&plain) else {
+            return Ok(None);
+        };
+        self.password_proofs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("identity proof unavailable"))?
+            .insert(account.into(), proof.clone());
+        Ok(Some(proof))
+    }
+    fn remember_password_proof(&self, account: &str, stamp: &str) -> Result<()> {
+        self.password_proofs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("identity proof unavailable"))?
+            .insert(account.into(), stamp.into());
+        let sealed = self
+            .vault
+            .seal(account, "password-proof", &serde_json::to_vec(stamp)?)?;
+        self.store.put_runtime(account, "password-proof", &sealed)
     }
 }
 

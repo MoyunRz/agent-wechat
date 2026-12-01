@@ -317,6 +317,19 @@ mod tests {
         for index in 0..6u32 {
             cache.put("one", &format!("content|{index}"), &[index as u8; 40]);
         }
+        // Give the entries distinct write times: a fast run can land several
+        // writes in the same filesystem timestamp tick, which makes "newest"
+        // depend on scheduling instead of write order.
+        let now = SystemTime::now();
+        for (index, seconds) in [(2u32, 400u64), (3, 300), (4, 200), (5, 100)] {
+            let entry = cache.entry_path("one", &format!("content|{index}"));
+            std::fs::File::options()
+                .write(true)
+                .open(entry)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(seconds))
+                .unwrap();
+        }
         // Read the oldest two entries: their files become the newest by time.
         assert!(cache.get("one", "content|0").is_some());
         assert!(cache.get("one", "content|1").is_some());

@@ -776,7 +776,7 @@ impl Core {
     ) -> Result<()> {
         self.upstream.validate_state(state)?;
         self.prepare_official_profile_keys(account, state)?;
-        self.check_state_profile(account, state)?;
+        self.check_state_profile_with(account, state, true)?;
         if let Ok(prior) = self.state_unfenced(account) {
             if prior.uin != state.uin || prior.own_username != state.own_username {
                 bail!("account_identity_mismatch");
@@ -5551,6 +5551,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             core.state_unfenced("one").unwrap().database_password,
+            vec![8; 32]
+        );
+        // The admission proof is durable: a fresh core reads the rotated state
+        // back without re-deriving it from the new password.
+        drop(core);
+        let reopened = Core::new(store, None).unwrap();
+        assert_eq!(
+            reopened.account_state("one").unwrap().database_password,
             vec![8; 32]
         );
     }

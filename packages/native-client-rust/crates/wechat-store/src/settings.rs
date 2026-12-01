@@ -415,7 +415,11 @@ mod tests {
             .db
             .lock()
             .unwrap()
-            .execute_batch("DROP TABLE openclaw_configs; PRAGMA user_version=4;")
+            .execute_batch(
+                "DROP TABLE openclaw_configs; \
+                 ALTER TABLE account_settings DROP COLUMN proactive_cache; \
+                 PRAGMA user_version=4;",
+            )
             .unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
