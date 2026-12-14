@@ -168,6 +168,12 @@
   "同人去重": "Same-asker dedup",
   "同一提问者在窗口内重复提问只回复一次。": "Repeated questions from one asker inside the window get a single reply.",
   "群里人工发言后，自动回复暂停所选时长。": "After a human speaks in the group, replies pause for the chosen time.",
+  "群里有人发言后，自动回复暂停所选时长；选「直到手动恢复」则在该行点「恢复自动回复」前一直不发。": "After someone replies in the group, automatic replies pause for the selected duration; with “Until manually resumed”, they stay off until “Restore automatic replies” is clicked in that row.",
+  "恢复自动回复": "Restore automatic replies",
+  "立即解除该群的人工发言暂停，并恢复自动回复。": "Immediately clear this group's human-message pause and restore automatic replies.",
+  "立即解除该群的转人工关键词暂停，并恢复自动回复。": "Immediately clear this group's transfer-to-human keyword hold and restore automatic replies.",
+  "已转人工 · 待手动恢复": "With a human · awaiting manual resume",
+  "已转人工 · 按时长暂停": "With a human · paused for the selected time",
   "单群最近 60 分钟上限": "Per-group limit (last 60 minutes)",
   "单个群在最近 60 分钟内最多自动回复的条数。": "The most automatic replies in one group in the last 60 minutes.",
   "账号跨群最近 60 分钟上限": "Account-wide group limit (last 60 minutes)",
@@ -362,5 +368,7 @@
   "每群可单独设置 @ 响应范围：跟随账号默认、仅 @我，或 @我或 @所有人。客服群从下面的只读清单里添加，这里不会建群、不会加人，也不会发消息。": "Each group can set its own @ response scope: follow the account default, @ me only, or @ me or @ everyone. Support groups are added from the read-only list below; this area never creates a group, adds members or sends messages.",
   "已退群 isInGroup=false：这个群不再自动回复，可以先重新读取群资料确认。": "Left the group (isInGroup=false): this group no longer auto-replies. Reading the profile again can confirm it.",
   "群已删除（墓碑）：这个群不再自动回复，删除该行需要二次确认。": "Group deleted (tombstone): this group no longer auto-replies. Removing the row needs a confirmation.",
-  "历史存值保留了 @我或 @所有人，但群资料 canMentionAll=false，这里不会改写你的配置，实际只响应 @我。": "The stored value keeps @ me or @ everyone, but the profile says canMentionAll=false. Your setting is not rewritten; in practice only @ me is answered."
+  "历史存值保留了 @我或 @所有人，但群资料 canMentionAll=false，这里不会改写你的配置，实际只响应 @我。": "The stored value keeps @ me or @ everyone, but the profile says canMentionAll=false. Your setting is not rewritten; in practice only @ me is answered.",
+  "未能开启好友验证通道，自动通过保持关闭。": "Could not open the friend-request gate; auto-accept stays off.",
+  "默认关闭；开启需要先确认风险、接受当前来源范围，并先打开好友验证通道。": "Off by default; turning it on asks you to accept the risk, accept the current source scope, and open the friend-request gate first."
 }

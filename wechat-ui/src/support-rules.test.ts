@@ -361,7 +361,9 @@ describe('load and save', () => {
     expect(rules.C3).toBe(d.C3)
     expect(rules.C4).toBe(d.C4)
     expect(rules.C6).toEqual(d.C6)
-    expect(rules.C7).toEqual({ enabled: true, pause: 5 })
+    // C12.2-1: 'manual' is now in-domain for the PRD C7 group pause, so it must
+    // survive the round-trip; out-of-enum values still collapse (A12/B6/C6 above).
+    expect(rules.C7).toEqual({ enabled: true, pause: 'manual' })
     expect(rules.D9).toEqual(d.D9)
     expect(rules.D10).toBe(true)
   })

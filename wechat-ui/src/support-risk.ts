@@ -62,6 +62,17 @@ export function countWithinWindow(timestamps: readonly number[], now: number, wi
 }
 
 /**
+ * C8/C9 as the group frequency ceilings, fail-closed: a missing, negative or
+ * non-finite ceiling tightens to 0 ("nothing left"), never to unlimited. This is
+ * the one authoritative derivation for the group path; it lives here (not in the
+ * direct pipeline) so the group module can reach it without importing support-auto.
+ */
+export function groupFrequencyLimits(doc: { rules: { C8: number, C9: number } }): SupportFrequencyLimits {
+  const ceiling = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0)
+  return { perThreadHour: null, perCustomerDay: null, perGroupHour: ceiling(doc.rules.C8), accountGroupHour: ceiling(doc.rules.C9) }
+}
+
+/**
  * Checks the four frequency layers in order — thread (1 h), customer (24 h),
  * group (1 h), account across groups (1 h) — and stops at the first one that is
  * used up. A reached limit blocks: `count >= limit` means the next send would

@@ -1,5 +1,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { wechatApi } from '../api'
 import type { AccountSummary, GroupDetail } from '../types'
@@ -12,8 +15,17 @@ import {
   supportRulesStorageKey,
 } from '../support-rules'
 import type { SupportGroupRule } from '../support-rules'
+import { lastHumanAt, recordHumanMessage } from '../support-human-at'
 import { loadSupportLead } from '../support-leads'
 import { appendActionRecord, loadAutoRecords } from '../support-records'
+import {
+  clearGroupHumanHold,
+  decideGroupArrival,
+  groupHumanHoldKeyword,
+  groupPauseState,
+  isGroupHumanHoldActive,
+} from '../support-group-auto'
+import type { GroupArrivalInput } from '../support-group-auto'
 import { holdAnimationFrames, type AnimationFrames } from '../test/animation-frames'
 import SupportRulesDrawer from './SupportRulesDrawer'
 
@@ -155,6 +167,11 @@ function groupRangeSelect(name: string): HTMLSelectElement | undefined {
   return labeledSelect(`${name} 本群响应范围`, row('C2'))
 }
 
+/** The PRD C7 pause selector, scoped to its own rule row (A12 shares the label). */
+function groupPauseSelect(): HTMLSelectElement | undefined {
+  return labeledSelect('人工发言后暂停', row('C7'))
+}
+
 function groupNode(groupId: string): HTMLElement | undefined {
   return document.querySelector<HTMLElement>(`[data-group-row="${groupId}"]`) ?? undefined
 }
@@ -193,6 +210,9 @@ describe('SupportRulesDrawer', () => {
     onClose = vi.fn()
     onOpenRecords = vi.fn()
     onOpenAiSettings = vi.fn()
+    // B1 is a composite action that opens the daemon gate before setting the
+    // rule; the existing B1 cases exercise the success path.
+    vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -469,6 +489,86 @@ describe('SupportRulesDrawer', () => {
     expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
   })
 
+  it('opens the friend-request gate before turning on B1', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B2: true },
+    })
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
+    await mount()
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    await act(async () => {})
+
+    expect(gate).toHaveBeenCalledOnce()
+    expect(gate).toHaveBeenCalledWith(ACCOUNT, true)
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
+    expect(labeledInput('全部来源（来源识别待接口）', row('B2'))?.checked).toBe(true)
+  })
+
+  it('keeps B1 off and the stored document byte-identical when the gate fails', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B2: true },
+    })
+    vi.spyOn(wechatApi, 'setContactRequestGate').mockRejectedValue(new Error('403'))
+    await mount()
+    const before = window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    await act(async () => {})
+
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(false)
+    expect(row('B1').textContent).toContain('未能开启好友验证通道')
+    expect(window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))).toBe(before)
+  })
+
+  it('turns B1 off without calling the friend-request gate', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B1: true, B2: true },
+    })
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate')
+    await mount()
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+
+    expect(gate).not.toHaveBeenCalled()
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(false)
+  })
+
+  it('opens the gate before the rules document is written on save', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B2: true },
+    })
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    await mount()
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    await act(async () => {})
+    await act(async () => buttonByText('保存')?.click())
+
+    const key = supportRulesStorageKey(ACCOUNT)
+    const ruleWriteOrders = setItem.mock.calls
+      .map((call, index) => ({ key: call[0], order: setItem.mock.invocationCallOrder[index] }))
+      .filter(entry => entry.key === key)
+      .map(entry => entry.order)
+    expect(ruleWriteOrders).toHaveLength(1)
+    expect(gate.mock.invocationCallOrder[0]).toBeLessThan(ruleWriteOrders[0])
+    expect(loadSupportRules(ACCOUNT).rules.B1).toBe(true)
+  })
+
   it('reverts C3 to only-mention-me when its broader scope is cancelled', async () => {
     await mount()
     const scope = labeledSelect('响应范围', row('C3'))
@@ -654,6 +754,356 @@ describe('SupportRulesDrawer', () => {
     })
     await act(async () => buttonByText('保存')?.click())
     expect(loadSupportRules(ACCOUNT).acknowledged[mentionAllAckKey('group-a')]).toBeUndefined()
+  })
+
+  it('stores the PRD C7 manual pause as manual across a save and a remount', async () => {
+    await mount()
+    const pause = groupPauseSelect()
+    expect(pause).toBeTruthy()
+    expect(Array.from(pause?.querySelectorAll('option') ?? []).map(option => option.value))
+      .toEqual(['5', '15', '30', 'manual'])
+    expect(Array.from(pause?.querySelectorAll('option') ?? []).map(option => option.textContent))
+      .toContain('直到手动恢复')
+    expect(pause?.value).toBe('5')
+
+    await act(async () => {
+      if (pause)
+        setSelect(pause, 'manual')
+    })
+    await act(async () => buttonByText('保存')?.click())
+
+    // The old inline `Number(value)` turned this choice into NaN, which the
+    // store then downgraded to a numeric pause.
+    const saved = loadSupportRules(ACCOUNT).rules.C7
+    expect(saved.pause).toBe('manual')
+    expect(Number.isNaN(saved.pause)).toBe(false)
+
+    await act(async () => root?.unmount())
+    root = null
+    await mount()
+    expect(groupPauseSelect()?.value).toBe('manual')
+  })
+
+  it('returns the PRD C7 pause from manual to a number of minutes', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    storeRawRules({
+      ...current,
+      rules: { ...current.rules, C7: { enabled: true, pause: 'manual' } },
+    })
+    await mount()
+    expect(groupPauseSelect()?.value).toBe('manual')
+
+    await act(async () => {
+      const pause = groupPauseSelect()
+      if (pause)
+        setSelect(pause, '5')
+    })
+    await act(async () => buttonByText('保存')?.click())
+
+    const saved = loadSupportRules(ACCOUNT).rules.C7
+    expect(saved.pause).toBe(5)
+    expect(typeof saved.pause).toBe('number')
+
+    await act(async () => root?.unmount())
+    root = null
+    await mount()
+    expect(groupPauseSelect()?.value).toBe('5')
+  })
+
+  it('disables the PRD C7 pause selector when the rule is off', async () => {
+    await mount()
+    expect(groupPauseSelect()?.disabled).toBe(false)
+    await act(async () => labeledInput('启用', row('C7'))?.click())
+    expect(row('C7').querySelector<HTMLInputElement>('[aria-label="启用"]')?.checked).toBe(false)
+    expect(groupPauseSelect()?.disabled).toBe(true)
+  })
+
+  /** Seed one selected C2 group whose stored C7 is enabled with a chosen pause. */
+  function seedManualPauseGroup(groupId: string, pause: unknown): void {
+    const stored = seedGroups([groupRow(groupId, '售后服务群')])
+    storeRawRules({
+      ...stored,
+      rules: { ...stored.rules, C7: { enabled: true, pause } },
+    })
+  }
+
+  it('releases the manual C7 pause from the group row without touching the rules', async () => {
+    seedManualPauseGroup('group-a', 'manual')
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+    await mount()
+
+    const restore = document.querySelector<HTMLElement>('[data-group-restore="group-a"]')
+    expect(restore?.textContent).toBe('恢复自动回复')
+    expect(lastHumanAt(ACCOUNT, 'group-a')).not.toBeNull()
+    // The restore is live pause state, not a rule edit: nothing here is dirty.
+    expect(document.querySelector('[data-dirty="true"]')).toBeNull()
+    const before = window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))
+
+    await act(async () => restore?.click())
+
+    // The anchor is gone, so the row no longer offers a release.
+    expect(lastHumanAt(ACCOUNT, 'group-a')).toBeNull()
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+    // Clicking never rewrites or saves the rule document.
+    expect(window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))).toBe(before)
+    expect(loadSupportRules(ACCOUNT).rules.C7.pause).toBe('manual')
+    expect(document.querySelector('[data-dirty="true"]')).toBeNull()
+  })
+
+  it('offers no restore control for a timed C7 pause that is still holding', async () => {
+    seedManualPauseGroup('group-a', 5)
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+    // The group really is paused; only the manual choice is resumable by hand.
+    expect(lastHumanAt(ACCOUNT, 'group-a')).not.toBeNull()
+    await mount()
+
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+  })
+
+  /**
+   * The manual C7 release seen end to end from the decision side: one group
+   * arrival is held by the human anchor before the row's restore control is
+   * clicked, and the same arrival is eligible after it, with no rule change and
+   * the engine never started.
+   */
+  it('resumes group decisions once the manual C7 restore is clicked', async () => {
+    const stored = seedGroups([groupRow('group-a', '产品咨询群', 'mentions_self')])
+    saveSupportRules(ACCOUNT, {
+      ...stored,
+      masterEnabled: true,
+      rules: { ...stored.rules, C1: true, C7: { enabled: true, pause: 'manual' } },
+    })
+    const doc = loadSupportRules(ACCOUNT)
+    expect(doc.masterEnabled).toBe(true)
+    expect(doc.rules.C1).toBe(true)
+    expect(doc.rules.C7).toEqual({ enabled: true, pause: 'manual' })
+
+    // A person spoke in the group, so the manual pause holds it until resumed.
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+
+    const now = Date.now()
+    const arrival: GroupArrivalInput = {
+      doc,
+      accountId: ACCOUNT,
+      groupId: 'group-a',
+      message: {
+        id: 'msg-group-1',
+        accountId: ACCOUNT,
+        threadId: 'group-a',
+        serverId: 'srv-group-1',
+        senderId: 'wxid_visitor',
+        type: 1,
+        direction: 'incoming',
+        body: '这个功能怎么开通？',
+        createdAt: new Date(now).toISOString(),
+        version: 'v1',
+        mentions: { state: 'known', userIds: [], self: true, all: false },
+      },
+      now,
+      scopes: { groupSentAt: [], accountGroupSentAt: [], dedup: {} },
+    }
+    expect(decideGroupArrival(arrival)).toEqual({ allow: false, reason: 'human_pause' })
+
+    await mount()
+    const restore = document.querySelector<HTMLElement>('[data-group-restore="group-a"]')
+    expect(restore?.textContent).toBe('恢复自动回复')
+    const before = window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))
+
+    await act(async () => restore?.click())
+
+    expect(lastHumanAt(ACCOUNT, 'group-a')).toBeNull()
+    expect(decideGroupArrival(arrival)).toEqual({ allow: true, reason: 'eligible' })
+    // The release is pause state only: the saved document is byte-identical.
+    expect(window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))).toBe(before)
+  })
+
+  /**
+   * Every non-test TypeScript source under `dir`, as paths relative to it. The
+   * source-scanning sentinels read the shipped code rather than behaviour, so a
+   * missing or moved production caller fails here instead of in production.
+   */
+  function nonTestSourceFiles(dir: string, prefix = ''): string[] {
+    const found: string[] = []
+    for (const entry of readdirSync(resolve(dir, prefix), { withFileTypes: true })) {
+      const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+      if (entry.isDirectory())
+        found.push(...nonTestSourceFiles(dir, relative))
+      else if (/\.tsx?$/.test(entry.name) && !entry.name.includes('.test.'))
+        found.push(relative)
+    }
+    return found
+  }
+
+  /** Seed one selected C2 group with the A4 keyword list and one C7 row shape. */
+  function seedKeywordGroup(c7: { enabled: boolean, pause: unknown }): ReturnType<typeof loadSupportRules> {
+    const stored = seedGroups([groupRow('group-a', '产品咨询群', 'mentions_self')])
+    const saved = saveSupportRules(ACCOUNT, {
+      ...stored,
+      masterEnabled: true,
+      rules: { ...stored.rules, C1: true, A4: ['退款'] },
+    })
+    // The C7 row goes in verbatim, so an illegal pause value reaches the reader
+    // as stored bytes instead of being normalized away before the mount.
+    storeRawRules({ ...saved, rules: { ...saved.rules, C7: c7 } })
+    return loadSupportRules(ACCOUNT)
+  }
+
+  /** One incoming group message, the shape the manual restore case builds. */
+  function groupArrival(doc: ReturnType<typeof loadSupportRules>, body: string, now: number): GroupArrivalInput {
+    return {
+      doc,
+      accountId: ACCOUNT,
+      groupId: 'group-a',
+      message: {
+        id: `msg-${body}`,
+        accountId: ACCOUNT,
+        threadId: 'group-a',
+        serverId: `srv-${body}`,
+        senderId: 'wxid_visitor',
+        type: 1,
+        direction: 'incoming',
+        body,
+        createdAt: new Date(now).toISOString(),
+        version: 'v1',
+        mentions: { state: 'known', userIds: [], self: true, all: false },
+      },
+      now,
+      scopes: { groupSentAt: [], accountGroupSentAt: [], dedup: {} },
+    }
+  }
+
+  /** Cause the PRD A4 keyword hold through the gate, its only production path. */
+  function armKeywordHold(doc: ReturnType<typeof loadSupportRules>, now: number): GroupArrivalInput {
+    const arrival = groupArrival(doc, '我要退款', now)
+    expect(decideGroupArrival(arrival)).toEqual({ allow: false, reason: 'human_hold' })
+    expect(isGroupHumanHoldActive(ACCOUNT, 'group-a')).toBe(true)
+    return arrival
+  }
+
+  // ---- W4 R2d3: the keyword hold gets its release in the C2 row --------------
+
+  it('offers the row restore for an A4 keyword hold and releases it without a rule change', async () => {
+    // C7 disabled on purpose: a keyword hold is not gated by the pause rule.
+    const doc = seedKeywordGroup({ enabled: false, pause: 5 })
+    const arrival = armKeywordHold(doc, Date.now())
+
+    await mount()
+    const restore = document.querySelector<HTMLElement>('[data-group-restore="group-a"]')
+    expect(restore?.textContent).toBe('恢复自动回复')
+    // The row also says why it is silent, in the hold wording.
+    expect(document.querySelector<HTMLElement>('[data-group-paused="group-a"]')?.textContent)
+      .toBe('已转人工 · 待手动恢复')
+    // Live pause state, not a rule edit: nothing here is dirty.
+    expect(document.querySelector('[data-dirty="true"]')).toBeNull()
+    const before = window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))
+
+    await act(async () => restore?.click())
+
+    // The row is live again: both controls retire, nothing is dirty, and no rule
+    // bytes were written by the click.
+    expect(isGroupHumanHoldActive(ACCOUNT, 'group-a')).toBe(false)
+    expect(groupHumanHoldKeyword(ACCOUNT, 'group-a')).toBeNull()
+    expect(groupPauseState({ accountId: ACCOUNT, groupId: 'group-a' })).toBe('live')
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+    expect(document.querySelector('[data-group-paused="group-a"]')).toBeNull()
+    expect(window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))).toBe(before)
+    expect(document.querySelector('[data-dirty="true"]')).toBeNull()
+
+    // Re-judging the arrival that caused the hold re-arms it: `decideGroupArrival`
+    // reads the keyword again (contract C12.2 / C7-c), so a release resumes
+    // automatic answers rather than waiving the keyword for one old message. The
+    // resume is therefore proven with the keyword-free form of a new question.
+    expect(decideGroupArrival(arrival)).toEqual({ allow: false, reason: 'human_hold' })
+    clearGroupHumanHold(ACCOUNT, 'group-a')
+    expect(decideGroupArrival(groupArrival(doc, '这个功能怎么开通？', Date.now())))
+      .toEqual({ allow: true, reason: 'eligible' })
+  })
+
+  it('releases a keyword hold and a manual anchor with one click', async () => {
+    const doc = seedKeywordGroup({ enabled: true, pause: 'manual' })
+    // A person spoke, then a customer asked for a refund: both authorities hold.
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+    armKeywordHold(doc, Date.now())
+    expect(lastHumanAt(ACCOUNT, 'group-a')).not.toBeNull()
+
+    await mount()
+    const restore = document.querySelector<HTMLElement>('[data-group-restore="group-a"]')
+    expect(restore).toBeTruthy()
+
+    await act(async () => restore?.click())
+
+    // One release path drops the hold and the anchor together, so the row is
+    // live at once instead of needing a second click.
+    expect(lastHumanAt(ACCOUNT, 'group-a')).toBeNull()
+    expect(isGroupHumanHoldActive(ACCOUNT, 'group-a')).toBe(false)
+    expect(groupPauseState({ accountId: ACCOUNT, groupId: 'group-a' })).toBe('live')
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+    expect(document.querySelector('[data-group-paused="group-a"]')).toBeNull()
+  })
+
+  it('explains a timed C7 pause in the row even though it offers no restore', async () => {
+    seedManualPauseGroup('group-a', 5)
+    recordHumanMessage({ accountId: ACCOUNT, threadId: 'group-a', at: Date.now() })
+    await mount()
+
+    // The timer resumes this group by itself, so no control is offered.
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+    expect(document.querySelector<HTMLElement>('[data-group-paused="group-a"]')?.textContent)
+      .toBe('已转人工 · 按时长暂停')
+  })
+
+  it('shows no pause line and no restore for a group that is answering', async () => {
+    seedGroups([groupRow('group-a', '产品咨询群')])
+    await mount()
+
+    expect(groupPauseState({ accountId: ACCOUNT, groupId: 'group-a' })).toBe('live')
+    expect(document.querySelector('[data-group-restore="group-a"]')).toBeNull()
+    expect(document.querySelector('[data-group-paused="group-a"]')).toBeNull()
+  })
+
+  it('offers the keyword hold restore for every C7 shape', async () => {
+    // The hold entry must never be narrowed or widened by C7. Both halves of the
+    // stored row vary here, including an illegal pause value.
+    for (const c7 of [
+      { enabled: false, pause: 5 },
+      { enabled: true, pause: 5 },
+      { enabled: true, pause: 'manual' },
+      { enabled: true, pause: 999 },
+    ]) {
+      const doc = seedKeywordGroup(c7)
+      armKeywordHold(doc, Date.now())
+      await mount()
+      expect({ c7, restore: document.querySelector('[data-group-restore="group-a"]')?.textContent })
+        .toEqual({ c7, restore: '恢复自动回复' })
+      expect(document.querySelector<HTMLElement>('[data-group-paused="group-a"]')?.textContent)
+        .toBe('已转人工 · 待手动恢复')
+      await act(async () => root?.unmount())
+      root = null
+      // Leave no runtime state for the next combination.
+      clearGroupHumanHold(ACCOUNT, 'group-a')
+      expect(isGroupHumanHoldActive(ACCOUNT, 'group-a')).toBe(false)
+    }
+  })
+
+  it('keeps a production caller for the keyword hold release', () => {
+    // The defect shape this phase had to avoid: a row that offers a release for
+    // a state it cannot clear. Pin the caller in the shipped source.
+    const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+    const callers = nonTestSourceFiles(srcDir)
+      .filter(file => readFileSync(resolve(srcDir, file), 'utf8').includes('clearGroupHumanHold('))
+      .sort()
+    expect(callers.length).toBeGreaterThanOrEqual(1)
+    expect(callers).toContain('components/SupportRulesDrawer.tsx')
+    // The drawer wires the release in itself, not only through an unused import.
+    const drawer = readFileSync(resolve(srcDir, 'components/SupportRulesDrawer.tsx'), 'utf8')
+    expect(drawer).toMatch(/import\s*\{[^}]*\bclearGroupHumanHold\b[^}]*\}\s*from\s*['"]\.\.\/support-group-auto['"]/)
+    const releaseCalls = drawer
+      .split('\n')
+      .filter(line => /\bclearGroupHumanHold\s*\(/.test(line) && !line.trimStart().startsWith('//'))
+    // Exactly one call site: the row's own release, so a second unsupervised
+    // caller (or a dropped one) fails here instead of silently changing the gate.
+    expect(releaseCalls).toHaveLength(1)
+    expect(releaseCalls[0]).toContain('clearGroupHumanHold(accountId, group.id)')
   })
 
   it('announces the save in the footer status region', async () => {

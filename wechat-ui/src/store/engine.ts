@@ -129,9 +129,28 @@ export type SupportGroupIncomingInput = {
   text?: string
 }
 
+/**
+ * One fresh send a person made in a group, as the engine sees it. Only the
+ * identity of the conversation and the daemon event time are needed: the group
+ * module records the human anchor from these and reads the pause authority back
+ * when the next arrival is decided.
+ */
+export type SupportGroupHumanSendInput = {
+  accountId: string
+  threadId: string
+  /** Event arrival time, epoch ms (NaN already replaced by Date.now()). */
+  at: number
+}
+
 /** Registration seam for the automatic group @-reply module (W4). */
 export type SupportGroupAutoSeam = {
   noteIncoming(input: SupportGroupIncomingInput): void
+  /**
+   * Optional: a seam that does not implement it leaves group human sends
+   * unrecorded, exactly as before this entry point existed. Only a send a person
+   * made outside this UI reaches it, never an automatic reply.
+   */
+  noteHumanSend?(input: SupportGroupHumanSendInput): void
 }
 
 let groupAutoSeam: SupportGroupAutoSeam | null = null
@@ -157,6 +176,28 @@ export function registerSupportGroupAuto(seam: SupportGroupAutoSeam | null): voi
  */
 export function noteSupportGroupIncoming(input: SupportGroupIncomingInput): void {
   groupAutoSeam?.noteIncoming(input)
+}
+
+/**
+ * Reports one fresh human group send to the group-automation seam.
+ * Called only for a new `message.committed` with `direction: 'outgoing'`,
+ * `origin !== 'local_send'` and a group thread, so the AI's own sends never
+ * reach it. Direct chats keep using `noteSupportHumanSend`, which requires the
+ * workbench `marked` state that a group thread can never hold (contract C11.2-4).
+ * No-op when no seam is registered or the seam has no `noteHumanSend`.
+ */
+export function noteSupportGroupHumanSend(input: SupportGroupHumanSendInput): void {
+  groupAutoSeam?.noteHumanSend?.(input)
+}
+
+/**
+ * Single group-thread test shared by both group seam call sites. When the
+ * conversation is not in the thread list yet, the `@chatroom` id is the only
+ * group evidence available.
+ */
+function isGroupThreadId(threadId: string): boolean {
+  const thread = getState().threads.items.find(item => item.id === threadId)
+  return thread ? thread.kind === 'group' : threadId.endsWith('@chatroom')
 }
 
 function onGlobalKeydown(event: KeyboardEvent): void {
@@ -347,7 +388,16 @@ export function handleStreamEvent(event: WechatEvent): void {
       const accountId = getState().session.account?.id
       if (accountId && event.data.direction === 'outgoing' && event.data.origin !== 'local_send') {
         const createdAt = Date.parse(event.createdAt)
-        noteSupportHumanSend(accountId, threadId, Number.isFinite(createdAt) ? createdAt : Date.now())
+        const at = Number.isFinite(createdAt) ? createdAt : Date.now()
+        // A group thread is never workbench-marked (contract C11.2-4), so the
+        // direct path's marked guard would drop every human group send. The group
+        // seam records the same anchor from the authoritative `lastHumanAt` store
+        // instead; `origin === 'local_send'` is excluded above, so an automatic
+        // reply never anchors the group (C7-b).
+        if (isGroupThreadId(threadId))
+          noteSupportGroupHumanSend({ accountId, threadId, at })
+        else
+          noteSupportHumanSend(accountId, threadId, at)
       }
       if (accountId && event.data.direction === 'incoming') {
         const messageId = String(event.data.messageId ?? '')
@@ -380,12 +430,8 @@ export function handleStreamEvent(event: WechatEvent): void {
           ...(thread ? { threadKind: thread.kind } : {}),
           accountName,
         })
-        // Group threads only. When the conversation is not in the thread list
-        // yet, the `@chatroom` id is the only group evidence available.
-        const isGroupThread = thread
-          ? thread.kind === 'group'
-          : threadId.endsWith('@chatroom')
-        if (isGroupThread) {
+        // Group threads only, using the same predicate as the human-send branch.
+        if (isGroupThreadId(threadId)) {
           noteSupportGroupIncoming({
             accountId,
             threadId,

@@ -19,7 +19,10 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { wechatApi } from '../api'
 import { useT } from '../i18n/useT'
+import { openFriendAcceptGate } from '../support-friend-auto'
 import { AUTO_RECORD_LIMIT, getAutoRecordsSnapshot, subscribeAutoRecords } from '../support-records'
+import { clearHumanMessage } from '../support-human-at'
+import { clearGroupHumanHold, groupPauseState } from '../support-group-auto'
 import { loadSupportLead, saveSupportLead } from '../support-leads'
 import type {
   SupportLead,
@@ -189,7 +192,7 @@ const GROUP_MODE_TEXT: Record<SupportThreadOverride, string> = {
   off: '关',
 }
 
-/** C7 per-group range; the two mention labels are the account-level C3 ones. */
+/** 契约 C7 per-group range; the two mention labels are the account-level C3 ones. */
 const GROUP_RANGE_TEXT: Record<SupportGroupRange, string> = {
   follow: '跟随账号默认',
   mentions_self: '仅 @我',
@@ -208,10 +211,12 @@ const C6_WINDOW_TEXT: Record<string, string> = {
   '30': '30 分钟',
 }
 
+/** PRD C7 pause choices; 5 | 15 | 30 minutes or 'manual' (until resumed). */
 const C7_PAUSE_TEXT: Record<string, string> = {
   '5': '5 分钟',
   '15': '15 分钟',
   '30': '30 分钟',
+  manual: '直到手动恢复',
 }
 
 const LEAD_INTENT_TEXT: Record<SupportLeadIntent, string> = {
@@ -369,6 +374,36 @@ function RuleSection({
   )
 }
 
+/**
+ * Release one group by hand. Rendered only for a selected row that is actually
+ * held: a manual PRD C7 pause, which has no timer to expire, or a PRD A4 keyword
+ * hold, which never expires either. A timed pause expires on its own, so a row in
+ * the timed state shows no button; the caller picks the action and the notice.
+ */
+function GroupRestoreButton({
+  group,
+  label,
+  notice,
+  onClick,
+}: {
+  group: string
+  label: string
+  notice: string
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      className="support-rules-quiet"
+      data-group-restore={group}
+      title={notice}
+      onClick={onClick}
+    >
+      {label}
+    </button>
+  )
+}
+
 function Toggle({
   label,
   checked,
@@ -451,7 +486,7 @@ function ChoiceSelect({
 }
 
 /**
- * C7 range select. Unlike `ChoiceSelect` it can disable a single option, which
+ * 契约 C7 range select. Unlike `ChoiceSelect` it can disable a single option, which
  * is how a group whose profile says `canMentionAll=false` refuses
  * 「@我或 @所有人」 without hiding the other choices (§11.5). A value that is
  * already stored stays selectable-visible: an illegal or now-unreachable stored
@@ -527,6 +562,11 @@ export default function SupportRulesDrawer({
   // a second copy of settled state: nothing here is persisted.
   const [groupDetails, setGroupDetails] = useState<GroupReadMap>({})
   const [groupUnavailable, setGroupUnavailable] = useState<GroupUnavailableMap>({})
+  // R2d: the manual C7 release is live pause state from `support-human-at`, not
+  // a rule, so it is outside the draft/save path. The drawer only reads it, and
+  // this counter forces the rerender that shows or hides a row's restore button
+  // the moment the anchor changes.
+  const [groupPauseRevision, setGroupPauseRevision] = useState(0)
 
   const drawerRef = useRef<HTMLElement | null>(null)
   const pendingAsk = useRef<PendingAsk | null>(null)
@@ -869,7 +909,32 @@ export default function SupportRulesDrawer({
     })
   }
 
+  /** Change the PRD C7 pause: a number of minutes or 'manual' until resumed. */
+  function changeGroupPausePause(value: string): void {
+    if (!draft)
+      return
+    patchRules({
+      C7: { ...draft.C7, pause: value === 'manual' ? 'manual' : Number(value) },
+    })
+  }
+
   // ---- section B ----------------------------------------------------------
+
+  /**
+   * B1 is a composite action: the rule only turns on after the daemon's
+   * friend-request gate is open. `openFriendAcceptGate` never throws and
+   * reports `false` when the gate could not be opened, so a failure leaves
+   * the draft untouched and the row explains why it stayed off.
+   */
+  async function armFriendAcceptGate(): Promise<void> {
+    const opened = await openFriendAcceptGate(accountId)
+    if (!opened) {
+      setFriendGuard(t('未能开启好友验证通道，自动通过保持关闭。'))
+      return
+    }
+    setFriendGuard('')
+    patchRules({ B1: true, B2: true })
+  }
 
   function changeFriendAuto(next: boolean): void {
     if (!draft)
@@ -886,7 +951,7 @@ export default function SupportRulesDrawer({
       return
     }
     setFriendGuard('')
-    gateSwitch('friend', () => patchRules({ B1: true, B2: true }), true)
+    gateSwitch('friend', () => { void armFriendAcceptGate() }, true)
   }
 
   function changeSourceScope(next: boolean): void {
@@ -1090,7 +1155,7 @@ export default function SupportRulesDrawer({
   }
 
   /**
-   * C7 per-group range. Only a change that adds @everyone needs the risk gate,
+   * 契约 C7 per-group range. Only a change that adds @everyone needs the risk gate,
    * and it shares the account-level `mention-all` kind with its own
    * `mentionAllAckKey(groupId)` acknowledgement, exactly like C3 does for the
    * account. The range never decides a send by itself here: group automatic
@@ -1732,7 +1797,7 @@ export default function SupportRulesDrawer({
             code="B1"
             item="B1"
             label={t('自动通过好友申请')}
-            hint={t('默认关闭；开启需要先确认风险，并接受当前的来源范围。')}
+            hint={t('默认关闭；开启需要先确认风险、接受当前来源范围，并先打开好友验证通道。')}
             error={friendGuard || undefined}
           >
             <Toggle
@@ -1880,85 +1945,130 @@ export default function SupportRulesDrawer({
               onRemoveRows={removeSupportGroups}
             />
             {draft.C2.length
-              ? draft.C2.map(group => (
-                  <div className="support-rules-group" key={group.id} data-group-row={group.id}>
-                    <div className="support-rules-group-head">
-                      <CheckBox
-                        label={group.name || group.id}
-                        checked={group.selected}
-                        disabled={Boolean(groupUnavailable[group.id])}
-                        onChange={next => changeGroupRow(group.id, { selected: next })}
-                      />
-                      <ChoiceSelect
-                        label={`${group.name || group.id} ${t('自动回复覆盖')}`}
-                        value={group.mode}
-                        choices={choicesFromTexts(GROUP_MODE_TEXT, t)}
-                        disabled={Boolean(groupUnavailable[group.id])}
-                        onChange={value => changeGroupRow(group.id, { mode: value as SupportThreadOverride })}
-                      />
-                      <GroupRangeSelect
-                        label={`${group.name || group.id} ${t('本群响应范围')}`}
-                        value={group.range}
-                        choices={groupRangeChoices(group.id)}
-                        disabled={Boolean(groupUnavailable[group.id])}
-                        onChange={value => changeGroupRange(group.id, value)}
-                      />
-                      <button
-                        type="button"
-                        className="support-rules-quiet"
-                        data-group-read={group.id}
-                        disabled={groupDetails[group.id]?.status === 'loading'}
-                        onClick={() => void readGroupIds([group.id])}
-                      >
-                        {groupDetails[group.id]?.status === 'ready' ? t('重新读取群资料') : t('读取群资料')}
-                      </button>
+              ? draft.C2.map(group => {
+                  // One evaluation per row: the release entry and the reason
+                  // line must never disagree about why the group is silent.
+                  const groupPause = groupPauseState({ accountId, groupId: group.id })
+                  return (
+                    <div className="support-rules-group" key={group.id} data-group-row={group.id}>
+                      <div className="support-rules-group-head">
+                        <CheckBox
+                          label={group.name || group.id}
+                          checked={group.selected}
+                          disabled={Boolean(groupUnavailable[group.id])}
+                          onChange={next => changeGroupRow(group.id, { selected: next })}
+                        />
+                        <ChoiceSelect
+                          label={`${group.name || group.id} ${t('自动回复覆盖')}`}
+                          value={group.mode}
+                          choices={choicesFromTexts(GROUP_MODE_TEXT, t)}
+                          disabled={Boolean(groupUnavailable[group.id])}
+                          onChange={value => changeGroupRow(group.id, { mode: value as SupportThreadOverride })}
+                        />
+                        <GroupRangeSelect
+                          label={`${group.name || group.id} ${t('本群响应范围')}`}
+                          value={group.range}
+                          choices={groupRangeChoices(group.id)}
+                          disabled={Boolean(groupUnavailable[group.id])}
+                          onChange={value => changeGroupRange(group.id, value)}
+                        />
+                        <button
+                          type="button"
+                          className="support-rules-quiet"
+                          data-group-read={group.id}
+                          disabled={groupDetails[group.id]?.status === 'loading'}
+                          onClick={() => void readGroupIds([group.id])}
+                        >
+                          {groupDetails[group.id]?.status === 'ready' ? t('重新读取群资料') : t('读取群资料')}
+                        </button>
+                      </div>
+                      {/* R2d: the manual PRD C7 pause has no timer to expire, so the
+                          row itself is the only way back to automatic replies. This
+                          is live pause state, not a rule: clicking clears the human
+                          anchor and never touches the draft or the saved document.
+                          R2d3 adds the PRD A4 keyword hold, which also never expires
+                          but is not gated by C7 at all. */}
+                      {group.selected === true
+                        && !groupUnavailable[group.id]
+                        && groupPauseRevision >= 0
+                        && (groupPause === 'human-hold'
+                          || (groupPause === 'human-pause'
+                            && stored.rules.C7.enabled === true
+                            && stored.rules.C7.pause === 'manual')) && (
+                        <GroupRestoreButton
+                          group={group.id}
+                          label={t('恢复自动回复')}
+                          notice={groupPause === 'human-hold'
+                            ? t('立即解除该群的转人工关键词暂停，并恢复自动回复。')
+                            : t('立即解除该群的人工发言暂停，并恢复自动回复。')}
+                          onClick={() => {
+                            // `clearGroupHumanHold` drops the keyword hold and the
+                            // human anchor together, so the hold branch must not
+                            // clear the anchor a second time.
+                            if (groupPause === 'human-hold')
+                              clearGroupHumanHold(accountId, group.id)
+                            else
+                              clearHumanMessage(accountId, group.id)
+                            setGroupPauseRevision(value => value + 1)
+                          }}
+                        />
+                      )}
+                      {/* R2d3: say why the row is silent even where no release is
+                          offered, such as a timed C7 pause that expires on its own. */}
+                      {groupPause !== 'live' && (
+                        <p className="support-rules-muted" data-group-paused={group.id}>
+                          {groupPause === 'human-hold'
+                            ? t('已转人工 · 待手动恢复')
+                            : t('已转人工 · 按时长暂停')}
+                        </p>
+                      )}
+                      <p className="support-rules-muted">
+                        {group.selected
+                          ? t('已选入客服群清单，规则对这个群生效。')
+                          : t('未选入客服群清单，这个群不会自动回复。')}
+                      </p>
+                      {/* §11.5: the permission evidence for this row, three states. */}
+                      <p className="support-rules-muted" data-group-permission={group.id}>
+                        {t(groupPermissionNote(group.id, group.range))}
+                      </p>
+                      {/* §11.3: what identifies this group once the profile is read. */}
+                      <p className="support-rules-muted" data-group-tail={group.id}>
+                        {`${t('ID 尾号')} ${groupIdSuffix(group.id)}`}
+                        {' · '}
+                        {groupOwnerSuffix(groupDetails[group.id]?.ownerId)
+                          ? `${t('群主编号')} ${groupOwnerSuffix(groupDetails[group.id]?.ownerId)}`
+                          : t('群主编号未知')}
+                        {' · '}
+                        {t(groupIdentityText(groupDetails[group.id]))}
+                      </p>
+                      {/* Display only: which range this group answers with once the
+                          account default and the override are resolved, and the
+                          §11.4 / §11.5 notes that change the effective answer. */}
+                      <p className="support-rules-muted">
+                        {t('这个群当前生效：')}
+                        {groupEffectiveNote(group.id, group.range)}
+                      </p>
+                      {groupUnavailable[group.id] && (
+                        <p className="support-rules-error-text" data-group-unavailable={group.id}>
+                          {groupUnavailable[group.id] === 'left'
+                            ? t('已退群 isInGroup=false：这个群不再自动回复，可以先重新读取群资料确认。')
+                            : t('群已删除（墓碑）：这个群不再自动回复，删除该行需要二次确认。')}
+                        </p>
+                      )}
+                      {group.range === 'mentions_self_or_all'
+                        && groupDetails[group.id]?.canMentionAll === false && (
+                        <p className="support-rules-error-text" data-group-downgraded={group.id}>
+                          {t('历史存值保留了 @我或 @所有人，但群资料 canMentionAll=false，这里不会改写你的配置，实际只响应 @我。')}
+                        </p>
+                      )}
+                      {groupDetails[group.id]?.status === 'error' && (
+                        <p className="support-rules-error-text" role="alert">
+                          {`${t('群资料读取失败')}：${groupDetails[group.id]?.error ?? ''}`}
+                        </p>
+                      )}
                     </div>
-                    <p className="support-rules-muted">
-                      {group.selected
-                        ? t('已选入客服群清单，规则对这个群生效。')
-                        : t('未选入客服群清单，这个群不会自动回复。')}
-                    </p>
-                    {/* §11.5: the permission evidence for this row, three states. */}
-                    <p className="support-rules-muted" data-group-permission={group.id}>
-                      {t(groupPermissionNote(group.id, group.range))}
-                    </p>
-                    {/* §11.3: what identifies this group once the profile is read. */}
-                    <p className="support-rules-muted" data-group-tail={group.id}>
-                      {`${t('ID 尾号')} ${groupIdSuffix(group.id)}`}
-                      {' · '}
-                      {groupOwnerSuffix(groupDetails[group.id]?.ownerId)
-                        ? `${t('群主编号')} ${groupOwnerSuffix(groupDetails[group.id]?.ownerId)}`
-                        : t('群主编号未知')}
-                      {' · '}
-                      {t(groupIdentityText(groupDetails[group.id]))}
-                    </p>
-                    {/* Display only: which range this group answers with once the
-                        account default and the override are resolved, and the
-                        §11.4 / §11.5 notes that change the effective answer. */}
-                    <p className="support-rules-muted">
-                      {t('这个群当前生效：')}
-                      {groupEffectiveNote(group.id, group.range)}
-                    </p>
-                    {groupUnavailable[group.id] && (
-                      <p className="support-rules-error-text" data-group-unavailable={group.id}>
-                        {groupUnavailable[group.id] === 'left'
-                          ? t('已退群 isInGroup=false：这个群不再自动回复，可以先重新读取群资料确认。')
-                          : t('群已删除（墓碑）：这个群不再自动回复，删除该行需要二次确认。')}
-                      </p>
-                    )}
-                    {group.range === 'mentions_self_or_all'
-                      && groupDetails[group.id]?.canMentionAll === false && (
-                      <p className="support-rules-error-text" data-group-downgraded={group.id}>
-                        {t('历史存值保留了 @我或 @所有人，但群资料 canMentionAll=false，这里不会改写你的配置，实际只响应 @我。')}
-                      </p>
-                    )}
-                    {groupDetails[group.id]?.status === 'error' && (
-                      <p className="support-rules-error-text" role="alert">
-                        {`${t('群资料读取失败')}：${groupDetails[group.id]?.error ?? ''}`}
-                      </p>
-                    )}
-                  </div>
-                ))
+                  )
+                })
               : (
                   <div className="support-rules-blank">
                     <p>{t('尚无客服群')}</p>
@@ -2057,7 +2167,7 @@ export default function SupportRulesDrawer({
             code="C7"
             item="C7"
             label={t('人工发言后暂停')}
-            hint={t('群里人工发言后，自动回复暂停所选时长。')}
+            hint={t('群里有人发言后，自动回复暂停所选时长；选「直到手动恢复」则在该行点「恢复自动回复」前一直不发。')}
           >
             <div className="support-rules-compound">
               <CheckBox
@@ -2070,7 +2180,7 @@ export default function SupportRulesDrawer({
                 value={String(draft.C7.pause)}
                 choices={choicesFromTexts(C7_PAUSE_TEXT, t)}
                 disabled={!draft.C7.enabled}
-                onChange={value => patchRules({ C7: { ...draft.C7, pause: Number(value) } })}
+                onChange={changeGroupPausePause}
               />
             </div>
           </RuleRow>

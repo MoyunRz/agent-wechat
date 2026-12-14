@@ -1,0 +1,9 @@
+---
+'@agent-wechat/agent-wechat': patch
+---
+
+Give the PRD A4 keyword hold its way out in the group row, the way the manual PRD C7 pause already has one. A keyword hold never expires on a timer, so a selected, still-usable `C2` row whose `groupPauseState` reports `human-hold` now shows the 「恢复自动回复」 button under that row's controls, whatever `C7` says: the entry is gated on the hold itself, not on the pause rule, because the hold ignores `C7.pause` entirely. Clicking it calls `clearGroupHumanHold`, which drops the keyword hold and the group's human anchor together, so one click returns the row to `live` even when a person also spoke in that group. An ordinary question is then eligible again; a repeat of the keyword re-arms the hold, which is the gate's own rule.
+
+The row also explains itself where no release is offered. A line under the group's controls reports 「已转人工 · 待手动恢复」 for a keyword hold and 「已转人工 · 按时长暂停」 for a timed C7 pause, so a group held by a timer that resumes on its own is no longer indistinguishable from one waiting for a person. As with the manual release this is live pause state, not a rule edit: the click writes no rule, leaves the draft clean and cannot save or rewrite the stored document. The missing English dictionary entries for both lines and the hold notice are added.
+
+`wechat-ui/src/components/SupportRulesDrawer.test.tsx` covers the new paths: the hold created through `decideGroupArrival` and released from the row while the stored document stays byte-identical; hold plus manual anchor released by one click; the timed pause that gets the wording but no control; a live row that gets neither; the entry's presence with `C7` disabled, enabled-timed, enabled-manual and an illegal pause value; and a source-scanning sentinel that pins the drawer as the production caller of `clearGroupHumanHold`, so the release cannot lose its only caller by accident. No send path, protobuf or daemon behaviour is touched here.
