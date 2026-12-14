@@ -210,6 +210,9 @@ describe('SupportRulesDrawer', () => {
     onClose = vi.fn()
     onOpenRecords = vi.fn()
     onOpenAiSettings = vi.fn()
+    // B1 is a composite action that opens the daemon gate before setting the
+    // rule; the existing B1 cases exercise the success path.
+    vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -484,6 +487,86 @@ describe('SupportRulesDrawer', () => {
     expect(labeledInput('全部来源（来源识别待接口）', row('B2'))?.checked).toBe(true)
     await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
     expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
+  })
+
+  it('opens the friend-request gate before turning on B1', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B2: true },
+    })
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
+    await mount()
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    await act(async () => {})
+
+    expect(gate).toHaveBeenCalledOnce()
+    expect(gate).toHaveBeenCalledWith(ACCOUNT, true)
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
+    expect(labeledInput('全部来源（来源识别待接口）', row('B2'))?.checked).toBe(true)
+  })
+
+  it('keeps B1 off and the stored document byte-identical when the gate fails', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B2: true },
+    })
+    vi.spyOn(wechatApi, 'setContactRequestGate').mockRejectedValue(new Error('403'))
+    await mount()
+    const before = window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    await act(async () => {})
+
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(false)
+    expect(row('B1').textContent).toContain('未能开启好友验证通道')
+    expect(window.localStorage.getItem(supportRulesStorageKey(ACCOUNT))).toBe(before)
+  })
+
+  it('turns B1 off without calling the friend-request gate', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B1: true, B2: true },
+    })
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate')
+    await mount()
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(true)
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+
+    expect(gate).not.toHaveBeenCalled()
+    expect(labeledInput('自动通过好友申请', row('B1'))?.checked).toBe(false)
+  })
+
+  it('opens the gate before the rules document is written on save', async () => {
+    const current = loadSupportRules(ACCOUNT)
+    saveSupportRules(ACCOUNT, {
+      ...current,
+      acknowledged: { ...current.acknowledged, friend: true },
+      rules: { ...current.rules, B2: true },
+    })
+    const gate = vi.spyOn(wechatApi, 'setContactRequestGate').mockResolvedValue(undefined)
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    await mount()
+
+    await act(async () => labeledInput('自动通过好友申请', row('B1'))?.click())
+    await act(async () => {})
+    await act(async () => buttonByText('保存')?.click())
+
+    const key = supportRulesStorageKey(ACCOUNT)
+    const ruleWriteOrders = setItem.mock.calls
+      .map((call, index) => ({ key: call[0], order: setItem.mock.invocationCallOrder[index] }))
+      .filter(entry => entry.key === key)
+      .map(entry => entry.order)
+    expect(ruleWriteOrders).toHaveLength(1)
+    expect(gate.mock.invocationCallOrder[0]).toBeLessThan(ruleWriteOrders[0])
+    expect(loadSupportRules(ACCOUNT).rules.B1).toBe(true)
   })
 
   it('reverts C3 to only-mention-me when its broader scope is cancelled', async () => {

@@ -19,6 +19,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { wechatApi } from '../api'
 import { useT } from '../i18n/useT'
+import { openFriendAcceptGate } from '../support-friend-auto'
 import { AUTO_RECORD_LIMIT, getAutoRecordsSnapshot, subscribeAutoRecords } from '../support-records'
 import { clearHumanMessage } from '../support-human-at'
 import { clearGroupHumanHold, groupPauseState } from '../support-group-auto'
@@ -919,6 +920,22 @@ export default function SupportRulesDrawer({
 
   // ---- section B ----------------------------------------------------------
 
+  /**
+   * B1 is a composite action: the rule only turns on after the daemon's
+   * friend-request gate is open. `openFriendAcceptGate` never throws and
+   * reports `false` when the gate could not be opened, so a failure leaves
+   * the draft untouched and the row explains why it stayed off.
+   */
+  async function armFriendAcceptGate(): Promise<void> {
+    const opened = await openFriendAcceptGate(accountId)
+    if (!opened) {
+      setFriendGuard(t('未能开启好友验证通道，自动通过保持关闭。'))
+      return
+    }
+    setFriendGuard('')
+    patchRules({ B1: true, B2: true })
+  }
+
   function changeFriendAuto(next: boolean): void {
     if (!draft)
       return
@@ -934,7 +951,7 @@ export default function SupportRulesDrawer({
       return
     }
     setFriendGuard('')
-    gateSwitch('friend', () => patchRules({ B1: true, B2: true }), true)
+    gateSwitch('friend', () => { void armFriendAcceptGate() }, true)
   }
 
   function changeSourceScope(next: boolean): void {
@@ -1780,7 +1797,7 @@ export default function SupportRulesDrawer({
             code="B1"
             item="B1"
             label={t('自动通过好友申请')}
-            hint={t('默认关闭；开启需要先确认风险，并接受当前的来源范围。')}
+            hint={t('默认关闭；开启需要先确认风险、接受当前来源范围，并先打开好友验证通道。')}
             error={friendGuard || undefined}
           >
             <Toggle
