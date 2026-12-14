@@ -33,8 +33,8 @@ import { wechatApi } from './api'
 import { clearHumanMessage, lastHumanAt, recordHumanMessage } from './support-human-at'
 import { resolveGroupMentionHit } from './support-group-mention'
 import { appendPauseSkip } from './support-records'
-import type { FrequencyLayer, SupportFrequencyLimits } from './support-risk'
-import { checkFrequency, countWithinWindow, hitHumanKeyword, isHumanPauseActive } from './support-risk'
+import type { FrequencyLayer } from './support-risk'
+import { checkFrequency, countWithinWindow, groupFrequencyLimits, hitHumanKeyword, isHumanPauseActive } from './support-risk'
 import type { SupportRulesDocument } from './support-rules'
 import { getSupportRulesSnapshot, hasEnabledAutoSwitch, mentionAllAckKey } from './support-rules'
 import {
@@ -427,12 +427,6 @@ function groupRowFor(doc: SupportRulesDocument, groupId: string) {
   return groupId && Array.isArray(doc.rules.C2) ? doc.rules.C2.find(row => row?.id === groupId) : undefined
 }
 
-/** Group ceilings only: a direct thread or customer budget is never charged here. */
-function groupLimits(doc: SupportRulesDocument): SupportFrequencyLimits {
-  const ceiling = (value: number): number => (Number.isFinite(value) && value >= 0 ? value : 0)
-  return { perThreadHour: null, perCustomerDay: null, perGroupHour: ceiling(doc.rules.C8), accountGroupHour: ceiling(doc.rules.C9) }
-}
-
 /**
  * Only the two group layers can block here; an unexpected one stays group-blocked.
  */
@@ -516,7 +510,7 @@ export function decideGroupArrival(input: GroupArrivalInput): GroupArrivalDecisi
 
   const check = checkFrequency({
     now,
-    limits: groupLimits(doc),
+    limits: groupFrequencyLimits(doc),
     threadSentAt: [],
     customerSentAt: [],
     groupSentAt: scopes.groupSentAt,

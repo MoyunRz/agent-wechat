@@ -22,6 +22,7 @@ import {
   isHumanPauseActive,
   isQuietHours,
   nextAutoReplyDueAt,
+  groupFrequencyLimits as sharedGroupFrequencyLimits,
   type SupportFrequencyLimits,
 } from './support-risk'
 import {
@@ -423,12 +424,7 @@ export function directFrequencyLimits(doc: ReturnType<typeof getSupportRulesSnap
  * two group ceilings.
  */
 export function groupFrequencyLimits(doc: ReturnType<typeof getSupportRulesSnapshot>): SupportFrequencyLimits {
-  return {
-    perThreadHour: null,
-    perCustomerDay: null,
-    perGroupHour: doc.rules.C8,
-    accountGroupHour: doc.rules.C9,
-  }
+  return sharedGroupFrequencyLimits(doc)
 }
 
 function maybeDeferForPacing(active: AutoInstance, incoming: PendingIncoming): boolean {
