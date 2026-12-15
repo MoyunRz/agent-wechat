@@ -6,8 +6,8 @@
  * group send is recorded with `recordSend` and C8/C9 are read back with
  * `sentScopes`, so a group arrival never spends (or reads) the direct pipeline's
  * thread or customer buckets, and no second frequency account is kept here. What
- * this module owns under its own key is its runtime state: the PRD A4 keyword holds
- * and the C6 question watermarks. Stage 1 does not send, generate or schedule: an
+ * this module owns under its own key is its runtime state: the PRD A4 keyword holds,
+ * the C6 question watermarks and pending local-send identities. Stage 1 does not send, generate or schedule: an
  * eligible arrival is only observed at `__groupAutoPendingForTests`, which stage 3
  * replaces.
  *
@@ -44,7 +44,7 @@ import {
   sentScopes,
 } from './support-sent-ledger'
 import { registerSupportGroupAuto, type SupportGroupHumanSendInput, type SupportGroupIncomingInput } from './store/engine'
-import type { Message } from './types'
+import type { Message, SendIntent } from './types'
 
 /** Recent window re-read to get the authoritative stored message for this arrival. */
 export const GROUP_MESSAGE_LIST_LIMIT = 20
@@ -60,6 +60,8 @@ const RUNTIME_PREFIX = 'wx-support-group-auto-'
 /** PRD defaults for C6 dedup and the PRD C7 pause, used when stored data is missing or unrecognised. */
 const DEFAULT_DEDUP_MINUTES = 10
 const DEFAULT_PAUSE_MINUTES = 5
+const OWN_SEND_RETENTION_MS = 24 * 60 * MINUTE_MS
+const OWN_SEND_LIMIT = 200
 
 /** Key of one account's runtime state; the only reader/writer is this module. */
 export function groupAutoRuntimeStorageKey(accountId: string): string {
@@ -68,6 +70,20 @@ export function groupAutoRuntimeStorageKey(accountId: string): string {
 
 /** Last question this group was answered, so C6 can recognise a repeat. */
 export type GroupDedupEntry = { text: string, at: number }
+
+/** One local send whose daemon identity must not be mistaken for a person's message. */
+export type GroupOwnSend = {
+  groupId: string
+  intentId: string
+  clientId: string
+  localMessageId?: string
+  at: number
+}
+
+type SendUpdate = Partial<Pick<SendIntent, 'id' | 'accountId' | 'clientId' | 'localMessageId'>> & {
+  intentId?: string
+  groupId?: string
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> => (
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -182,7 +198,8 @@ export type GroupArrivalScopes = {
  * resumes, plus which keyword caused it. It never holds user configuration (that is
  * `support-rules.ts`) and never holds a human utterance timestamp (that is
  * `support-human-at.ts`, whose document and version this module must not widen).
- * It also holds the C6 watermark: the question this module last answered per group.
+ * It also holds the C6 watermark and recent local-send identities used to recognise
+ * daemon echoes without treating them as human messages.
  * Send stamps are *not* here — they live in the shared ledger, so this document keeps
  * no frequency counts of its own.
  * There is no failure counter: an automatic group send has no result yet in stage 1,
@@ -196,9 +213,41 @@ export type GroupAutoRuntimeDocument = {
   keywords: Record<string, string>
   /** Group id -> the last question answered there (C6 feed). */
   dedup: Record<string, GroupDedupEntry>
+  /** Recently sent local messages, retained until the human-anchor window has passed. */
+  ownSends: GroupOwnSend[]
 }
 
-const emptyRuntime = (): GroupAutoRuntimeDocument => ({ version: GROUP_RUNTIME_VERSION, holds: {}, keywords: {}, dedup: {} })
+const emptyRuntime = (): GroupAutoRuntimeDocument => ({
+  version: GROUP_RUNTIME_VERSION,
+  holds: {},
+  keywords: {},
+  dedup: {},
+  ownSends: [],
+})
+
+function readOwnSend(entry: unknown): GroupOwnSend | null {
+  if (
+    !isRecord(entry)
+    || typeof entry.groupId !== 'string'
+    || typeof entry.intentId !== 'string'
+    || !entry.intentId.trim()
+    || typeof entry.clientId !== 'string'
+    || !entry.clientId.trim()
+    || typeof entry.at !== 'number'
+    || !Number.isFinite(entry.at)
+  )
+    return null
+  const localMessageId = typeof entry.localMessageId === 'string' && entry.localMessageId.trim()
+    ? entry.localMessageId
+    : undefined
+  return {
+    groupId: entry.groupId,
+    intentId: entry.intentId,
+    clientId: entry.clientId,
+    ...(localMessageId ? { localMessageId } : {}),
+    at: Math.floor(entry.at),
+  }
+}
 
 /**
  * Unknown version or shape reads empty; blank keys and unknown causes are dropped.
@@ -235,7 +284,20 @@ function normalizeRuntime(raw: unknown, now: number | null): GroupAutoRuntimeDoc
   const dedup: Record<string, GroupDedupEntry> = {}
   for (const [groupId, entry] of entries.sort((left, right) => right[1].at - left[1].at).slice(0, SENT_BUCKET_LIMIT))
     dedup[groupId] = entry
-  return { version: GROUP_RUNTIME_VERSION, holds, keywords, dedup }
+  const ownSends: GroupOwnSend[] = []
+  if (Array.isArray(raw.ownSends)) {
+    for (const entry of raw.ownSends) {
+      const ownSend = readOwnSend(entry)
+      if (!ownSend)
+        continue
+      // A pending row has no message id to recognise later, so age alone must not lose it.
+      if (now !== null && ownSend.localMessageId && now - ownSend.at > OWN_SEND_RETENTION_MS)
+        continue
+      ownSends.push(ownSend)
+    }
+  }
+  ownSends.sort((left, right) => right.at - left.at)
+  return { version: GROUP_RUNTIME_VERSION, holds, keywords, dedup, ownSends: ownSends.slice(0, OWN_SEND_LIMIT) }
 }
 
 /**
@@ -268,6 +330,108 @@ function writeRuntime(accountId: string, document: GroupAutoRuntimeDocument): vo
 /** Read one account's runtime document. Never throws. */
 export function loadGroupAutoRuntime(accountId: string): GroupAutoRuntimeDocument {
   return readRuntime(accountId)
+}
+
+/** Remember a local send before it starts, so its later event cannot become a human anchor. */
+export function recordOwnSendPending(input: { accountId: string, groupId: string, intentId: string, clientId: string }): void {
+  try {
+    if (!isRecord(input))
+      return
+    const { accountId, groupId, intentId, clientId } = input
+    if (
+      typeof accountId !== 'string'
+      || !accountId.trim()
+      || typeof groupId !== 'string'
+      || typeof intentId !== 'string'
+      || !intentId.trim()
+      || typeof clientId !== 'string'
+      || !clientId.trim()
+    )
+      return
+    const now = finiteStamp(Date.now(), 0)
+    const document = readRuntime(accountId, now)
+    document.ownSends = document.ownSends
+      .filter(entry => entry.intentId !== intentId && entry.clientId !== clientId)
+      .concat({ groupId, intentId, clientId, at: now })
+      .sort((left, right) => right.at - left.at)
+      .slice(0, OWN_SEND_LIMIT)
+    writeRuntime(accountId, document)
+  }
+  catch {
+    // This runs beside sending: bookkeeping failure must not escape.
+  }
+}
+
+function runtimeAccountsForUpdate(accountId: string | undefined): string[] {
+  if (accountId !== undefined)
+    return accountId.trim() ? [accountId] : []
+  const storage = store()
+  if (!storage)
+    return []
+  const accounts: string[] = []
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index)
+    if (key?.startsWith(RUNTIME_PREFIX))
+      accounts.push(key.slice(RUNTIME_PREFIX.length))
+  }
+  return accounts
+}
+
+/** Backfill the message id carried by a daemon update; an unmatched update creates nothing. */
+export function noteSendUpdate(intent: SendUpdate): void {
+  try {
+    if (!isRecord(intent))
+      return
+    const intentId = typeof intent.intentId === 'string'
+      ? intent.intentId
+      : typeof intent.id === 'string' ? intent.id : ''
+    const clientId = typeof intent.clientId === 'string' ? intent.clientId : ''
+    const localMessageId = typeof intent.localMessageId === 'string' ? intent.localMessageId : ''
+    if ((!intentId.trim() && !clientId.trim()) || !localMessageId.trim())
+      return
+    if (intent.accountId !== undefined && typeof intent.accountId !== 'string')
+      return
+    const now = finiteStamp(Date.now(), 0)
+    for (const accountId of runtimeAccountsForUpdate(intent.accountId)) {
+      const document = readRuntime(accountId, now)
+      let matches = intentId.trim() ? document.ownSends.filter(entry => entry.intentId === intentId) : []
+      if (matches.length === 0 && clientId.trim())
+        matches = document.ownSends.filter(entry => entry.clientId === clientId)
+      if (matches.length === 0)
+        continue
+      for (const match of matches)
+        match.localMessageId = localMessageId
+      writeRuntime(accountId, document)
+      return
+    }
+  }
+  catch {
+    // A missing update only leaves the send pending; it must never break the stream.
+  }
+}
+
+/** Whether this committed message is a local send already registered for the thread. */
+export function isOwnSend(input: { accountId: string, threadId: string, messageId: string }): boolean {
+  try {
+    if (!isRecord(input))
+      return false
+    const { accountId, threadId, messageId } = input
+    if (
+      typeof accountId !== 'string'
+      || !accountId.trim()
+      || typeof threadId !== 'string'
+      || !threadId.trim()
+      || typeof messageId !== 'string'
+      || !messageId.trim()
+    )
+      return false
+    return readRuntime(accountId, finiteStamp(Date.now(), 0)).ownSends.some(entry => (
+      entry.localMessageId === messageId && (!entry.groupId || entry.groupId === threadId)
+    ))
+  }
+  catch {
+    return false
+  }
 }
 
 /**
@@ -322,8 +486,8 @@ export function groupSentScopes(accountId: string, groupId: string, now = Date.n
 }
 
 /**
- * Forget this module's own group runtime document: the keyword holds, their causes and
- * the C6 question watermarks.
+ * Forget this module's own group runtime document: the keyword holds, their causes,
+ * the C6 question watermarks and local-send identities.
  *
  * It deliberately does *not* clear the shared send ledger. That document also holds
  * the direct pipeline's thread and customer buckets, so clearing it from the group
@@ -627,6 +791,8 @@ export function installGroupAuto(deps: GroupAutoDeps = {}): void {
   registerSupportGroupAuto({
     noteIncoming: input => { void evaluateIncoming(input, deps) },
     noteHumanSend: noteGroupHumanSend,
+    isOwnSend,
+    noteSendUpdate,
   })
 }
 

@@ -6,7 +6,7 @@ import { sendFailureMessage } from '../errors'
 import { consumeEventStream } from '../events'
 import { threadName } from '../format'
 import { t } from '../i18n'
-import type { WechatEvent } from '../types'
+import type { SendIntent, WechatEvent } from '../types'
 import {
   clearAllTimers,
   clearTimer,
@@ -151,6 +151,10 @@ export type SupportGroupAutoSeam = {
    * made outside this UI reaches it, never an automatic reply.
    */
   noteHumanSend?(input: SupportGroupHumanSendInput): void
+  /** Whether the daemon identity belongs to a local send for this account and thread. */
+  isOwnSend?(input: { accountId: string, threadId: string, messageId: string }): boolean
+  /** Daemon send progress used to attach the eventual message id to a pending local send. */
+  noteSendUpdate?(intent: SendIntent): void
 }
 
 let groupAutoSeam: SupportGroupAutoSeam | null = null
@@ -378,6 +382,7 @@ export function handleStreamEvent(event: WechatEvent): void {
   const kind = event.kind
   if (kind === 'message.committed' || kind === 'message.updated') {
     const threadId = String(event.data.threadId ?? '')
+    const messageId = String(event.data.messageId ?? '')
     // Only a genuinely new, fresh message counts as unread. message.updated
     // covers media completion, edits and read receipts on old messages and is
     // replayed when a page reloads or a conversation opens.
@@ -386,21 +391,31 @@ export function handleStreamEvent(event: WechatEvent): void {
     // human. This runs beside the unread logic and never changes it.
     if (isNewMessage && threadId) {
       const accountId = getState().session.account?.id
+      let own = false
       if (accountId && event.data.direction === 'outgoing' && event.data.origin !== 'local_send') {
+        try {
+          own = accountId !== ''
+            && messageId !== ''
+            && groupAutoSeam?.isOwnSend?.({ accountId, threadId, messageId }) === true
+        }
+        catch {
+          own = false
+        }
+      }
+      if (accountId && event.data.direction === 'outgoing' && event.data.origin !== 'local_send' && !own) {
         const createdAt = Date.parse(event.createdAt)
         const at = Number.isFinite(createdAt) ? createdAt : Date.now()
         // A group thread is never workbench-marked (contract C11.2-4), so the
         // direct path's marked guard would drop every human group send. The group
         // seam records the same anchor from the authoritative `lastHumanAt` store
-        // instead; `origin === 'local_send'` is excluded above, so an automatic
-        // reply never anchors the group (C7-b).
+        // instead. A local-send origin and a persisted send identity are excluded above,
+        // while an unknown identity still writes the anchor (C7-b).
         if (isGroupThreadId(threadId))
           noteSupportGroupHumanSend({ accountId, threadId, at })
         else
           noteSupportHumanSend(accountId, threadId, at)
       }
       if (accountId && event.data.direction === 'incoming') {
-        const messageId = String(event.data.messageId ?? '')
         noteSupportIncoming(accountId, threadId, messageId)
         // The phase-two executor sees this fresh message using the daemon event
         // timestamp; a history replay can never start an automatic reply.
@@ -510,6 +525,12 @@ export function handleStreamEvent(event: WechatEvent): void {
   if (kind === 'send.updated') {
     const sendId = String(event.data.id ?? '')
     const sendState = String(event.data.state ?? '')
+    try {
+      groupAutoSeam?.noteSendUpdate?.(event.data as unknown as SendIntent)
+    }
+    catch {
+      // Send bookkeeping must not change the optimistic-message update.
+    }
     if (sendId) {
       const local = getState().messages.items.find(item => item.local && item.sendId === sendId)
       if (local && sendState) {

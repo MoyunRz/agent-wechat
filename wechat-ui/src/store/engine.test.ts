@@ -9,6 +9,8 @@ import {
   stopSupportAuto,
   wakeSupportAuto,
 } from '../support-auto'
+import { noteSendUpdate, recordOwnSendPending } from '../support-group-auto'
+import { humanAtStorageKey } from '../support-human-at'
 import type { AccountSummary, LocalMessage, Thread, WechatEvent } from '../types'
 import {
   TOAST_RECENT_WINDOW_MS,
@@ -465,6 +467,25 @@ describe('handleStreamEvent: send.updated', () => {
     expect(local.pending).toBe(false)
     expect(wechatApi.listMessages).toHaveBeenCalled()
   })
+
+  it('hands every send update to the group seam without letting its failure block the bubble', () => {
+    const local = seedLocal()
+    const noteSendUpdate = vi.fn(() => { throw new Error('identity store unavailable') })
+    registerSupportGroupAuto({ noteIncoming: vi.fn(), noteSendUpdate })
+
+    expect(() => handleStreamEvent(event('send.updated', {
+      id: 'send-1',
+      state: 'accepted',
+      localMessageId: 'message-from-daemon',
+    }))).not.toThrow()
+
+    expect(noteSendUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'send-1',
+      localMessageId: 'message-from-daemon',
+    }))
+    expect(local.sendState).toBe('accepted')
+    expect(local.pending).toBe(false)
+  })
 })
 
 describe('handleStreamEvent: account events', () => {
@@ -856,5 +877,103 @@ describe('automation registration seams', () => {
     registerSupportGroupAuto(null)
     handleStreamEvent(event('message.committed', { threadId: room, direction: 'incoming', messageId: 'msg-6' }))
     expect(noteIncoming).not.toHaveBeenCalled()
+  })
+})
+
+describe('automation registration seams: local send identity gate', () => {
+  const room = 'local-room@chatroom'
+  const direct = 'local-direct'
+
+  beforeEach(() => {
+    setSession({ account: account(), selfName: 'self' })
+    vi.mocked(noteSupportHumanSend).mockClear()
+  })
+
+  function emitOutgoing(threadId: string, messageId: string): void {
+    handleStreamEvent(event('message.committed', {
+      threadId,
+      direction: 'outgoing',
+      origin: 'live',
+      messageId,
+    }))
+  }
+
+  it('keeps a recognised local send out of both human-anchor writers', () => {
+    const noteHumanSend = vi.fn()
+    const isOwnSend = vi.fn(({ messageId }: { messageId: string }) => (
+      messageId === 'own-group' || messageId === 'own-direct'
+    ))
+    registerSupportGroupAuto({ noteIncoming: vi.fn(), noteHumanSend, isOwnSend })
+
+    emitOutgoing(room, 'own-group')
+    emitOutgoing(direct, 'own-direct')
+
+    expect(noteHumanSend).not.toHaveBeenCalled()
+    expect(noteSupportHumanSend).not.toHaveBeenCalled()
+    expect(isOwnSend).toHaveBeenCalledTimes(2)
+  })
+
+  it('writes both anchors when no local send identity matches', () => {
+    const noteHumanSend = vi.fn()
+    registerSupportGroupAuto({
+      noteIncoming: vi.fn(),
+      noteHumanSend,
+      isOwnSend: () => false,
+    })
+
+    emitOutgoing(room, 'person-group')
+    emitOutgoing(direct, 'person-direct')
+
+    expect(noteHumanSend).toHaveBeenCalledTimes(1)
+    expect(noteHumanSend).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'account-1', threadId: room }))
+    expect(noteSupportHumanSend).toHaveBeenCalledTimes(1)
+    expect(noteSupportHumanSend).toHaveBeenCalledWith('account-1', direct, expect.any(Number))
+  })
+
+  it('writes both anchors when the local send lookup throws', () => {
+    const noteHumanSend = vi.fn()
+    registerSupportGroupAuto({
+      noteIncoming: vi.fn(),
+      noteHumanSend,
+      isOwnSend: () => { throw new Error('storage unavailable') },
+    })
+
+    emitOutgoing(room, 'unverified-group')
+    emitOutgoing(direct, 'unverified-direct')
+
+    expect(noteHumanSend).toHaveBeenCalledTimes(1)
+    expect(noteSupportHumanSend).toHaveBeenCalledTimes(1)
+  })
+
+  it('recognises a persisted send after its runtime and module are rebuilt', async () => {
+    recordOwnSendPending({ accountId: 'account-1', groupId: room, intentId: 'intent-group', clientId: 'client-group' })
+    noteSendUpdate({ id: 'intent-group', localMessageId: 'reloaded-group' })
+    recordOwnSendPending({ accountId: 'account-1', groupId: '', intentId: 'intent-direct', clientId: 'client-direct' })
+    noteSendUpdate({ clientId: 'client-direct', localMessageId: 'reloaded-direct' })
+
+    vi.resetModules()
+    const reloadedGroup = await import('../support-group-auto')
+    const reloadedSupport = await import('../support-auto')
+    const reloadedState = await import('./state')
+    const reloadedEngine = await import('./engine')
+    vi.mocked(reloadedSupport.noteSupportHumanSend).mockClear()
+    reloadedState.setSession({ account: account(), selfName: 'self' })
+
+    reloadedEngine.handleStreamEvent(event('message.committed', {
+      threadId: room,
+      direction: 'outgoing',
+      origin: 'live',
+      messageId: 'reloaded-group',
+    }))
+    reloadedEngine.handleStreamEvent(event('message.committed', {
+      threadId: direct,
+      direction: 'outgoing',
+      origin: 'live',
+      messageId: 'reloaded-direct',
+    }))
+
+    expect(reloadedGroup.isOwnSend({ accountId: 'account-1', threadId: room, messageId: 'reloaded-group' })).toBe(true)
+    expect(reloadedSupport.noteSupportHumanSend).not.toHaveBeenCalled()
+    expect(window.localStorage.getItem(humanAtStorageKey('account-1'))).toBeNull()
   })
 })
