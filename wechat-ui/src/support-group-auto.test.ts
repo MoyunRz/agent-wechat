@@ -75,6 +75,8 @@ type HumanSendInput = { accountId: string, threadId: string, at: number }
 type Seam = {
   noteIncoming: (input: SeamInput) => void
   noteHumanSend: (input: HumanSendInput) => void
+  isOwnSend: (input: { accountId: string, threadId: string, messageId: string }) => boolean
+  noteSendUpdate: (intent: Record<string, unknown>) => void
 }
 
 /** The seam the module installed for itself at import time. */
@@ -266,7 +268,22 @@ describe('module isolation', () => {
     // document or storage read survives anywhere in the shipped source.
     for (const pattern of [/support-group-sends/, /groupLedgerStorageKey/, /GroupSendLedger/, /loadGroupLedger/, /GROUP_LEDGER_VERSION/])
       expect(source).not.toMatch(pattern)
-    expect(source).not.toMatch(/sendText\s*\(|setTimeout|setInterval/)
+    // Stage 1's "never sends" pin is intentionally superseded by stage 3c.
+    expect(source).not.toMatch(/rules\.A2\b|\.A2\b/)
+    const sendCallSites = source.match(/wechatApi\.sendText\b/g) ?? []
+    expect(sendCallSites).toHaveLength(1)
+    expect(source.indexOf('wechatApi.sendText')).toBeGreaterThan(source.indexOf('async function evaluateIncoming('))
+    expect(source).not.toMatch(/setInterval\s*\(/)
+    const generateStart = source.indexOf('async function generateGroupReply(')
+    const sleepStart = source.indexOf('function groupSendSleep(', generateStart)
+    const sleepEnd = source.indexOf('function pollGroupSend(', sleepStart)
+    expect(generateStart).toBeGreaterThan(-1)
+    expect(sleepStart).toBeGreaterThan(generateStart)
+    expect(sleepEnd).toBeGreaterThan(sleepStart)
+    for (const match of source.matchAll(/setTimeout\s*\(/g)) {
+      const timerIndex = match.index ?? -1
+      expect(timerIndex >= generateStart && timerIndex < sleepStart || timerIndex >= sleepStart && timerIndex < sleepEnd).toBe(true)
+    }
     // HARD RULE C3.2 plus contract C12.2-5: the group module writes the human anchor
     // from exactly one place — the seam's human-send entry point — and it never
     // widens that document. Every other call site would let a non-human path anchor
@@ -306,19 +323,22 @@ describe('module isolation', () => {
       'groupSentScopes',
       'installGroupAuto',
       'isGroupHumanHoldActive',
+      'isOwnSend',
       'loadGroupAutoRuntime',
       'normalizeQuestionText',
+      'noteSendUpdate',
       'recordGroupQuestion',
       'recordGroupSend',
+      'recordOwnSendPending',
     ])
   })
 
-  it('registers one seam with the incoming and human-send entry points', () => {
+  it('registers one seam with the incoming, human-send and local-send entry points', () => {
     expect(importRegistrations).toBe(1)
     expect(importSeam).toBeTruthy()
     // C12.2-5: the human anchor for a group has exactly one seam entry point, and it
     // is installed with the incoming one, so no second production path can appear.
-    expect(Object.keys(importSeam ?? {})).toEqual(['noteIncoming', 'noteHumanSend'])
+    expect(Object.keys(importSeam ?? {})).toEqual(['noteIncoming', 'noteHumanSend', 'isOwnSend', 'noteSendUpdate'])
     expect(typeof importSeam?.noteHumanSend).toBe('function')
     expect(groupAuto.GROUP_MESSAGE_LIST_LIMIT).toBe(20)
     expect(groupAuto.MENTIONS_STATE_KNOWN).toBe('known')
@@ -732,7 +752,7 @@ describe('human send anchor (C12.2-5 production write path)', () => {
     expect(Object.keys(window.localStorage).sort()).toEqual([key])
     expect(JSON.parse(String(rawAnchor()))).toEqual({ version: 1, threads: { [GROUP]: NOW } })
     expect(groupAuto.groupSentScopes(ACCOUNT, GROUP)).toEqual({ groupSentAt: [], accountGroupSentAt: [] })
-    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {}, ownSends: [] })
   })
 
   it('rejects a blank account, a blank group id and whitespace-only ids without storing', () => {
@@ -754,31 +774,163 @@ describe('human send anchor (C12.2-5 production write path)', () => {
     expect(window.localStorage.length).toBe(0)
   })
 
-  /**
-   * C7-b, pinned in the shipped source: the engine's outgoing branch keeps its
-   * `origin !== 'local_send'` guard ahead of the group split, so the AI's own send can
-   * never reach either human-anchor writer. A behavioural assertion cannot cover this
-   * here (the engine module is mocked to the seam registration alone), and no internal
-   * step list may be exported for it, so the shipped code is read instead.
-   */
-  it('is reached only through the engine guard that excludes the AI own send', () => {
+  it('checks the send identity before either human-anchor writer', () => {
     const here = dirname(fileURLToPath(import.meta.url))
     const engineSource = readFileSync(resolve(here, 'store/engine.ts'), 'utf8')
-    const branch = engineSource.indexOf("event.data.origin !== 'local_send'")
+    const identity = engineSource.indexOf('groupAutoSeam?.isOwnSend?.({')
     const groupCall = engineSource.indexOf('noteSupportGroupHumanSend({')
     const directCall = engineSource.indexOf('noteSupportHumanSend(accountId, threadId, at)')
-    expect(branch).toBeGreaterThan(-1)
-    expect(groupCall).toBeGreaterThan(branch)
-    expect(directCall).toBeGreaterThan(branch)
-    // The guard is the condition of the block that holds both writers, so it runs
-    // first: nothing between them opens a second, unguarded entry point.
-    const between = engineSource.slice(branch, groupCall)
-    expect(between.match(/if \(accountId &&/g) ?? []).toHaveLength(0)
+    expect(identity).toBeGreaterThan(-1)
+    expect(groupCall).toBeGreaterThan(identity)
+    expect(directCall).toBeGreaterThan(identity)
     // Exactly one group human-send call site exists in the engine.
     expect(engineSource.split('noteSupportGroupHumanSend(').length - 1).toBe(2)
     // The seam entry point stays optional, so an unregistered or partial seam is a no-op.
     expect(engineSource).toMatch(/noteHumanSend\?\(input: SupportGroupHumanSendInput\)/)
     expect(engineSource).toMatch(/groupAutoSeam\?\.noteHumanSend\?\.\(input\)/)
+  })
+})
+
+describe('local send identity', () => {
+  const atClock = <T>(at: number, read: () => T): T => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(at)
+    try {
+      return read()
+    }
+    finally {
+      clock.mockRestore()
+    }
+  }
+
+  it('persists a pending send, backfills its daemon identity and exposes the lookup', () => {
+    resetGroupState()
+    atClock(NOW, () => groupAuto.recordOwnSendPending({
+      accountId: ACCOUNT,
+      groupId: GROUP,
+      intentId: 'intent-1',
+      clientId: 'client-1',
+    }))
+
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT).ownSends).toEqual([{
+      groupId: GROUP,
+      intentId: 'intent-1',
+      clientId: 'client-1',
+      at: NOW,
+    }])
+    atClock(NOW + MINUTE, () => groupAuto.noteSendUpdate({
+      id: 'intent-1',
+      accountId: ACCOUNT,
+      localMessageId: 'message-1',
+    }))
+
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT).ownSends).toEqual([{
+      groupId: GROUP,
+      intentId: 'intent-1',
+      clientId: 'client-1',
+      localMessageId: 'message-1',
+      at: NOW,
+    }])
+    atClock(NOW + MINUTE, () => {
+      expect(latestSeam().isOwnSend({
+        accountId: ACCOUNT,
+        threadId: GROUP,
+        messageId: 'message-1',
+      })).toBe(true)
+      expect(groupAuto.isOwnSend({
+        accountId: ACCOUNT,
+        threadId: 'another@chatroom',
+        messageId: 'message-1',
+      })).toBe(false)
+      expect(groupAuto.isOwnSend({
+        accountId: 'another-account',
+        threadId: GROUP,
+        messageId: 'message-1',
+      })).toBe(false)
+    })
+  })
+
+  it('matches a direct send after the accounted intent backfill and ignores unknown updates', () => {
+    resetGroupState()
+    atClock(NOW, () => groupAuto.recordOwnSendPending({
+      accountId: ACCOUNT,
+      groupId: '',
+      intentId: 'intent-direct',
+      clientId: 'client-direct',
+    }))
+    atClock(NOW + MINUTE, () => latestSeam().noteSendUpdate({
+      clientId: 'client-direct',
+      localMessageId: 'message-direct',
+    }))
+    expect(atClock(NOW + MINUTE, () => groupAuto.isOwnSend({
+      accountId: ACCOUNT,
+      threadId: 'any-direct-thread',
+      messageId: 'message-direct',
+    }))).toBe(true)
+
+    const before = window.localStorage.getItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))
+    atClock(NOW + 2 * MINUTE, () => groupAuto.noteSendUpdate({
+      id: 'unknown-intent',
+      clientId: 'unknown-client',
+      accountId: ACCOUNT,
+      localMessageId: 'unknown-message',
+    }))
+    expect(window.localStorage.getItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))).toBe(before)
+  })
+
+  it('expires completed sends after 24 hours but retains an unidentified pending send', () => {
+    resetGroupState()
+    atClock(NOW, () => groupAuto.recordOwnSendPending({
+      accountId: ACCOUNT,
+      groupId: GROUP,
+      intentId: 'complete-me',
+      clientId: 'complete-client',
+    }))
+    atClock(NOW, () => groupAuto.noteSendUpdate({ id: 'complete-me', localMessageId: 'complete-message' }))
+    atClock(NOW, () => groupAuto.recordOwnSendPending({
+      accountId: ACCOUNT,
+      groupId: GROUP,
+      intentId: 'still-pending',
+      clientId: 'pending-client',
+    }))
+
+    const afterDay = NOW + 24 * 60 * MINUTE + 1
+    expect(atClock(afterDay, () => groupAuto.isOwnSend({
+      accountId: ACCOUNT,
+      threadId: GROUP,
+      messageId: 'complete-message',
+    }))).toBe(false)
+    atClock(afterDay, () => groupAuto.recordOwnSendPending({
+      accountId: ACCOUNT,
+      groupId: GROUP,
+      intentId: 'after-expiry',
+      clientId: 'after-expiry-client',
+    }))
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT).ownSends.map(entry => entry.intentId))
+      .toEqual(['after-expiry', 'still-pending'])
+  })
+
+  it('keeps the newest 200 own-send records and fails closed on damaged input', () => {
+    resetGroupState()
+    for (let index = 0; index < 205; index += 1) {
+      atClock(NOW + index, () => groupAuto.recordOwnSendPending({
+        accountId: ACCOUNT,
+        groupId: GROUP,
+        intentId: `intent-${index}`,
+        clientId: `client-${index}`,
+      }))
+    }
+    const records = groupAuto.loadGroupAutoRuntime(ACCOUNT).ownSends
+    expect(records).toHaveLength(200)
+    expect(records[0]?.intentId).toBe('intent-204')
+    expect(records.at(-1)?.intentId).toBe('intent-5')
+
+    for (const input of [
+      { accountId: '', threadId: GROUP, messageId: 'message-1' },
+      { accountId: ACCOUNT, threadId: '', messageId: 'message-1' },
+      { accountId: ACCOUNT, threadId: GROUP, messageId: '' },
+    ])
+      expect(groupAuto.isOwnSend(input)).toBe(false)
+    expect(() => groupAuto.noteSendUpdate({} as never)).not.toThrow()
   })
 })
 
@@ -848,7 +1000,7 @@ describe('PRD C7-c keyword hold', () => {
     holdGroup(GROUP, other)
     expect(groupAuto.isGroupHumanHoldActive(other, GROUP)).toBe(true)
     expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, GROUP)).toBe(false)
-    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {}, ownSends: [] })
     const key = groupAuto.groupAutoRuntimeStorageKey(other)
     expect(Object.keys(window.localStorage)).toEqual([key])
     window.localStorage.setItem(key, JSON.stringify({ version: 1, holds: { [GROUP]: 'keyword' }, keywords: { [GROUP]: '退款' } }))
@@ -856,13 +1008,13 @@ describe('PRD C7-c keyword hold', () => {
     for (const broken of ['{not json', '', '[]', '"x"', 'null'])
       window.localStorage.setItem(key, broken)
     expect(() => groupAuto.loadGroupAutoRuntime(other)).not.toThrow()
-    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {}, ownSends: [] })
     expect(groupAuto.isGroupHumanHoldActive(other, GROUP)).toBe(false)
     expect(groupAuto.groupHumanHoldKeyword(other, GROUP)).toBeNull()
     expect(groupAuto.groupPauseState({ accountId: other, groupId: GROUP, now: NOW })).toBe('live')
     // An unknown version, an unknown cause and a blank group id all read empty.
     window.localStorage.setItem(key, JSON.stringify({ version: 99, holds: { [GROUP]: 'keyword' } }))
-    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {}, ownSends: [] })
     window.localStorage.setItem(key, JSON.stringify({
       version: 1,
       holds: { '': 'keyword', [GROUP]: 'forever', 'ok@chatroom': 'keyword' },
@@ -870,13 +1022,13 @@ describe('PRD C7-c keyword hold', () => {
       rules: { C7: { enabled: true, pause: 'manual' } },
       threads: { [GROUP]: NOW },
     }))
-    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: { 'ok@chatroom': 'keyword' }, keywords: {}, dedup: {} })
+    expect(groupAuto.loadGroupAutoRuntime(other)).toEqual({ version: 1, holds: { 'ok@chatroom': 'keyword' }, keywords: {}, dedup: {}, ownSends: [] })
     // Nothing here writes the rules document or the anchor document.
     expect(window.localStorage.getItem(humanAtStorageKey(other))).toBeNull()
     holdGroup(GROUP, other)
     // The runtime document is the only place the group module writes, and it now also
     // carries the C6 watermarks — still exactly one document under this key.
-    expect(Object.keys(JSON.parse(window.localStorage.getItem(key)!) as Record<string, unknown>).sort()).toEqual(['dedup', 'holds', 'keywords', 'version'])
+    expect(Object.keys(JSON.parse(window.localStorage.getItem(key)!) as Record<string, unknown>).sort()).toEqual(['dedup', 'holds', 'keywords', 'ownSends', 'version'])
   })
 })
 
@@ -979,7 +1131,7 @@ describe('shared send ledger (group side)', () => {
     // thread and customer buckets, is not the group side's to erase.
     groupAuto.clearGroupLedger(ACCOUNT)
     expect(window.localStorage.getItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT))).toBeNull()
-    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {}, ownSends: [] })
     expect(groupAuto.isGroupHumanHoldActive(ACCOUNT, GROUP)).toBe(false)
     expect(window.localStorage.getItem(sentLedgerStorageKey(ACCOUNT))).not.toBeNull()
     expect(loadSentLedger(ACCOUNT, NOW).groups[GROUP]).toEqual([NOW])
@@ -1058,7 +1210,7 @@ describe('shared send ledger (group side)', () => {
 
     // Damaged runtime bytes still read empty, and the send feed is unaffected.
     window.localStorage.setItem(groupAuto.groupAutoRuntimeStorageKey(ACCOUNT), '{not json')
-    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {} })
+    expect(groupAuto.loadGroupAutoRuntime(ACCOUNT)).toEqual({ version: 1, holds: {}, keywords: {}, dedup: {}, ownSends: [] })
     groupAuto.recordGroupSend({ accountId: ACCOUNT, groupId: GROUP, at: NOW }, NOW)
     expect(groupAuto.groupSentScopes(ACCOUNT, GROUP, NOW)).toEqual({ groupSentAt: [NOW], accountGroupSentAt: [NOW] })
   })

@@ -1,5 +1,8 @@
 // Side-effect import: applies the stored light/dark theme before the first paint.
 import './theme-boot'
+// Side-effect import: registers the group auto seam at boot; the rules drawer is
+// lazily loaded, so relying on it would register the seam only on first open.
+import './support-group-auto'
 import { createRoot } from 'react-dom/client'
 import App from './App'
 import { initHubAuth } from './api'
