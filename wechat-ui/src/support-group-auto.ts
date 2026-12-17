@@ -30,13 +30,26 @@
  */
 
 import { wechatApi } from './api'
+import { memberMentionLabel } from './members'
 import { clearHumanMessage, lastHumanAt, recordHumanMessage } from './support-human-at'
 import { resolveGroupMentionHit } from './support-group-mention'
-import { appendPauseSkip } from './support-records'
+import { appendActionRecord, appendPauseSkip } from './support-records'
 import type { FrequencyLayer } from './support-risk'
-import { checkFrequency, countWithinWindow, groupFrequencyLimits, hitHumanKeyword, isHumanPauseActive } from './support-risk'
+import {
+  allowsAutoSendByWorkHours,
+  checkAutoReplyOutput,
+  checkFrequency,
+  countWithinWindow,
+  groupFrequencyLimits,
+  hitHumanKeyword,
+  isHumanPauseActive,
+  isQuietHours,
+} from './support-risk'
 import type { SupportRulesDocument } from './support-rules'
 import { getSupportRulesSnapshot, hasEnabledAutoSwitch, mentionAllAckKey } from './support-rules'
+import { buildDraftMessages, effectivePrompt, getSupportSnapshot } from './support'
+import { supportAiConfigured, supportAiGate } from './support-ai-config'
+import type { SupportAiGate } from './support-ai-config'
 import {
   SENT_BUCKET_LIMIT,
   SENT_LEDGER_RETENTION_MS,
@@ -44,7 +57,7 @@ import {
   sentScopes,
 } from './support-sent-ledger'
 import { registerSupportGroupAuto, type SupportGroupHumanSendInput, type SupportGroupIncomingInput } from './store/engine'
-import type { Message, SendIntent } from './types'
+import type { GroupMember, Message, SendIntent, TextMentions } from './types'
 
 /** Recent window re-read to get the authoritative stored message for this arrival. */
 export const GROUP_MESSAGE_LIST_LIMIT = 20
@@ -62,6 +75,11 @@ const DEFAULT_DEDUP_MINUTES = 10
 const DEFAULT_PAUSE_MINUTES = 5
 const OWN_SEND_RETENTION_MS = 24 * 60 * MINUTE_MS
 const OWN_SEND_LIMIT = 200
+const AI_FIRST_TOKEN_TIMEOUT_MS = 20_000
+const AI_TOTAL_TIMEOUT_MS = 120_000
+const SEND_POLL_ATTEMPTS = 40
+const SEND_TERMINAL_STATES = new Set(['accepted', 'failed', 'needs_review', 'cancelled'])
+const ATTEMPTED_GROUP_SEND_KEYS = new Set<string>()
 
 /** Key of one account's runtime state; the only reader/writer is this module. */
 export function groupAutoRuntimeStorageKey(accountId: string): string {
@@ -128,6 +146,19 @@ export type GroupRejectReason =
   | 'duplicate_question'
   | 'limited_group'
   | 'limited_account'
+  | 'quiet_hours'
+  | 'outside_work_hours'
+  | 'ai_not_configured'
+  | 'generation_failed'
+  | 'empty'
+  | 'too_long'
+  | 'has_link'
+  | 'has_contact'
+  | 'sender_unknown'
+  | 'sender_unresolved'
+  | 'duplicate_intent'
+  | 'send_failed'
+  | 'needs_review'
 
 export type GroupArrivalDecision =
   | { allow: false, reason: GroupRejectReason }
@@ -472,6 +503,13 @@ export function recordGroupQuestion(input: { accountId: string, groupId: string,
   writeRuntime(accountId, document)
 }
 
+function rememberGroupSendAttempt(intentId: string): boolean {
+  if (!intentId || ATTEMPTED_GROUP_SEND_KEYS.has(intentId))
+    return false
+  ATTEMPTED_GROUP_SEND_KEYS.add(intentId)
+  return true
+}
+
 /**
  * The two arrays `checkFrequency` reads for a group, taken from the shared ledger.
  * `accountGroupSentAt` is the ledger's account-wide `accountSentAt`: a mapping owned
@@ -701,6 +739,236 @@ export const __groupAutoPendingForTests: GroupAutoPendingEntry[] = []
 /** Injectable message read so a test can drive the seam without a daemon. */
 export type GroupAutoDeps = {
   readMessages?: (accountId: string, threadId: string, limit: number) => Promise<readonly Message[]>
+  listGroupMembers?: (accountId: string, groupId: string, limit: number) => Promise<readonly GroupMember[]>
+  aiChat?: (accountId: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<Response>
+  sendText?: (
+    accountId: string,
+    groupId: string,
+    text: string,
+    options: { idempotencyKey: string, mentions?: TextMentions },
+  ) => Promise<SendIntent>
+  getSend?: (accountId: string, sendId: string) => Promise<SendIntent>
+}
+
+type GroupSendActionInput = {
+  accountId: string
+  threadId: string
+  threadName: string
+  messageId: string
+  result: 'success' | 'skipped' | 'failed'
+  reason: string
+}
+
+function recordGroupAction(input: GroupSendActionInput): void {
+  try {
+    if (!input.accountId || !input.threadId || !input.messageId || !input.reason)
+      return
+    appendActionRecord({
+      accountId: input.accountId,
+      masterEnabled: true,
+      record: {
+        type: 'group_reply',
+        objectId: input.threadId,
+        objectName: input.threadName || input.threadId,
+        action: input.result === 'success' ? 'auto_send' : 'auto_reply',
+        result: input.result,
+        reason: input.reason,
+        ...(input.result === 'success'
+          ? { dedupeKey: `group-reply:${input.messageId}` }
+          : { dedupeKey: `${input.reason}:${input.messageId}` }),
+      },
+    })
+  }
+  catch {
+    // Audit failure must not turn a failed send into a successful one.
+  }
+}
+
+function groupStableIdempotencyKey(accountId: string, groupId: string, messageId: string): string {
+  const raw = `group-reply:${accountId}:${groupId}:${messageId}`
+  if (/^[\x21-\x7e]+$/.test(raw) && new TextEncoder().encode(raw).length <= 200)
+    return raw
+  let hash = 0x811c9dc5
+  for (const character of raw) {
+    hash ^= character.codePointAt(0) ?? 0
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return `group-reply:${hash.toString(16).padStart(8, '0')}`
+}
+
+function extractGroupDelta(chunk: Record<string, unknown>): string {
+  const choices = chunk.choices as Array<Record<string, unknown>> | undefined
+  const delta = choices?.[0]?.delta as Record<string, unknown> | undefined
+  return typeof delta?.content === 'string' ? delta.content : ''
+}
+
+function extractGroupMessageContent(payload: Record<string, unknown>): string {
+  const choices = payload.choices as Array<Record<string, unknown>> | undefined
+  const message = choices?.[0]?.message as Record<string, unknown> | undefined
+  return typeof message?.content === 'string' ? message.content : ''
+}
+
+async function consumeGroupCompletion(response: Response, firstToken: () => void): Promise<string> {
+  const contentType = response.headers.get('content-type') ?? ''
+  if (!contentType.includes('text/event-stream'))
+    return extractGroupMessageContent(await response.json() as Record<string, unknown>)
+  const reader = response.body?.getReader()
+  if (!reader)
+    throw new Error('AI response stream is unavailable')
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let text = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done)
+      break
+    buffer += decoder.decode(value, { stream: true })
+    let index = buffer.indexOf('\n')
+    while (index >= 0) {
+      const line = buffer.slice(0, index).trim()
+      buffer = buffer.slice(index + 1)
+      index = buffer.indexOf('\n')
+      if (!line.startsWith('data:'))
+        continue
+      const data = line.slice(5).trim()
+      if (data === '[DONE]')
+        return text
+      try {
+        const delta = extractGroupDelta(JSON.parse(data) as Record<string, unknown>)
+        if (delta) {
+          firstToken()
+          text += delta
+        }
+      }
+      catch {
+        // Ignore comments, keep-alives and non-JSON data lines.
+      }
+    }
+  }
+  return text
+}
+
+async function generateGroupReply(input: {
+  accountId: string
+  doc: SupportRulesDocument
+  groupId: string
+  messages: readonly Message[]
+  gate: SupportAiGate
+  deps: GroupAutoDeps
+}): Promise<string> {
+  const { accountId, doc, groupId, messages, gate, deps } = input
+  const row = groupRowFor(doc, groupId)
+  const groupPrompt = row?.prompt?.trim() ?? ''
+  const systemPrompt = groupPrompt || effectivePrompt(getSupportSnapshot(accountId), '')
+  const requestMessages = buildDraftMessages({ messages, systemPrompt })
+  const controller = new AbortController()
+  let firstTokenSeen = false
+  let firstTokenTimer: ReturnType<typeof setTimeout> | null = null
+  const totalTimer = setTimeout(() => controller.abort(), AI_TOTAL_TIMEOUT_MS)
+  try {
+    firstTokenTimer = setTimeout(() => {
+      if (!firstTokenSeen)
+        controller.abort()
+    }, AI_FIRST_TOKEN_TIMEOUT_MS)
+    const response = await (deps.aiChat ?? wechatApi.aiChatCompletions)(accountId, {
+      model: gate.model,
+      stream: true,
+      messages: requestMessages,
+      ...(gate.reasoning ? { reasoning_effort: gate.reasoning } : {}),
+    }, controller.signal)
+    return await consumeGroupCompletion(response, () => {
+      firstTokenSeen = true
+      if (firstTokenTimer !== null) {
+        clearTimeout(firstTokenTimer)
+        firstTokenTimer = null
+      }
+    })
+  }
+  finally {
+    clearTimeout(totalTimer)
+    if (firstTokenTimer !== null)
+      clearTimeout(firstTokenTimer)
+  }
+}
+
+function groupSendSleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function pollGroupSend(input: {
+  accountId: string
+  sendId: string
+  deps: GroupAutoDeps
+}): Promise<SendIntent | null> {
+  const { accountId, sendId, deps } = input
+  let latest: SendIntent | null = null
+  for (let attempt = 0; attempt < SEND_POLL_ATTEMPTS; attempt += 1) {
+    if (attempt > 0)
+      await groupSendSleep(attempt < 5 ? 150 : 700)
+    try {
+      latest = await (deps.getSend ?? wechatApi.getSend)(accountId, sendId)
+    }
+    catch {
+      continue
+    }
+    if (SEND_TERMINAL_STATES.has(latest.state))
+      return latest
+  }
+  return latest
+}
+
+function reconcileGroupOwnSend(input: {
+  accountId: string
+  groupId: string
+  intentId: string
+  placeholderIntentId: string
+  clientId: string | null
+}): void {
+  try {
+    const accountId = input.accountId
+    const intentId = input.intentId.trim()
+    const placeholderIntentId = input.placeholderIntentId.trim()
+    const requestedClientId = input.clientId?.trim() ?? ''
+    if (!accountId || (!intentId && !placeholderIntentId))
+      return
+    const now = finiteStamp(Date.now(), 0)
+    const document = readRuntime(accountId, now)
+    const existing = document.ownSends.find(entry => (
+      entry.intentId === placeholderIntentId
+      || (intentId !== '' && entry.intentId === intentId)
+      || (requestedClientId !== '' && entry.clientId === requestedClientId)
+    ))
+    if (!existing)
+      return
+    const finalIntentId = intentId || existing.intentId
+    const finalClientId = requestedClientId || existing.clientId
+    const isDuplicate = (entry: typeof existing): boolean => (
+      entry.intentId === placeholderIntentId
+      || (intentId !== '' && entry.intentId === intentId)
+      || (requestedClientId !== '' && entry.clientId === requestedClientId)
+      || entry.intentId === finalIntentId
+    )
+    if (
+      existing.intentId === finalIntentId
+      && existing.clientId === finalClientId
+      && !document.ownSends.some(entry => entry !== existing && isDuplicate(entry))
+    )
+      return
+    const rewritten = {
+      ...existing,
+      intentId: finalIntentId,
+      clientId: finalClientId,
+    }
+    document.ownSends = document.ownSends
+      .filter(entry => entry !== existing && !isDuplicate(entry))
+      .concat(rewritten)
+      .sort((left, right) => right.at - left.at)
+      .slice(0, OWN_SEND_LIMIT)
+    writeRuntime(accountId, document)
+  }
+  catch {
+    // Sending already started: bookkeeping failure must not escape.
+  }
 }
 
 /** Ruling-1 trail for a group arrival that reached the paused master switch. */
@@ -753,6 +1021,162 @@ async function evaluateIncoming(input: SupportGroupIncomingInput, deps: GroupAut
     })
     if (decision.allow)
       __groupAutoPendingForTests.push({ accountId, groupId: threadId, messageId, at: input.at, reason: decision.reason })
+    if (!decision.allow)
+      return
+    if (!message)
+      return
+    const intentKey = groupStableIdempotencyKey(accountId, threadId, messageId)
+    if (!rememberGroupSendAttempt(intentKey)) {
+      recordGroupAction({
+        accountId,
+        threadId,
+        threadName: input.threadName || threadId,
+        messageId,
+        result: 'skipped',
+        reason: 'duplicate_intent',
+      })
+      return
+    }
+    try {
+      const generateDoc = getSupportRulesSnapshot(accountId)
+      const generationClock = Date.now()
+      if (isQuietHours(generationClock, generateDoc.rules.A9)) {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'skipped', reason: 'quiet_hours' })
+        return
+      }
+      if (!allowsAutoSendByWorkHours(generationClock, generateDoc.rules.A8)) {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'skipped', reason: 'outside_work_hours' })
+        return
+      }
+      if (!supportAiConfigured(accountId)) {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'skipped', reason: 'ai_not_configured' })
+        return
+      }
+      const gate = supportAiGate(accountId)
+      if (!gate.model) {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'skipped', reason: 'ai_not_configured' })
+        return
+      }
+      let recentForAi: readonly Message[] = []
+      try {
+        const read = deps.readMessages ?? (async (): Promise<readonly Message[]> => (await wechatApi.listMessages(accountId, threadId, 50)).items)
+        recentForAi = await read(accountId, threadId, 50)
+      }
+      catch {
+        recentForAi = []
+      }
+      let reply = ''
+      try {
+        reply = await generateGroupReply({
+          accountId,
+          doc: generateDoc,
+          groupId: threadId,
+          messages: recentForAi,
+          gate,
+          deps,
+        })
+      }
+      catch {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'failed', reason: 'generation_failed' })
+        return
+      }
+      const outputCheck = checkAutoReplyOutput(reply, generateDoc.rules.A7)
+      if (!outputCheck.ok) {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'failed', reason: outputCheck.reason })
+        return
+      }
+      let finalText = outputCheck.text
+      let mentions: TextMentions | undefined
+      if (generateDoc.rules.C4 !== false) {
+        const senderId = message.senderId?.trim() ?? ''
+        if (!senderId) {
+          recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'skipped', reason: 'sender_unknown' })
+          return
+        }
+        let members: readonly GroupMember[] = []
+        try {
+          members = await (deps.listGroupMembers ?? (async (): Promise<readonly GroupMember[]> => (await wechatApi.listGroupMembers(accountId, threadId, 50)).items))(accountId, threadId, 50)
+        }
+        catch {
+          members = []
+        }
+        const member = members.find(item => item?.id === senderId) ?? null
+        const label = member ? memberMentionLabel(member) : ''
+        if (!label) {
+          recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'skipped', reason: 'sender_unresolved' })
+          return
+        }
+        const prefix = `@${label}\u2005`
+        finalText = prefix + outputCheck.text
+        mentions = {
+          userIds: [senderId],
+          positions: [{ start: 0, end: prefix.length, index: 0 }],
+        }
+      }
+      const recheckClock = Date.now()
+      const recheckDoc = getSupportRulesSnapshot(accountId)
+      let recheckMessage: Message | null = null
+      try {
+        const recheckRead = deps.readMessages ?? (async (): Promise<readonly Message[]> => (await wechatApi.listMessages(accountId, threadId, 50)).items)
+        const recheckItems = await recheckRead(accountId, threadId, 50)
+        recheckMessage = (Array.isArray(recheckItems) ? recheckItems : []).find(item => item?.id === messageId) ?? null
+      }
+      catch {
+        recheckMessage = null
+      }
+      const redecision = decideGroupArrival({
+        doc: recheckDoc,
+        accountId,
+        groupId: threadId,
+        message: recheckMessage,
+        now: recheckClock,
+        scopes: {
+          ...groupSentScopes(accountId, threadId, recheckClock),
+          dedup: readRuntime(accountId, recheckClock).dedup,
+        },
+        ackAccount: recheckDoc.acknowledged[mentionAllAckKey()] === true,
+        ackGroup: recheckDoc.acknowledged[mentionAllAckKey(threadId)] === true,
+      })
+      if (!redecision.allow) {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'skipped', reason: redecision.reason })
+        return
+      }
+      recordOwnSendPending({ accountId, groupId: threadId, intentId: intentKey, clientId: intentKey })
+      let intent: SendIntent
+      try {
+        intent = await (deps.sendText ?? wechatApi.sendText)(accountId, threadId, finalText, {
+          idempotencyKey: intentKey,
+          ...(mentions ? { mentions } : {}),
+        })
+        reconcileGroupOwnSend({
+          accountId,
+          groupId: threadId,
+          intentId: intent.id,
+          placeholderIntentId: intentKey,
+          clientId: intent.clientId,
+        })
+        if (!SEND_TERMINAL_STATES.has(intent.state))
+          intent = (await pollGroupSend({ accountId, sendId: intent.id, deps })) ?? intent
+      }
+      catch {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'failed', reason: 'needs_review' })
+        return
+      }
+      if (intent.state === 'accepted') {
+        recordGroupSend({ accountId, groupId: threadId, at: Date.now() })
+        recordGroupQuestion({ accountId, groupId: threadId, text: message.body ?? '' })
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'success', reason: 'sent' })
+        return
+      }
+      if (intent.state === 'failed' || intent.state === 'cancelled') {
+        recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'failed', reason: 'send_failed' })
+        return
+      }
+      recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'failed', reason: 'needs_review' })
+    }
+    catch {
+      recordGroupAction({ accountId, threadId, threadName: input.threadName || threadId, messageId, result: 'failed', reason: 'generation_failed' })
+    }
   }
   catch {
     // The seam runs inside the engine's event handler: nothing may escape from here.

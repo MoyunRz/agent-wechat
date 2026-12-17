@@ -268,7 +268,22 @@ describe('module isolation', () => {
     // document or storage read survives anywhere in the shipped source.
     for (const pattern of [/support-group-sends/, /groupLedgerStorageKey/, /GroupSendLedger/, /loadGroupLedger/, /GROUP_LEDGER_VERSION/])
       expect(source).not.toMatch(pattern)
-    expect(source).not.toMatch(/sendText\s*\(|setTimeout|setInterval/)
+    // Stage 1's "never sends" pin is intentionally superseded by stage 3c.
+    expect(source).not.toMatch(/rules\.A2\b|\.A2\b/)
+    const sendCallSites = source.match(/wechatApi\.sendText\b/g) ?? []
+    expect(sendCallSites).toHaveLength(1)
+    expect(source.indexOf('wechatApi.sendText')).toBeGreaterThan(source.indexOf('async function evaluateIncoming('))
+    expect(source).not.toMatch(/setInterval\s*\(/)
+    const generateStart = source.indexOf('async function generateGroupReply(')
+    const sleepStart = source.indexOf('function groupSendSleep(', generateStart)
+    const sleepEnd = source.indexOf('function pollGroupSend(', sleepStart)
+    expect(generateStart).toBeGreaterThan(-1)
+    expect(sleepStart).toBeGreaterThan(generateStart)
+    expect(sleepEnd).toBeGreaterThan(sleepStart)
+    for (const match of source.matchAll(/setTimeout\s*\(/g)) {
+      const timerIndex = match.index ?? -1
+      expect(timerIndex >= generateStart && timerIndex < sleepStart || timerIndex >= sleepStart && timerIndex < sleepEnd).toBe(true)
+    }
     // HARD RULE C3.2 plus contract C12.2-5: the group module writes the human anchor
     // from exactly one place — the seam's human-send entry point — and it never
     // widens that document. Every other call site would let a non-human path anchor
