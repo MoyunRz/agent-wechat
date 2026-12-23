@@ -1,8 +1,18 @@
 # GPUI desktop PoC
 
-A standalone Phase 0 experiment to validate GPUI Kit for replacing the Tauri/React
-desktop frontend. It is not part of the shipped desktop app, release workflow, or
-public interfaces.
+A standalone experiment to validate GPUI Kit for replacing the Tauri/React
+desktop frontend and to build the shared Rust core for later migration phases.
+It is not part of the shipped desktop app, release workflow, or public
+interfaces.
+
+## Layout
+
+- `src/`: GPUI Kit desktop shell (chat view, tray, voice playback adapter and
+  video frame adapter).
+- `crates/wechat-hub-client/`: UI-independent core shared with future frontends:
+  hub `/v1` HTTP/SSE client, desktop config and keyring access, chat state,
+  background task helpers and media helpers. It has no GPUI or Tauri dependency,
+  so its tests run on their own.
 
 ## Why it has its own toolchain pin
 
@@ -18,6 +28,7 @@ cargo check --manifest-path packages/desktop-gpui/Cargo.toml
 cargo fmt --all --check --manifest-path packages/desktop-gpui/Cargo.toml
 cargo clippy --all-targets --locked --manifest-path packages/desktop-gpui/Cargo.toml -- -D warnings
 cargo build --manifest-path packages/desktop-gpui/Cargo.toml
+cargo +1.100.1 test --workspace --locked --manifest-path packages/desktop-gpui/Cargo.toml
 ```
 
 On Linux, building needs the development headers for GTK 3, AppIndicator,

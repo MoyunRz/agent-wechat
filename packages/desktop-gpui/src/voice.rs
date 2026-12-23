@@ -3,16 +3,10 @@
 //! The hub decodes SILK and serves its verified copy as `audio/wav`, so the
 //! desktop client does not carry a second SILK codec or cached audio store.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::{fs::File, io::Write};
 use tempfile::NamedTempFile;
-
-fn validate_wav(bytes: &[u8]) -> Result<()> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        bail!("voice media is not a WAV stream");
-    }
-    Ok(())
-}
+use wechat_hub_client::media::validate_wav;
 
 pub struct VoicePlayer {
     device: Option<rodio::MixerDeviceSink>,
@@ -59,21 +53,5 @@ impl VoicePlayer {
             player.stop();
         }
         self._file = None;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_non_wav_bytes() {
-        assert!(validate_wav(b"#!SILK_V3").is_err());
-        assert!(validate_wav(b"RIFF\x00\x00\x00\x00JUNK").is_err());
-    }
-
-    #[test]
-    fn accepts_wav_header() {
-        assert!(validate_wav(b"RIFF\x24\x00\x00\x00WAVEfmt ").is_ok());
     }
 }

@@ -1,6 +1,7 @@
 //! Read-only access to the shipped desktop app's config and keyring entries.
 //!
-//! The PoC never mutates the official configuration or stored credentials.
+//! Desktop frontends never mutate the official configuration or stored
+//! credentials through this module.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -10,16 +11,17 @@ use std::{
 };
 
 const SERVICE: &str = "io.github.thisnick.agent-wechat";
+/// Environment override that points at a temporary desktop config file.
 pub const CONFIG_OVERRIDE: &str = "AGENT_WECHAT_DESKTOP_CONFIG";
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub id: String,
     pub endpoint: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub installation_id: String,
@@ -99,5 +101,47 @@ pub fn read_key(installation: &str, connection: &str) -> Result<Option<String>> 
         }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => bail!("unlock the system keyring to read the hub access key"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_validation_bounds_length_and_ascii() {
+        assert!(validate_token(&"k".repeat(31)).is_err());
+        assert!(validate_token(&"k".repeat(32)).is_ok());
+        assert!(validate_token(&"k".repeat(1024)).is_ok());
+        assert!(validate_token(&"k".repeat(1025)).is_err());
+        assert!(validate_token(&format!("{} ", "k".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn endpoint_validation_allows_https_and_loopback_http() {
+        for endpoint in [
+            "https://hub.example/",
+            "http://127.0.0.1:18765/",
+            "http://localhost:18765/",
+            "http://[::1]:18765/",
+        ] {
+            let url = reqwest::Url::parse(endpoint).expect("url");
+            assert!(
+                validate_endpoint_url(&url).is_ok(),
+                "{endpoint} should be accepted"
+            );
+        }
+        for endpoint in [
+            "http://hub.example/",
+            "https://hub.example/v1",
+            "https://user@hub.example/",
+            "https://hub.example/?x=1",
+        ] {
+            let url = reqwest::Url::parse(endpoint).expect("url");
+            assert!(
+                validate_endpoint_url(&url).is_err(),
+                "{endpoint} should be rejected"
+            );
+        }
     }
 }

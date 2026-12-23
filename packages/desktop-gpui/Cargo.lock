@@ -209,16 +209,11 @@ dependencies = [
  "fs2",
  "gpui-kit",
  "image",
- "keyring",
- "reqwest",
  "rodio",
- "serde",
- "serde_json",
  "smol",
  "tempfile",
  "tray-icon",
- "uuid",
- "zeroize",
+ "wechat-hub-client",
 ]
 
 [[package]]
@@ -8486,6 +8481,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "wechat-hub-client"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "keyring",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

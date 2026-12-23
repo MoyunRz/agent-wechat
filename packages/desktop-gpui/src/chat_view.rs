@@ -3,12 +3,7 @@
 //! Text is rendered directly from hub data. Color emoji and CJK IME composition
 //! are exercised through `InputState`, which uses GPUI Kit's native text input.
 
-use crate::{
-    hub::{HubClient, LoginAttempt, MediaAsset, Message, Thread, WechatEvent},
-    video,
-    voice::VoicePlayer,
-};
-use anyhow::Context as _;
+use crate::{video, voice::VoicePlayer};
 use gpui_kit::{
     component::{
         ActiveTheme as _,
@@ -24,19 +19,18 @@ use gpui_kit::{
 use smol::channel::{self, Receiver};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tempfile::NamedTempFile;
+use wechat_hub_client::{
+    ChatState, EventEffect, HubClient, LoginAttempt, WechatEvent, config::CONFIG_OVERRIDE,
+    state::stream_error_detail, tasks,
+};
 
 /// Prevent the PoC from sending to a real account unless explicitly enabled.
 const SEND_OPT_IN: &str = "GPUI_POC_SEND";
 
 pub struct ChatView {
     hub: Option<Arc<HubClient>>,
-    account: Option<String>,
+    state: ChatState,
     status: String,
-    threads: Vec<Thread>,
-    selected_thread: Option<String>,
-    messages: Vec<Message>,
-    event_count: usize,
-    last_event: Option<String>,
     login_attempt: Option<LoginAttempt>,
     qr_file: Option<NamedTempFile>,
     voice_player: VoicePlayer,
@@ -74,13 +68,8 @@ impl ChatView {
 
         let mut this = Self {
             hub,
-            account: None,
+            state: ChatState::default(),
             status: initial_status,
-            threads: Vec::new(),
-            selected_thread: None,
-            messages: Vec::new(),
-            event_count: 0,
-            last_event: None,
             login_attempt: None,
             qr_file: None,
             voice_player: VoicePlayer::new(),
@@ -113,27 +102,19 @@ impl ChatView {
                 .background_spawn(async move { hub.list_accounts() })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(accounts) => {
-                    let account = accounts
-                        .iter()
-                        .find(|item| item.authenticated)
-                        .or_else(|| accounts.first())
-                        .map(|item| item.id.clone());
-                    match account {
-                        Some(id) => {
-                            this.status(format!("Hub account: {id}"), cx);
-                            this.account = Some(id);
-                            this.refresh(cx);
-                            this.start_events(cx);
-                            if std::env::var_os("GPUI_POC_QR").is_some()
-                                && std::env::var_os(crate::config::CONFIG_OVERRIDE).is_some()
-                            {
-                                this.start_login(cx);
-                            }
+                Ok(accounts) => match this.state.set_accounts(&accounts) {
+                    Some(id) => {
+                        this.status(format!("Hub account: {id}"), cx);
+                        this.refresh(cx);
+                        this.start_events(cx);
+                        if std::env::var_os("GPUI_POC_QR").is_some()
+                            && std::env::var_os(CONFIG_OVERRIDE).is_some()
+                        {
+                            this.start_login(cx);
                         }
-                        None => this.status("No accounts on this hub", cx),
                     }
-                }
+                    None => this.status("No accounts on this hub", cx),
+                },
                 Err(error) => this.status(format!("Hub request failed: {error:#}"), cx),
             });
         })
@@ -141,30 +122,27 @@ impl ChatView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (Some(hub), Some(account)) = (self.hub.clone(), self.account.clone()) else {
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
             return;
         };
-        let thread = self.selected_thread.clone();
+        let thread = self.state.selected_thread.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let threads = hub.list_threads(&account)?;
-                    let selected = thread.or_else(|| threads.first().map(|item| item.id.clone()));
-                    let messages = match selected.as_deref() {
-                        Some(thread) => hub.list_messages(&account, thread)?,
-                        None => Vec::new(),
-                    };
-                    Ok::<_, anyhow::Error>((threads, selected, messages))
+                    tasks::fetch_snapshot(&hub, &account, thread.as_deref())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok((threads, selected, messages)) => {
-                    this.threads = threads;
-                    this.selected_thread = selected;
-                    this.messages = messages;
+                Ok(snapshot) => {
+                    this.state.apply_snapshot(
+                        snapshot.threads,
+                        snapshot.selected_thread,
+                        snapshot.messages,
+                    );
                     if std::env::var_os("GPUI_POC_VOICE").is_some()
-                        && std::env::var_os(crate::config::CONFIG_OVERRIDE).is_some()
+                        && std::env::var_os(CONFIG_OVERRIDE).is_some()
                         && let Some(id) = this
+                            .state
                             .messages
                             .iter()
                             .find(|message| message.kind == 34)
@@ -181,11 +159,9 @@ impl ChatView {
     }
 
     fn select_thread(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.selected_thread.as_deref() == Some(id.as_str()) {
+        if !self.state.select_thread(id) {
             return;
         }
-        self.selected_thread = Some(id);
-        self.messages.clear();
         cx.notify();
         self.refresh(cx);
     }
@@ -204,8 +180,8 @@ impl ChatView {
         }
         let (Some(hub), Some(account), Some(thread)) = (
             self.hub.clone(),
-            self.account.clone(),
-            self.selected_thread.clone(),
+            self.state.account.clone(),
+            self.state.selected_thread.clone(),
         ) else {
             self.status("Select an account and a thread before sending", cx);
             return;
@@ -229,7 +205,7 @@ impl ChatView {
     }
 
     fn start_login(&mut self, cx: &mut Context<Self>) {
-        let (Some(hub), Some(account)) = (self.hub.clone(), self.account.clone()) else {
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
             self.status("Select an account before starting QR login", cx);
             return;
         };
@@ -237,40 +213,26 @@ impl ChatView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let attempt = hub.start_login(&account)?;
-                    let mut current = attempt.clone();
-                    let mut bytes = None;
-                    for _ in 0..10 {
-                        let generation = current
-                            .result
-                            .get("qrGeneration")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let ready = current
-                            .result
-                            .get("qrAvailable")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                            || current.state == "awaiting_scan";
-                        if ready {
-                            bytes = Some(hub.login_qr(&account, &current.id, generation)?);
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(500));
-                        current = hub.get_login_attempt(&account, &attempt.id)?;
-                    }
-                    Ok::<_, anyhow::Error>((attempt, current, bytes))
+                    tasks::run_login_poll(&hub, &account, 10, Duration::from_millis(500))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok((attempt, current, bytes)) => {
-                    this.login_attempt = Some(attempt);
-                    match bytes {
+                Ok(outcome) => {
+                    this.login_attempt = Some(outcome.attempt);
+                    match outcome.qr_png {
                         Some(png) => {
                             this.install_qr(&png, cx);
-                            this.status(format!("QR login {} ({})", current.id, current.state), cx);
+                            this.status(
+                                format!(
+                                    "QR login {} ({})",
+                                    outcome.current.id, outcome.current.state
+                                ),
+                                cx,
+                            );
                         }
-                        None => this.status(format!("QR not ready ({})", current.state), cx),
+                        None => {
+                            this.status(format!("QR not ready ({})", outcome.current.state), cx)
+                        }
                     }
                 }
                 Err(error) => this.status(format!("QR login failed: {error:#}"), cx),
@@ -295,34 +257,16 @@ impl ChatView {
     }
 
     fn play_voice(&mut self, message_id: String, cx: &mut Context<Self>) {
-        let (Some(hub), Some(account)) = (self.hub.clone(), self.account.clone()) else {
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
             self.status("Select an account before playing voice", cx);
             return;
         };
         self.status("Loading voice media…", cx);
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    let items = hub.lookup_media(&account, std::slice::from_ref(&message_id))?;
-                    let item = items
-                        .into_iter()
-                        .find(|item| item.message_id == message_id)
-                        .context("no media lookup result for message")?;
-                    let asset = select_voice_asset(&item.assets)
-                        .context("no verified voice asset available")?;
-                    let url = asset
-                        .content_url
-                        .as_deref()
-                        .context("voice asset has no content URL")?;
-                    if asset
-                        .content_type
-                        .as_deref()
-                        .is_some_and(|kind| !kind.starts_with("audio/wav"))
-                    {
-                        anyhow::bail!("unsupported voice content type");
-                    }
-                    hub.media_content(url)
-                })
+                .background_spawn(
+                    async move { tasks::fetch_voice_wav(&hub, &account, &message_id) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(wav) => match this.voice_player.play(&wav) {
@@ -385,7 +329,7 @@ impl ChatView {
 
     /// Forwards hub SSE frames from a dedicated OS thread into the foreground.
     fn start_events(&mut self, cx: &mut Context<Self>) {
-        let (Some(hub), Some(account)) = (self.hub.clone(), self.account.clone()) else {
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
             return;
         };
         let (sender, receiver): (_, Receiver<WechatEvent>) = channel::unbounded();
@@ -394,12 +338,7 @@ impl ChatView {
                 if let Err(error) = hub.stream_events(&account, None, |event| {
                     let _ = sender.send_blocking(event);
                 }) {
-                    let _ = sender.send_blocking(WechatEvent {
-                        cursor: String::new(),
-                        kind: "stream.error".into(),
-                        data: serde_json::json!({ "message": format!("{error:#}") }),
-                        created_at: String::new(),
-                    });
+                    let _ = sender.send_blocking(WechatEvent::stream_error(&error));
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -413,22 +352,13 @@ impl ChatView {
     }
 
     fn on_event(&mut self, event: WechatEvent, cx: &mut Context<Self>) {
-        self.event_count += 1;
-        self.last_event = Some(format!(
-            "{} ({}) {}",
-            event.kind, event.cursor, event.created_at
-        ));
-        if event.kind == "stream.error" {
-            let detail = event
-                .data
-                .get("message")
-                .and_then(|value| value.as_str())
-                .unwrap_or("unknown error");
+        let effect = self.state.record_event(&event);
+        if let Some(detail) = stream_error_detail(&event) {
             self.status(
                 format!("Event stream disconnected ({detail}); reconnecting"),
                 cx,
             );
-        } else if event.kind.contains("message") || event.kind.contains("thread") {
+        } else if effect == EventEffect::Refresh {
             self.refresh(cx);
         } else {
             cx.notify();
@@ -516,8 +446,8 @@ impl ChatView {
             .child(Label::new(format!(
                 "{} | SSE events: {} | {}",
                 self.status,
-                self.event_count,
-                self.last_event.as_deref().unwrap_or("no events yet")
+                self.state.event_count,
+                self.state.last_event.as_deref().unwrap_or("no events yet")
             )))
     }
 
@@ -582,7 +512,7 @@ impl ChatView {
             .overflow_y_scrollbar()
             .border_r_1()
             .border_color(colors.border)
-            .children(self.threads.iter().map(|thread| {
+            .children(self.state.threads.iter().map(|thread| {
                 let id = thread.id.clone();
                 let title = thread
                     .display_name
@@ -593,7 +523,7 @@ impl ChatView {
                     .as_ref()
                     .map(|item| item.text.clone())
                     .unwrap_or_default();
-                let selected = self.selected_thread.as_deref() == Some(id.as_str());
+                let selected = self.state.selected_thread.as_deref() == Some(id.as_str());
                 div()
                     .id(SharedString::from(format!("thread-{id}")))
                     .p_2()
@@ -620,54 +550,61 @@ impl ChatView {
             .p_3()
             .gap_2()
             .overflow_y_scrollbar()
-            .children(self.messages.iter().enumerate().map(|(index, message)| {
-                let key = format!(
-                    "message-{index}-{}",
-                    message.created_at.as_deref().unwrap_or("")
-                );
-                let body = message.body.clone().unwrap_or_default();
-                let from = message.direction.clone().unwrap_or_default();
-                let meta = format!("{} {}", from, message.created_at.as_deref().unwrap_or(""));
-                let voice_id = if message.kind == 34 {
-                    Some(message.id.clone())
-                } else {
-                    None
-                };
-                div()
-                    .id(SharedString::from(key.clone()))
-                    .p_2()
-                    .rounded_md()
-                    .bg(colors.muted)
-                    .child(
+            .children(
+                self.state
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .map(|(index, message)| {
+                        let key = format!(
+                            "message-{index}-{}",
+                            message.created_at.as_deref().unwrap_or("")
+                        );
+                        let body = message.body.clone().unwrap_or_default();
+                        let from = message.direction.clone().unwrap_or_default();
+                        let meta =
+                            format!("{} {}", from, message.created_at.as_deref().unwrap_or(""));
+                        let voice_id = if message.kind == 34 {
+                            Some(message.id.clone())
+                        } else {
+                            None
+                        };
                         div()
-                            .id(SharedString::from(format!("{key}-meta")))
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(Label::new(meta)),
-                    )
-                    .child(Label::new(body))
-                    .when_some(voice_id, |this, id| {
-                        this.child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(SharedString::from(format!("{key}-play")))
-                                        .label("Play voice")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.play_voice(id.clone(), cx)
-                                        })),
+                            .id(SharedString::from(key.clone()))
+                            .p_2()
+                            .rounded_md()
+                            .bg(colors.muted)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{key}-meta")))
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(Label::new(meta)),
+                            )
+                            .child(Label::new(body))
+                            .when_some(voice_id, |this, id| {
+                                this.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(SharedString::from(format!("{key}-play")))
+                                                .label("Play voice")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.play_voice(id.clone(), cx)
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("{key}-stop")))
+                                                .label("Stop")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.voice_player.stop();
+                                                    this.status("Voice stopped", cx);
+                                                })),
+                                        ),
                                 )
-                                .child(
-                                    Button::new(SharedString::from(format!("{key}-stop")))
-                                        .label("Stop")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.voice_player.stop();
-                                            this.status("Voice stopped", cx);
-                                        })),
-                                ),
-                        )
-                    })
-            }))
+                            })
+                    }),
+            )
     }
 }
 
@@ -713,50 +650,5 @@ impl Render for ChatView {
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),
             )
-    }
-}
-
-/// Pick the hub-verified WAV copy; pending, expired or external-only assets
-/// are not playable.
-fn select_voice_asset(assets: &[MediaAsset]) -> Option<&MediaAsset> {
-    assets.iter().find(|asset| {
-        asset.state == "available"
-            && asset
-                .content_url
-                .as_deref()
-                .is_some_and(|url| url.starts_with("/v1/"))
-            && (asset.kind.as_deref() == Some("voice")
-                || asset
-                    .content_type
-                    .as_deref()
-                    .is_some_and(|kind| kind.starts_with("audio/wav")))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{chat_view::select_voice_asset, hub::MediaAsset};
-
-    fn asset(state: &str, kind: &str, url: Option<&str>) -> MediaAsset {
-        MediaAsset {
-            kind: Some(kind.into()),
-            state: state.into(),
-            content_type: Some("audio/wav".into()),
-            content_url: url.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn voice_asset_requires_available_verified_copy() {
-        let assets = vec![
-            asset("pending", "voice", Some("/v1/accounts/a/media/1/content")),
-            asset("available", "voice", Some("https://cdn.example/raw")),
-            asset("available", "voice", Some("/v1/accounts/a/media/2/content")),
-        ];
-        let picked = select_voice_asset(&assets).expect("asset");
-        assert_eq!(
-            picked.content_url.as_deref(),
-            Some("/v1/accounts/a/media/2/content")
-        );
     }
 }

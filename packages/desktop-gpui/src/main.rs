@@ -3,8 +3,6 @@
 //! This is a standalone experiment, not a shipped application. See README.md.
 
 mod chat_view;
-mod config;
-mod hub;
 mod tray;
 mod video;
 mod voice;
@@ -13,10 +11,11 @@ use anyhow::{Context, Result};
 use chat_view::ChatView;
 use gpui_kit::{prelude::*, *};
 use std::sync::{Arc, Mutex};
+use wechat_hub_client::{HubClient, config};
 
 const LOCK_FILE: &str = "gpui-poc.lock";
 
-fn connect_hub() -> (Option<Arc<hub::HubClient>>, String) {
+fn connect_hub() -> (Option<Arc<HubClient>>, String) {
     let Some(path) = config::default_path() else {
         return (None, "No desktop config directory".to_owned());
     };
@@ -40,7 +39,7 @@ fn connect_hub() -> (Option<Arc<hub::HubClient>>, String) {
             Err(error) => return (None, format!("Keyring unavailable: {error:#}")),
         },
     };
-    match hub::HubClient::new(&connection.endpoint, &token) {
+    match HubClient::new(&connection.endpoint, &token) {
         Ok(client) => (
             Some(Arc::new(client)),
             format!("Hub {} configured", connection.endpoint),

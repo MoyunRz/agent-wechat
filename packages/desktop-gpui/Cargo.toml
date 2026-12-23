@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/wechat-hub-client"]
+resolver = "3"
+
 [package]
 name = "agent-wechat-desktop-gpui"
 version = "0.0.0"
@@ -11,25 +15,14 @@ dirs = "7.0.0"
 fs2 = "0.4.3"
 gpui-kit = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
 rodio = "0.23.0"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 smol = "2.0.2"
 tempfile = "3.27.0"
-uuid = { version = "1.30.0", features = ["v4"] }
-zeroize = "1.9.2"
+wechat-hub-client = { path = "crates/wechat-hub-client" }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.28.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 # KSNI avoids linking GTK/libappindicator and supports tray click events.
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
