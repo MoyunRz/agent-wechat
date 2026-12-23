@@ -7,7 +7,7 @@ interfaces.
 
 ## Layout
 
-- `src/`: GPUI Kit desktop shell (Phase 2 chat view, tray, voice playback
+- `src/`: GPUI Kit desktop shell (Phase 3 media slice, tray, voice playback
   adapter and video frame adapter). The chat view is behind the default
   `chat-slice` feature; building with `--no-default-features` keeps only the
   window shell and skips the image/audio dependencies.
@@ -15,8 +15,8 @@ interfaces.
   hub `/v1` HTTP/SSE client, desktop config and keyring access, chat/login
   models, chat state, background task helpers (snapshot fetch, QR login
   polling with generation refresh, cursor-tracking event reconnection) and
-  media helpers. It has no GPUI or Tauri dependency, so its tests run on their
-  own.
+  media selection, validation and transfer helpers. It has no GPUI or Tauri
+  dependency, so its tests run on their own.
 - `scripts/simulator-parity.mjs`: Linux parity check that runs the GPUI window
   and the React UI against one isolated simulator hub.
 
@@ -75,8 +75,29 @@ color emoji can be checked in a desktop session.
 
 Thread rows show display name, unread count, muted/pinned/group markers and
 the latest preview. Message rows show direction alignment, sender, timestamp,
-quote and recall state, with local Play/Stop buttons for verified voice
-messages.
+quote and recall state.
+
+Inbound media uses the hub's verified-media workflow:
+
+- Images and stickers load through lookup and, when the selected copy is not
+  cached, one bounded download transfer request; bytes are checked as a
+  supported image before rendering.
+- Video messages load their poster image with a thumbnail-quality transfer
+  request. **Play video** downloads the normal-quality copy, validates the
+  container, decodes bounded frames with FFmpeg and animates them inline;
+  **Stop video** cancels the animation. The `GPUI_POC_VIDEO=<path>` harness
+  still decodes and animates a local file at startup.
+- File messages show filename and size from lookup metadata without
+  downloading the file. **Save file…** asks for a destination path, then starts
+  the transfer and writes the verified bytes.
+- Voice messages fetch only verified `audio/wav` bytes and play with local
+  Play/Stop buttons.
+
+The client selects only `available` assets served from hub `/v1/...` content
+paths, validates image/video/WAV bytes, never treats HTTP 403/404 as expiry and
+shows structured failure states with Retry only when the failure is retryable.
+`needs_review` and terminal transfer failures are not resent automatically.
+Outbound attachments are not implemented in this slice.
 
 Outgoing sends are disabled unless `GPUI_POC_SEND=1` is set, so the PoC cannot
 send to a live account by accident.
@@ -92,8 +113,10 @@ and `GPUI_POC_VIDEO=<path>` decodes and animates a local video through FFmpeg
 and GPUI `RenderImage` (bounded to 320x180 at 5 fps, 60 frames).
 
 `GPUI_POC_TRACE=1` prints JSON lines prefixed with `[gpui-trace]` to stderr for
-hub events, snapshots and sends. The trace includes message bodies and must
-only be enabled against synthetic data, never a live account.
+hub events, snapshots, sends and media requests/results (`media.request`,
+`media.ready`, `media.lookup`, `media.error`, `media.file.*`, `voice.*`,
+`video.*`). The trace includes message bodies and must only be enabled against
+synthetic data, never a live account.
 
 ## Parallel parity check (Linux)
 
@@ -101,8 +124,11 @@ only be enabled against synthetic data, never a live account.
 directory, signs in a synthetic `parity` account through the GPUI QR flow,
 loads the same account in the React Vite dev server, and checks that an
 inbound simulator message, a React send and a GPUI keyboard send reach both
-clients. It starts a dedicated Xvfb display and uses xdotool for the GPUI
-window. It never contacts a real WeChat connection.
+clients. It also injects simulated inbound image, file, video and voice
+messages and checks their media state in both UIs (image displayed, file
+metadata, video poster or video element, voice bubble and GPUI `voice.loaded`
+with `audio/wav`). It starts a dedicated Xvfb display and uses xdotool for the
+GPUI window. It never contacts a real WeChat connection.
 
 Prerequisites: a built simulator (`cargo +1.93.1 build --locked --manifest-path
 packages/native-client-rust/Cargo.toml -p wechat-simulator --bin wx-dev`), a
@@ -113,8 +139,9 @@ a Playwright Chromium browser. Then run:
 node packages/desktop-gpui/scripts/simulator-parity.mjs
 ```
 
-The hub limits human sends per conversation, so the script waits about 31
-seconds between the React and GPUI sends to the same thread. Set
+The hub limits human sends per conversation, so the script waits until about
+31 seconds have passed since the React send before sending from GPUI to the
+same thread. Set
 `PARITY_KEEP=1` to keep the temporary data directory and logs, or
 `PARITY_ARTIFACTS_DIR=<dir>` to save a React screenshot, an `xwd` capture of
 the GPUI display and the JSONL trace. `WX_DEV_BIN` and `GPUI_PARITY_BIN`

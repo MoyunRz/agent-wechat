@@ -6,8 +6,8 @@
 use crate::{
     config,
     models::{
-        AccountSummary, ListResponse, LoginAttempt, MediaLookupItem, Message, SendIntent, Thread,
-        WechatEvent,
+        AccountSummary, ListResponse, LoginAttempt, MediaJob, MediaLookupItem, Message, SendIntent,
+        Thread, WechatEvent,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -155,6 +155,41 @@ impl HubClient {
             .error_for_status()?;
         let page: ListResponse<MediaLookupItem> = response.json()?;
         Ok(page.items)
+    }
+
+    /// Starts a bounded hub download of one message attachment. `quality` is
+    /// `best`, `thumbnail` or `normal`; the hub chooses the best copy for
+    /// `best`.
+    pub fn start_media_transfer(
+        &self,
+        account: &str,
+        message_id: &str,
+        asset_id: Option<&str>,
+        quality: &str,
+    ) -> Result<MediaJob> {
+        let response = self
+            .client
+            .post(self.url(&format!(
+                "accounts/{account}/messages/{message_id}/media-transfers"
+            ))?)
+            .bearer_auth(self.token.as_str())
+            .json(&serde_json::json!({
+                "messageId": message_id,
+                "assetId": asset_id,
+                "quality": quality,
+            }))
+            .send()?
+            .error_for_status()?;
+        Ok(response.json()?)
+    }
+
+    /// Reads the current state of a media or send job.
+    pub fn get_job(&self, account: &str, job_id: &str) -> Result<MediaJob> {
+        let response = self
+            .get(&format!("accounts/{account}/jobs/{job_id}"))?
+            .send()?
+            .error_for_status()?;
+        Ok(response.json()?)
     }
 
     /// Fetches verified bytes from a hub-owned `/v1/...` content URL.

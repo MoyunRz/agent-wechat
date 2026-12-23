@@ -1,6 +1,10 @@
 //! UI-independent chat state for desktop frontends.
 
-use crate::models::{AccountSummary, Message, Thread, WechatEvent};
+use crate::{
+    media::{MediaProblem, lookup_item_error, lookup_problem},
+    models::{AccountSummary, MediaAsset, MediaLookupItem, Message, Thread, WechatEvent},
+};
+use std::collections::HashMap;
 
 /// What a view should do after recording an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +15,23 @@ pub enum EventEffect {
     Redraw,
 }
 
+/// Where a message's media lookup or transfer stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPhase {
+    Loading,
+    Ready,
+    NeedsTransfer,
+    Failed,
+}
+
+/// Lookup result and current load state for one message's attachments.
+#[derive(Clone, Debug, Default)]
+pub struct MessageMediaState {
+    pub assets: Vec<MediaAsset>,
+    pub phase: Option<MediaPhase>,
+    pub problem: Option<MediaProblem>,
+}
+
 /// Accounts, threads, messages and event status for one chat view.
 #[derive(Clone, Debug, Default)]
 pub struct ChatState {
@@ -19,6 +40,7 @@ pub struct ChatState {
     pub threads: Vec<Thread>,
     pub selected_thread: Option<String>,
     pub messages: Vec<Message>,
+    pub media: HashMap<String, MessageMediaState>,
     pub event_count: usize,
     pub last_event: Option<String>,
 }
@@ -61,6 +83,7 @@ impl ChatState {
         }
         self.selected_thread = Some(id);
         self.messages.clear();
+        self.media.clear();
         true
     }
 
@@ -73,8 +96,91 @@ impl ChatState {
         self.threads.clear();
         self.selected_thread = None;
         self.messages.clear();
+        self.media.clear();
         self.event_count = 0;
         self.last_event = None;
+    }
+
+    /// Records that a media lookup or transfer started for a message.
+    pub fn set_media_loading(&mut self, message_id: &str) {
+        let entry = self.media.entry(message_id.to_owned()).or_default();
+        entry.phase = Some(MediaPhase::Loading);
+        entry.problem = None;
+    }
+
+    /// Replaces a message's media assets from a lookup without changing its
+    /// load state.
+    pub fn set_media_assets(&mut self, message_id: &str, assets: Vec<MediaAsset>) {
+        self.media.entry(message_id.to_owned()).or_default().assets = assets;
+    }
+
+    /// Applies a lookup response, classifying item and asset problems.
+    pub fn apply_media_lookup(
+        &mut self,
+        item: &MediaLookupItem,
+        kind: crate::media::MediaViewKind,
+    ) {
+        let entry = self.media.entry(item.message_id.clone()).or_default();
+        entry.assets = item.assets.clone();
+        entry.problem = lookup_item_error(item).or_else(|| lookup_problem(&item.assets, kind));
+        entry.phase = Some(if entry.problem.is_some() {
+            MediaPhase::Failed
+        } else if item.assets.iter().any(|asset| asset.state == "pending") {
+            MediaPhase::NeedsTransfer
+        } else {
+            MediaPhase::Ready
+        });
+    }
+
+    /// Marks a message's media as ready and stores the latest asset list.
+    pub fn set_media_ready(&mut self, message_id: &str, assets: Vec<MediaAsset>) {
+        let entry = self.media.entry(message_id.to_owned()).or_default();
+        entry.assets = assets;
+        entry.phase = Some(MediaPhase::Ready);
+        entry.problem = None;
+    }
+
+    /// Marks looked-up assets as waiting for an explicit transfer.
+    pub fn set_media_needs_transfer(&mut self, message_id: &str, assets: Vec<MediaAsset>) {
+        let entry = self.media.entry(message_id.to_owned()).or_default();
+        entry.assets = assets;
+        entry.phase = Some(MediaPhase::NeedsTransfer);
+        entry.problem = None;
+    }
+
+    pub fn set_media_failure(
+        &mut self,
+        message_id: &str,
+        assets: Vec<MediaAsset>,
+        problem: MediaProblem,
+    ) {
+        let entry = self.media.entry(message_id.to_owned()).or_default();
+        if !assets.is_empty() {
+            entry.assets = assets;
+        }
+        entry.phase = Some(MediaPhase::Failed);
+        entry.problem = Some(problem);
+    }
+
+    pub fn media_state(&self, message_id: &str) -> Option<&MessageMediaState> {
+        self.media.get(message_id)
+    }
+
+    pub fn media_assets(&self, message_id: &str) -> &[MediaAsset] {
+        self.media
+            .get(message_id)
+            .map(|entry| entry.assets.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn media_problem(&self, message_id: &str) -> Option<&MediaProblem> {
+        self.media
+            .get(message_id)
+            .and_then(|entry| entry.problem.as_ref())
+    }
+
+    pub fn clear_media(&mut self) {
+        self.media.clear();
     }
 
     /// Applies a fetched thread list, selection and message list together.
@@ -87,6 +193,13 @@ impl ChatState {
         self.threads = threads;
         self.selected_thread = selected_thread;
         self.messages = messages;
+        let current = self
+            .messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect::<Vec<_>>();
+        self.media
+            .retain(|message_id, _| current.iter().any(|id| id == message_id));
     }
 
     /// Records a stream event and reports whether the view needs refreshed hub
@@ -273,6 +386,127 @@ mod tests {
             state.last_event.as_deref(),
             Some("stream.connected (9) now")
         );
+    }
+
+    #[test]
+    fn media_lookup_tracks_pending_ready_and_failure() {
+        let mut state = ChatState::default();
+        let pending = MediaLookupItem {
+            message_id: "m1".into(),
+            assets: vec![MediaAsset {
+                id: "a1".into(),
+                kind: Some("image".into()),
+                state: "pending".into(),
+                ..Default::default()
+            }],
+            error: None,
+        };
+        state.apply_media_lookup(&pending, crate::media::MediaViewKind::Image);
+        let entry = state.media_state("m1").expect("media entry");
+        assert_eq!(entry.phase, Some(MediaPhase::NeedsTransfer));
+        assert!(entry.problem.is_none());
+        assert_eq!(state.media_assets("m1").len(), 1);
+
+        state.set_media_loading("m1");
+        assert_eq!(
+            state.media_state("m1").and_then(|entry| entry.phase),
+            Some(MediaPhase::Loading)
+        );
+        state.set_media_ready(
+            "m1",
+            vec![MediaAsset {
+                id: "a1".into(),
+                state: "available".into(),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            state.media_state("m1").and_then(|entry| entry.phase),
+            Some(MediaPhase::Ready)
+        );
+        assert!(state.media_problem("m1").is_none());
+
+        state.set_media_failure(
+            "m1",
+            Vec::new(),
+            MediaProblem::new(
+                crate::media::MediaProblemKind::Expired,
+                false,
+                Some("media_expired".into()),
+            ),
+        );
+        let problem = state.media_problem("m1").expect("problem");
+        assert_eq!(problem.kind, crate::media::MediaProblemKind::Expired);
+        assert!(!problem.retryable);
+        assert_eq!(
+            state.media_assets("m1").len(),
+            1,
+            "failure keeps known assets"
+        );
+    }
+
+    #[test]
+    fn media_lookup_item_error_is_failed() {
+        let mut state = ChatState::default();
+        let item = MediaLookupItem {
+            message_id: "m2".into(),
+            assets: Vec::new(),
+            error: Some("media_asset_not_found".into()),
+        };
+        state.apply_media_lookup(&item, crate::media::MediaViewKind::File);
+        let entry = state.media_state("m2").expect("media entry");
+        assert_eq!(entry.phase, Some(MediaPhase::Failed));
+        assert_eq!(
+            entry.problem.as_ref().map(|problem| problem.kind),
+            Some(crate::media::MediaProblemKind::Missing)
+        );
+    }
+
+    #[test]
+    fn snapshot_prunes_removed_media_and_clear_prunes_all() {
+        let mut state = ChatState::default();
+        state.apply_snapshot(
+            Vec::new(),
+            None,
+            vec![
+                Message {
+                    id: "m1".into(),
+                    ..Default::default()
+                },
+                Message {
+                    id: "m2".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        state.set_media_loading("m1");
+        state.set_media_loading("m2");
+        state.apply_snapshot(
+            Vec::new(),
+            None,
+            vec![Message {
+                id: "m2".into(),
+                ..Default::default()
+            }],
+        );
+        assert!(state.media_state("m1").is_none());
+        assert!(state.media_state("m2").is_some());
+        state.clear_chat();
+        assert!(state.media.is_empty());
+
+        state.set_messages(vec![
+            Message {
+                id: "m1".into(),
+                ..Default::default()
+            },
+            Message {
+                id: "m2".into(),
+                ..Default::default()
+            },
+        ]);
+        state.set_media_loading("m1");
+        assert!(state.select_thread("other".into()));
+        assert!(state.media.is_empty());
     }
 
     #[test]

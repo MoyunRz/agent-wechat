@@ -37,6 +37,8 @@ mod chat_view {
     }
 }
 
+#[cfg(feature = "chat-slice")]
+mod media_ui;
 mod tray;
 #[cfg(feature = "chat-slice")]
 mod video;

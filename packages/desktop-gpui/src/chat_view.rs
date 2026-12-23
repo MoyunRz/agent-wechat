@@ -4,7 +4,7 @@
 //! Text is rendered directly from hub data. Color emoji and CJK IME composition
 //! are exercised through `InputState`, which uses GPUI Kit's native text input.
 
-use crate::{video, voice::VoicePlayer};
+use crate::{media_ui, video, voice::VoicePlayer};
 use gpui_kit::{
     component::{
         ActiveTheme as _,
@@ -19,6 +19,8 @@ use gpui_kit::{
 };
 use smol::channel::{self, Receiver, Sender};
 use std::{
+    collections::{HashMap, HashSet},
+    io::Write as _,
     path::PathBuf,
     sync::{
         Arc,
@@ -29,7 +31,11 @@ use std::{
 use tempfile::NamedTempFile;
 use wechat_hub_client::{
     AccountSummary, ChatState, EventEffect, HubClient, LoginAttempt, LoginStage, LoginUpdate,
-    WechatEvent, config::CONFIG_OVERRIDE, state::stream_error_detail, tasks,
+    MediaAsset, WechatEvent,
+    config::CONFIG_OVERRIDE,
+    media::{self, MediaProblem, MediaProblemKind, MediaViewKind},
+    state::stream_error_detail,
+    tasks::{self, MediaFetchOutcome},
 };
 
 /// Prevent the PoC from sending to a real account unless explicitly enabled.
@@ -45,6 +51,23 @@ enum StreamMsg {
     Connected,
     Event(WechatEvent),
     Error(String),
+}
+
+struct VideoPlayback {
+    message_id: Option<String>,
+    frames: Vec<Arc<RenderImage>>,
+    frame: usize,
+    label: String,
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 pub struct ChatView {
@@ -66,10 +89,13 @@ pub struct ChatView {
     stream_status: String,
     stream_connected_before: bool,
     voice_player: VoicePlayer,
-    video_frames: Vec<Arc<RenderImage>>,
-    video_frame: usize,
-    video_label: Option<String>,
-    video_animation: bool,
+    media_images: HashMap<String, Arc<RenderImage>>,
+    media_fetching: HashSet<String>,
+    media_stop: Arc<AtomicBool>,
+    media_seq: u64,
+    video_playback: Option<VideoPlayback>,
+    video_anim_seq: u64,
+    auto_voice_played: HashSet<String>,
     input_state: Entity<InputState>,
     trace_enabled: bool,
     _subscriptions: Vec<Subscription>,
@@ -83,6 +109,8 @@ impl Drop for ChatView {
         if let Some(stop) = &self.stream_stop {
             stop.store(true, Ordering::Relaxed);
         }
+        self.media_stop.store(true, Ordering::Relaxed);
+        self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
         self.voice_player.stop();
     }
 }
@@ -94,7 +122,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        window.set_window_title("Agent WeChat — GPUI Phase 2");
+        window.set_window_title("Agent WeChat — GPUI Phase 3");
         let input_state = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Type a message (Enter to send; CJK IME and color emoji enabled)")
@@ -131,10 +159,13 @@ impl ChatView {
             stream_status: "idle".into(),
             stream_connected_before: false,
             voice_player: VoicePlayer::new(),
-            video_frames: Vec::new(),
-            video_frame: 0,
-            video_label: None,
-            video_animation: false,
+            media_images: HashMap::new(),
+            media_fetching: HashSet::new(),
+            media_stop: Arc::new(AtomicBool::new(false)),
+            media_seq: 0,
+            video_playback: None,
+            video_anim_seq: 0,
+            auto_voice_played: HashSet::new(),
             input_state,
             trace_enabled: std::env::var_os("GPUI_POC_TRACE").is_some(),
             _subscriptions: subscriptions,
@@ -208,6 +239,7 @@ impl ChatView {
             Some(id) => {
                 if previous.as_deref() != Some(id.as_str()) || !self.state.is_signed_in() {
                     self.state.clear_chat();
+                    self.reset_media_view();
                     self.stop_events();
                     self.invalidate_refreshes();
                 }
@@ -233,6 +265,7 @@ impl ChatView {
             }
             None => {
                 self.state.clear_chat();
+                self.reset_media_view();
                 self.stop_events();
                 self.stop_login();
                 self.invalidate_refreshes();
@@ -285,6 +318,7 @@ impl ChatView {
                             snapshot.selected_thread,
                             snapshot.messages,
                         );
+                        this.load_visible_media(cx);
                         if std::env::var_os("GPUI_POC_VOICE").is_some()
                             && std::env::var_os(CONFIG_OVERRIDE).is_some()
                             && let Some(id) = this
@@ -293,6 +327,7 @@ impl ChatView {
                                 .iter()
                                 .find(|message| message.kind == 34)
                                 .map(|message| message.id.clone())
+                            && this.auto_voice_played.insert(id.clone())
                         {
                             this.play_voice(id, cx);
                         }
@@ -360,6 +395,7 @@ impl ChatView {
         if !self.state.select_thread(id) {
             return;
         }
+        self.reset_media_view();
         cx.notify();
         self.refresh(cx);
     }
@@ -657,7 +693,475 @@ impl ChatView {
         }
     }
 
+    fn reset_media_view(&mut self) {
+        self.media_stop.store(true, Ordering::Relaxed);
+        self.media_stop = Arc::new(AtomicBool::new(false));
+        self.media_seq = self.media_seq.wrapping_add(1);
+        self.media_images.clear();
+        self.media_fetching.clear();
+        self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
+        self.video_playback = None;
+        self.auto_voice_played.clear();
+    }
+
+    fn load_visible_media(&mut self, cx: &mut Context<Self>) {
+        if !self.state.is_signed_in() {
+            return;
+        }
+        let items = self
+            .state
+            .messages
+            .iter()
+            .filter_map(|message| {
+                MediaViewKind::for_message(message).map(|kind| (message.id.clone(), kind))
+            })
+            .collect::<Vec<_>>();
+        for (message_id, kind) in items {
+            if self.state.media_state(&message_id).is_some() {
+                continue;
+            }
+            match kind {
+                MediaViewKind::Image | MediaViewKind::Sticker => {
+                    self.load_media_image(message_id, kind, "image", cx)
+                }
+                MediaViewKind::Video => {
+                    self.load_media_image(message_id, MediaViewKind::VideoPoster, "poster", cx)
+                }
+                MediaViewKind::File => self.lookup_media_file(message_id, cx),
+                MediaViewKind::Voice | MediaViewKind::VideoPoster => {}
+            }
+        }
+    }
+
+    fn load_media_image(
+        &mut self,
+        message_id: String,
+        kind: MediaViewKind,
+        slot: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{message_id}:{slot}");
+        if self.media_images.contains_key(&key) || self.media_fetching.contains(&key) {
+            return;
+        }
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
+            return;
+        };
+        if !self.state.is_signed_in() {
+            return;
+        }
+        self.media_fetching.insert(key.clone());
+        self.state.set_media_loading(&message_id);
+        let seq = self.media_seq;
+        let stop = self.media_stop.clone();
+        let trace_id = message_id.clone();
+        let trace_key = key.clone();
+        let quality = kind.suggested_quality().as_str();
+        self.trace(serde_json::json!({
+            "event": "media.request",
+            "messageId": trace_id,
+            "kind": kind.as_str(),
+            "slot": slot,
+            "quality": quality,
+            "allowTransfer": true,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    tasks::fetch_message_media(
+                        &hub,
+                        &account,
+                        &message_id,
+                        kind,
+                        tasks::MediaFetchOptions::new(
+                            true,
+                            Duration::from_millis(120),
+                            Duration::from_secs(25),
+                        ),
+                        || stop.load(Ordering::Relaxed),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if seq != this.media_seq {
+                    return;
+                }
+                this.media_fetching.remove(&trace_key);
+                match result {
+                    Ok(MediaFetchOutcome::Ready(fetched)) => {
+                        this.state
+                            .set_media_ready(&trace_id, fetched.assets.clone());
+                        match media_ui::decode_image(&fetched.bytes) {
+                            Ok(decoded) => {
+                                this.media_images.insert(trace_key.clone(), decoded.image);
+                                this.trace(serde_json::json!({
+                                    "event": "media.ready",
+                                    "messageId": trace_id,
+                                    "kind": kind.as_str(),
+                                    "slot": slot,
+                                    "assetId": fetched.asset.id,
+                                    "contentType": fetched.asset.content_type,
+                                    "bytes": fetched.bytes.len(),
+                                    "width": decoded.width,
+                                    "height": decoded.height,
+                                }));
+                                this.trace(serde_json::json!({
+                                    "event": "media.image.ready",
+                                    "messageId": trace_id,
+                                    "kind": kind.as_str(),
+                                    "slot": slot,
+                                    "width": decoded.width,
+                                    "height": decoded.height,
+                                }));
+                                let label = fetched
+                                    .asset
+                                    .filename
+                                    .clone()
+                                    .unwrap_or_else(|| slot.to_owned());
+                                this.status(
+                                    format!("Media ready: {label} ({} bytes)", fetched.bytes.len()),
+                                    cx,
+                                );
+                            }
+                            Err(error) => {
+                                let problem = MediaProblem::unsupported("image_decode_failed");
+                                this.state.set_media_failure(
+                                    &trace_id,
+                                    fetched.assets,
+                                    problem.clone(),
+                                );
+                                this.trace(serde_json::json!({
+                                    "event": "media.error",
+                                    "messageId": trace_id,
+                                    "kind": kind.as_str(),
+                                    "slot": slot,
+                                    "problem": problem.kind.as_str(),
+                                    "retryable": problem.retryable,
+                                    "detail": format!("{error:#}"),
+                                }));
+                                this.status(format!("Image decode failed: {error:#}"), cx);
+                            }
+                        }
+                    }
+                    Ok(MediaFetchOutcome::NeedsTransfer { assets }) => {
+                        this.state.set_media_needs_transfer(&trace_id, assets);
+                    }
+                    Err(error) => {
+                        let problem = error.problem.clone();
+                        this.state
+                            .set_media_failure(&trace_id, error.assets, problem.clone());
+                        this.trace(serde_json::json!({
+                            "event": "media.error",
+                            "messageId": trace_id,
+                            "kind": kind.as_str(),
+                            "slot": slot,
+                            "problem": problem.kind.as_str(),
+                            "retryable": problem.retryable,
+                            "detail": error.detail,
+                        }));
+                        this.status(format!("Media failed: {}", problem.kind.as_str()), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn lookup_media_file(&mut self, message_id: String, cx: &mut Context<Self>) {
+        let key = format!("{message_id}:file");
+        if self.media_fetching.contains(&key) {
+            return;
+        }
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
+            return;
+        };
+        if !self.state.is_signed_in() {
+            return;
+        }
+        self.media_fetching.insert(key.clone());
+        self.state.set_media_loading(&message_id);
+        let seq = self.media_seq;
+        let stop = self.media_stop.clone();
+        let trace_id = message_id.clone();
+        let trace_key = key.clone();
+        self.trace(serde_json::json!({
+            "event": "media.request",
+            "messageId": trace_id,
+            "kind": "file",
+            "slot": "file",
+            "quality": "best",
+            "allowTransfer": false,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    tasks::fetch_message_media(
+                        &hub,
+                        &account,
+                        &message_id,
+                        MediaViewKind::File,
+                        tasks::MediaFetchOptions::new(
+                            false,
+                            Duration::from_millis(120),
+                            Duration::from_secs(25),
+                        ),
+                        || stop.load(Ordering::Relaxed),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if seq != this.media_seq {
+                    return;
+                }
+                this.media_fetching.remove(&trace_key);
+                match result {
+                    Ok(MediaFetchOutcome::NeedsTransfer { assets }) => {
+                        let metadata = media::select_file_metadata(&assets);
+                        let filename = metadata.and_then(|asset| asset.filename.clone());
+                        let bytes = metadata
+                            .and_then(|asset| asset.byte_length.or(asset.advertised_byte_length));
+                        let states = assets
+                            .iter()
+                            .map(|asset| asset.state.clone())
+                            .collect::<Vec<_>>();
+                        this.state.set_media_needs_transfer(&trace_id, assets);
+                        this.trace(serde_json::json!({
+                            "event": "media.lookup",
+                            "messageId": trace_id,
+                            "kind": "file",
+                            "slot": "file",
+                            "filename": filename,
+                            "bytes": bytes,
+                            "assetStates": states,
+                        }));
+                        this.status(
+                            format!("File info ready: {}", filename.as_deref().unwrap_or("file")),
+                            cx,
+                        );
+                    }
+                    Ok(MediaFetchOutcome::Ready(fetched)) => {
+                        this.state
+                            .set_media_ready(&trace_id, fetched.assets.clone());
+                        this.trace(serde_json::json!({
+                            "event": "media.lookup",
+                            "messageId": trace_id,
+                            "kind": "file",
+                            "slot": "file",
+                            "filename": fetched.asset.filename,
+                            "bytes": fetched.bytes.len(),
+                        }));
+                    }
+                    Err(error) => {
+                        let problem = error.problem.clone();
+                        this.state
+                            .set_media_failure(&trace_id, error.assets, problem.clone());
+                        this.trace(serde_json::json!({
+                            "event": "media.error",
+                            "messageId": trace_id,
+                            "kind": "file",
+                            "slot": "file",
+                            "problem": problem.kind.as_str(),
+                            "retryable": problem.retryable,
+                            "detail": error.detail,
+                        }));
+                        this.status(format!("File lookup failed: {}", problem.kind.as_str()), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_media(
+        &mut self,
+        message_id: String,
+        kind: MediaViewKind,
+        slot: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{message_id}:{slot}");
+        self.media_images.remove(&key);
+        self.media_fetching.remove(&key);
+        self.state.media.remove(&message_id);
+        match kind {
+            MediaViewKind::VideoPoster => {
+                self.load_media_image(message_id, MediaViewKind::VideoPoster, "poster", cx)
+            }
+            MediaViewKind::File => self.lookup_media_file(message_id, cx),
+            _ => self.load_media_image(message_id, kind, "image", cx),
+        }
+    }
+
+    fn save_media_file(&mut self, message_id: String, filename: String, cx: &mut Context<Self>) {
+        let key = format!("{message_id}:file");
+        if self.media_fetching.contains(&key) {
+            return;
+        }
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
+            return;
+        };
+        if !self.state.is_signed_in() {
+            return;
+        }
+        let start = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&start, Some(&filename));
+        self.media_fetching.insert(key.clone());
+        self.status("Choose where to save the file…", cx);
+        let seq = self.media_seq;
+        let stop = self.media_stop.clone();
+        let trace_id = message_id.clone();
+        let trace_key = key.clone();
+
+        enum SaveOutcome {
+            Saved {
+                bytes: usize,
+                assets: Vec<MediaAsset>,
+            },
+            Failed {
+                problem: MediaProblem,
+                assets: Vec<MediaAsset>,
+                detail: String,
+            },
+        }
+
+        cx.spawn(async move |this, cx| {
+            let chosen = receiver.await;
+            let path = match chosen {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if seq != this.media_seq {
+                            return;
+                        }
+                        this.media_fetching.remove(&trace_key);
+                        this.trace(serde_json::json!({
+                            "event": "media.file.cancelled",
+                            "messageId": trace_id,
+                        }));
+                        this.status("File save cancelled", cx);
+                    });
+                    return;
+                }
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if seq != this.media_seq {
+                            return;
+                        }
+                        this.media_fetching.remove(&trace_key);
+                        this.trace(serde_json::json!({
+                            "event": "media.file.error",
+                            "messageId": trace_id,
+                            "detail": format!("save dialog failed: {error:#}"),
+                        }));
+                        this.status(format!("Save dialog failed: {error:#}"), cx);
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if seq == this.media_seq {
+                    this.status("Downloading file…", cx);
+                }
+            });
+            let result = cx
+                .background_spawn(async move {
+                    let outcome = match tasks::fetch_message_media(
+                        &hub,
+                        &account,
+                        &message_id,
+                        MediaViewKind::File,
+                        tasks::MediaFetchOptions::new(
+                            true,
+                            Duration::from_millis(120),
+                            Duration::from_secs(30),
+                        ),
+                        || stop.load(Ordering::Relaxed),
+                    ) {
+                        Ok(MediaFetchOutcome::Ready(fetched)) => *fetched,
+                        Ok(MediaFetchOutcome::NeedsTransfer { assets }) => {
+                            return SaveOutcome::Failed {
+                                problem: MediaProblem::new(
+                                    MediaProblemKind::Unavailable,
+                                    false,
+                                    Some("media_not_ready".into()),
+                                ),
+                                assets,
+                                detail: "download returned metadata only".into(),
+                            };
+                        }
+                        Err(error) => {
+                            return SaveOutcome::Failed {
+                                problem: error.problem,
+                                assets: error.assets,
+                                detail: error.detail,
+                            };
+                        }
+                    };
+                    let bytes = outcome.bytes.len();
+                    match std::fs::write(&path, &outcome.bytes) {
+                        Ok(()) => SaveOutcome::Saved {
+                            bytes,
+                            assets: outcome.assets,
+                        },
+                        Err(error) => SaveOutcome::Failed {
+                            problem: MediaProblem::new(
+                                MediaProblemKind::Unavailable,
+                                true,
+                                Some("file_save_failed".into()),
+                            ),
+                            assets: outcome.assets,
+                            detail: format!("cannot write file: {error}"),
+                        },
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if seq != this.media_seq {
+                    return;
+                }
+                this.media_fetching.remove(&trace_key);
+                match result {
+                    SaveOutcome::Saved { bytes, assets } => {
+                        this.state.set_media_ready(&trace_id, assets);
+                        this.trace(serde_json::json!({
+                            "event": "media.file.saved",
+                            "messageId": trace_id,
+                            "bytes": bytes,
+                        }));
+                        this.status(format!("File saved ({bytes} bytes)"), cx);
+                    }
+                    SaveOutcome::Failed {
+                        problem,
+                        assets,
+                        detail,
+                    } => {
+                        this.state
+                            .set_media_failure(&trace_id, assets, problem.clone());
+                        this.trace(serde_json::json!({
+                            "event": "media.file.error",
+                            "messageId": trace_id,
+                            "problem": problem.kind.as_str(),
+                            "retryable": problem.retryable,
+                            "detail": detail,
+                        }));
+                        this.status(format!("File save failed: {}", problem.kind.as_str()), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn play_voice(&mut self, message_id: String, cx: &mut Context<Self>) {
+        let key = format!("{message_id}:voice");
+        if self.media_fetching.contains(&key) {
+            return;
+        }
         let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
             self.status("Select an account before playing voice", cx);
             return;
@@ -666,35 +1170,136 @@ impl ChatView {
             self.status("Sign in before playing voice", cx);
             return;
         }
+        self.media_fetching.insert(key.clone());
         self.status("Loading voice media…", cx);
+        let seq = self.media_seq;
+        let stop = self.media_stop.clone();
         let trace_id = message_id.clone();
+        let trace_key = key.clone();
+        self.trace(serde_json::json!({
+            "event": "media.request",
+            "messageId": trace_id,
+            "kind": "voice",
+            "slot": "voice",
+            "quality": "best",
+            "allowTransfer": true,
+        }));
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { tasks::fetch_voice_wav(&hub, &account, &message_id) },
-                )
+                .background_spawn(async move {
+                    tasks::fetch_message_media(
+                        &hub,
+                        &account,
+                        &message_id,
+                        MediaViewKind::Voice,
+                        tasks::MediaFetchOptions::new(
+                            true,
+                            Duration::from_millis(120),
+                            Duration::from_secs(25),
+                        ),
+                        || stop.load(Ordering::Relaxed),
+                    )
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(wav) => match this.voice_player.play(&wav) {
-                    Ok(()) => {
-                        this.trace(serde_json::json!({
-                            "event": "voice.played",
-                            "messageId": trace_id,
-                            "bytes": wav.len(),
-                        }));
-                        this.status("Playing verified voice WAV", cx);
-                    }
-                    Err(error) => this.status(format!("Audio playback unavailable: {error:#}"), cx),
-                },
-                Err(error) => {
-                    this.trace(serde_json::json!({
-                        "event": "voice.error",
-                        "messageId": trace_id,
-                        "error": format!("{error:#}"),
-                    }));
-                    this.status(format!("Voice load failed: {error:#}"), cx);
+            let _ = this.update(cx, |this, cx| {
+                if seq != this.media_seq {
+                    return;
                 }
+                this.media_fetching.remove(&trace_key);
+                match result {
+                    Ok(MediaFetchOutcome::Ready(fetched)) => {
+                        this.trace(serde_json::json!({
+                            "event": "voice.loaded",
+                            "messageId": trace_id,
+                            "assetId": fetched.asset.id,
+                            "contentType": fetched.asset.content_type,
+                            "bytes": fetched.bytes.len(),
+                        }));
+                        match this.voice_player.play(&fetched.bytes) {
+                            Ok(()) => {
+                                this.trace(serde_json::json!({
+                                    "event": "voice.played",
+                                    "messageId": trace_id,
+                                    "bytes": fetched.bytes.len(),
+                                }));
+                                this.status("Playing verified voice WAV", cx);
+                            }
+                            Err(error) => {
+                                this.trace(serde_json::json!({
+                                    "event": "voice.playback_unavailable",
+                                    "messageId": trace_id,
+                                    "detail": format!("{error:#}"),
+                                }));
+                                this.status(format!("Audio playback unavailable: {error:#}"), cx);
+                            }
+                        }
+                    }
+                    Ok(MediaFetchOutcome::NeedsTransfer { .. }) => {
+                        this.status("Voice download is not ready", cx);
+                    }
+                    Err(error) => {
+                        let problem = error.problem.clone();
+                        this.trace(serde_json::json!({
+                            "event": "voice.error",
+                            "messageId": trace_id,
+                            "problem": problem.kind.as_str(),
+                            "retryable": problem.retryable,
+                            "detail": error.detail,
+                        }));
+                        this.status(format!("Voice load failed: {}", problem.kind.as_str()), cx);
+                    }
+                }
+                cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn stop_video_playback(&mut self) {
+        self.video_playback = None;
+        self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
+    }
+
+    fn set_video_playback(
+        &mut self,
+        message_id: Option<String>,
+        frames: Vec<Arc<RenderImage>>,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let count = frames.len();
+        self.video_playback = Some(VideoPlayback {
+            message_id,
+            frames,
+            frame: 0,
+            label,
+        });
+        self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
+        if count < 2 {
+            return;
+        }
+        let seq = self.video_anim_seq;
+        cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(Duration::from_millis(1000 / video::FPS as u64)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if seq != this.video_anim_seq {
+                        return false;
+                    }
+                    let Some(playback) = this.video_playback.as_mut() else {
+                        return false;
+                    };
+                    if playback.frames.len() < 2 {
+                        return false;
+                    }
+                    playback.frame = (playback.frame + 1) % playback.frames.len();
+                    cx.notify();
+                    true
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -708,14 +1313,9 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(frames) => {
-                    this.video_label = Some(label);
-                    this.video_frames = frames;
-                    this.video_frame = 0;
-                    this.status(
-                        format!("Video spike: {} frames", this.video_frames.len()),
-                        cx,
-                    );
-                    this.animate_video(cx);
+                    let count = frames.len();
+                    this.set_video_playback(None, frames, label, cx);
+                    this.status(format!("Video spike: {count} frames"), cx);
                 }
                 Err(error) => this.status(format!("Video decode failed: {error:#}"), cx),
             });
@@ -723,26 +1323,116 @@ impl ChatView {
         .detach();
     }
 
-    fn animate_video(&mut self, cx: &mut Context<Self>) {
-        if self.video_animation || self.video_frames.len() < 2 {
+    fn play_message_video(&mut self, message_id: String, cx: &mut Context<Self>) {
+        if self
+            .video_playback
+            .as_ref()
+            .and_then(|playback| playback.message_id.as_deref())
+            == Some(message_id.as_str())
+        {
+            self.stop_video_playback();
+            self.status("Video stopped", cx);
             return;
         }
-        self.video_animation = true;
+        let key = format!("{message_id}:video");
+        if self.media_fetching.contains(&key) {
+            self.status("Video is already loading", cx);
+            return;
+        }
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
+            self.status("Select an account before playing video", cx);
+            return;
+        };
+        if !self.state.is_signed_in() {
+            self.status("Sign in before playing video", cx);
+            return;
+        }
+        self.stop_video_playback();
+        self.media_fetching.insert(key.clone());
+        self.status("Loading video…", cx);
+        let seq = self.media_seq;
+        let stop = self.media_stop.clone();
+        let trace_id = message_id.clone();
+        let trace_key = key.clone();
+        self.trace(serde_json::json!({
+            "event": "video.request",
+            "messageId": trace_id,
+        }));
         cx.spawn(async move |this, cx| {
-            loop {
-                smol::Timer::after(Duration::from_millis(1000 / video::FPS as u64)).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.video_frames.is_empty() {
-                        return false;
+            let result = cx
+                .background_spawn(async move {
+                    let fetched = match tasks::fetch_message_media(
+                        &hub,
+                        &account,
+                        &message_id,
+                        MediaViewKind::Video,
+                        tasks::MediaFetchOptions::new(
+                            true,
+                            Duration::from_millis(120),
+                            Duration::from_secs(30),
+                        ),
+                        || stop.load(Ordering::Relaxed),
+                    ) {
+                        Ok(MediaFetchOutcome::Ready(fetched)) => *fetched,
+                        Ok(MediaFetchOutcome::NeedsTransfer { .. }) => {
+                            return Err("media_not_ready".to_owned());
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "{}: {}",
+                                error.problem.kind.as_str(),
+                                error.detail
+                            ));
+                        }
+                    };
+                    let bytes = fetched.bytes.len();
+                    let decoded = (|| -> anyhow::Result<Vec<Arc<RenderImage>>> {
+                        let mut file = NamedTempFile::with_suffix(".mp4")?;
+                        file.write_all(&fetched.bytes)?;
+                        file.flush()?;
+                        video::decode_frames(file.path())
+                    })();
+                    match decoded {
+                        Ok(frames) => Ok((bytes, frames)),
+                        Err(error) => Err(format!("video_decode_failed: {error:#}")),
                     }
-                    this.video_frame = (this.video_frame + 1) % this.video_frames.len();
-                    cx.notify();
-                    true
-                });
-                if !alive.unwrap_or(false) {
-                    break;
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if seq != this.media_seq {
+                    return;
                 }
-            }
+                this.media_fetching.remove(&trace_key);
+                match result {
+                    Ok((bytes, frames)) => {
+                        let count = frames.len();
+                        this.set_video_playback(
+                            Some(trace_id.clone()),
+                            frames,
+                            "message video".into(),
+                            cx,
+                        );
+                        this.trace(serde_json::json!({
+                            "event": "video.ready",
+                            "messageId": trace_id,
+                            "kind": "video",
+                            "slot": "video",
+                            "bytes": bytes,
+                            "frames": count,
+                        }));
+                        this.status(format!("Video ready: {count} frames"), cx);
+                    }
+                    Err(error) => {
+                        this.trace(serde_json::json!({
+                            "event": "video.error",
+                            "messageId": trace_id,
+                            "detail": error,
+                        }));
+                        this.status("Video load failed", cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -877,7 +1567,7 @@ impl ChatView {
             .gap_2()
             .border_b_1()
             .border_color(colors.border)
-            .child(Label::new("Agent WeChat — GPUI Phase 2"))
+            .child(Label::new("Agent WeChat — GPUI Phase 3"))
             .child(
                 div()
                     .text_sm()
@@ -1037,12 +1727,16 @@ impl ChatView {
     }
 
     fn render_video(&self) -> Option<impl IntoElement + use<>> {
-        let frame = self.video_frames.get(self.video_frame)?.clone();
+        let playback = self
+            .video_playback
+            .as_ref()
+            .filter(|playback| playback.message_id.is_none())?;
+        let frame = playback.frames.get(playback.frame)?.clone();
         let label = format!(
             "{} — frame {}/{}",
-            self.video_label.as_deref().unwrap_or("video"),
-            self.video_frame + 1,
-            self.video_frames.len()
+            playback.label,
+            playback.frame + 1,
+            playback.frames.len()
         );
         Some(
             div().px_3().py_2().child(
@@ -1064,6 +1758,235 @@ impl ChatView {
                     ),
             ),
         )
+    }
+
+    fn render_media_block(
+        &self,
+        message: &wechat_hub_client::Message,
+        kind: MediaViewKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        let id = message.id.clone();
+        let id_for_retry = id.clone();
+        let block = div().flex().flex_col().gap_1();
+        match kind {
+            MediaViewKind::Image | MediaViewKind::Sticker => {
+                let key = format!("{id}:image");
+                if let Some(image) = self.media_images.get(&key).cloned() {
+                    let edge = if kind == MediaViewKind::Sticker {
+                        160.
+                    } else {
+                        360.
+                    };
+                    block.child(
+                        img(image)
+                            .max_w(px(edge))
+                            .max_h(px(edge))
+                            .rounded_md()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                } else if let Some(problem) = self.state.media_problem(&id).cloned() {
+                    let retry_kind = kind;
+                    let retry_id = id_for_retry.clone();
+                    block
+                        .child(Label::new(problem.kind.title()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(Label::new(problem.kind.hint())),
+                        )
+                        .when(problem.retryable, |this| {
+                            this.child(
+                                Button::new(SharedString::from(format!("{id}-retry-media")))
+                                    .label("Retry")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.retry_media(retry_id.clone(), retry_kind, "image", cx)
+                                    })),
+                            )
+                        })
+                } else {
+                    block.child(div().text_sm().text_color(colors.muted_foreground).child(
+                        Label::new(if kind == MediaViewKind::Sticker {
+                            "Loading sticker…"
+                        } else {
+                            "Loading image…"
+                        }),
+                    ))
+                }
+            }
+            MediaViewKind::Video => {
+                let playing = self
+                    .video_playback
+                    .as_ref()
+                    .is_some_and(|playback| playback.message_id.as_deref() == Some(id.as_str()));
+                if playing {
+                    let playback = self
+                        .video_playback
+                        .as_ref()
+                        .expect("checked active video playback");
+                    let frame = playback.frames.get(playback.frame).cloned();
+                    let label = format!(
+                        "{} — frame {}/{}",
+                        playback.label,
+                        playback.frame + 1,
+                        playback.frames.len()
+                    );
+                    block
+                        .when_some(frame, |this, frame| {
+                            this.child(
+                                img(frame)
+                                    .w(px(video::WIDTH as f32))
+                                    .h(px(video::HEIGHT as f32))
+                                    .rounded_md()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(Label::new(label)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-video-stop")))
+                                .label("Stop video")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_video_playback();
+                                    this.status("Video stopped", cx);
+                                })),
+                        )
+                } else {
+                    let poster_key = format!("{id}:poster");
+                    let play_id = id.clone();
+                    let busy = self.media_fetching.contains(&format!("{id}:video"));
+                    let retry_id = id_for_retry;
+                    let poster = self.media_images.get(&poster_key).cloned();
+                    let problem = self.state.media_problem(&id).cloned();
+                    if let Some(poster) = poster {
+                        block.child(
+                            img(poster)
+                                .max_w(px(video::WIDTH as f32))
+                                .max_h(px(video::HEIGHT as f32))
+                                .rounded_md()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    } else if let Some(problem) = problem.clone() {
+                        block
+                            .child(Label::new(problem.kind.title()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(Label::new(problem.kind.hint())),
+                            )
+                            .when(problem.retryable, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("{id}-retry-poster")))
+                                        .label("Retry preview")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.retry_media(
+                                                retry_id.clone(),
+                                                MediaViewKind::VideoPoster,
+                                                "poster",
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            })
+                    } else {
+                        block.child(
+                            div()
+                                .text_sm()
+                                .text_color(colors.muted_foreground)
+                                .child(Label::new("Loading video preview…")),
+                        )
+                    }
+                    .child(
+                        Button::new(SharedString::from(format!("{id}-video-play")))
+                            .label(if busy {
+                                "Loading video…"
+                            } else {
+                                "Play video"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.play_message_video(play_id.clone(), cx)
+                            })),
+                    )
+                }
+            }
+            MediaViewKind::File => {
+                let meta = media::select_file_metadata(self.state.media_assets(&id));
+                let problem = self.state.media_problem(&id).cloned();
+                let filename = meta
+                    .and_then(|asset| asset.filename.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "File".to_owned());
+                let size =
+                    meta.and_then(|asset| asset.byte_length.or(asset.advertised_byte_length));
+                let busy = self.media_fetching.contains(&format!("{id}:file"));
+                if meta.is_some() || problem.is_some() {
+                    let save_id = id.clone();
+                    let save_name = filename.clone();
+                    let retry_id = id_for_retry;
+                    let can_save =
+                        meta.is_some() && problem.as_ref().is_none_or(|problem| problem.retryable);
+                    block
+                        .child(Label::new(format!("File: {filename}")))
+                        .when_some(size, |this, size| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(Label::new(format_bytes(size))),
+                            )
+                        })
+                        .when_some(problem.clone(), |this, problem| {
+                            this.child(Label::new(problem.kind.title())).child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(Label::new(problem.kind.hint())),
+                            )
+                        })
+                        .when(can_save, |this| {
+                            this.child(
+                                Button::new(SharedString::from(format!("{id}-save-file")))
+                                    .label(if busy { "Saving…" } else { "Save file…" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_media_file(save_id.clone(), save_name.clone(), cx)
+                                    })),
+                            )
+                        })
+                        .when(
+                            problem.as_ref().is_some_and(|problem| problem.retryable),
+                            |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("{id}-retry-file")))
+                                        .label("Retry file info")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.retry_media(
+                                                retry_id.clone(),
+                                                MediaViewKind::File,
+                                                "file",
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            },
+                        )
+                } else {
+                    block.child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.muted_foreground)
+                            .child(Label::new("Loading file info…")),
+                    )
+                }
+            }
+            MediaViewKind::Voice | MediaViewKind::VideoPoster => block,
+        }
     }
 
     fn render_threads(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1179,6 +2102,7 @@ impl ChatView {
                     .map(|(index, message)| {
                         let key = format!("message-{}-{index}", message.id);
                         let outgoing = message.direction.as_deref() == Some("outgoing");
+                        let media_kind = MediaViewKind::for_message(message);
                         let body = if let Some(recall) = &message.recall {
                             recall
                                 .replacement_text
@@ -1191,6 +2115,15 @@ impl ChatView {
                                 .clone()
                                 .filter(|text| !text.is_empty())
                                 .unwrap_or_else(|| "[Voice message]".to_owned())
+                        } else if media_kind.is_some() {
+                            message
+                                .body
+                                .clone()
+                                .filter(|text| {
+                                    let trimmed = text.trim();
+                                    !trimmed.is_empty() && !trimmed.starts_with('<')
+                                })
+                                .unwrap_or_default()
                         } else {
                             message
                                 .body
@@ -1267,7 +2200,10 @@ impl ChatView {
                                                 .child(Label::new(quote)),
                                         )
                                     })
-                                    .child(Label::new(body))
+                                    .when_some(media_kind, |this, media_kind| {
+                                        this.child(self.render_media_block(message, media_kind, cx))
+                                    })
+                                    .when(!body.is_empty(), |this| this.child(Label::new(body)))
                                     .when_some(voice_id, |this, id| {
                                         this.child(
                                             h_flex()

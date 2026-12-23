@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Parallel Phase 2 parity check: drive the GPUI PoC and the React UI against
-// the same isolated simulator hub and verify shared login, inbound and send
-// behavior. Everything runs against a temporary synthetic data directory.
+// Parallel Phase 3 parity check: drive the GPUI PoC and the React UI against
+// the same isolated simulator hub and verify shared login, inbound, send and
+// inbound media behavior. Everything runs against a temporary synthetic data
+// directory.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -318,6 +319,7 @@ async function main() {
       GPUI_POC_HUB_TOKEN: hubToken,
       GPUI_POC_QR: '1',
       GPUI_POC_SEND: '1',
+      GPUI_POC_VOICE: '1',
       GPUI_POC_TRACE: '1',
       GPUI_POC_NO_TRAY: '1',
       XDG_DATA_HOME: xdgData,
@@ -522,6 +524,7 @@ async function main() {
     await reactBubble(inboundText).waitFor({ state: 'visible', timeout: 30000 });
 
     // 7. Send from React and observe it in GPUI.
+    const reactSendAt = Date.now();
     await composer.fill(reactSendText);
     await composer.press('Enter');
     await reactBubble(reactSendText).waitFor({ state: 'visible', timeout: 30000 });
@@ -535,13 +538,102 @@ async function main() {
       30000,
     );
 
+    // 8. Inbound media from the simulator renders in both clients.
+    await control({
+      op: 'receive_media',
+      account: accountId,
+      peer: 'sim_mei',
+      kind: 'image',
+    });
+    await waitForTrace(
+      'GPUI image media ready',
+      (event) =>
+        event.event === 'media.ready' &&
+        event.kind === 'image' &&
+        event.slot === 'image' &&
+        typeof event.bytes === 'number' &&
+        event.bytes > 0,
+      30000,
+    );
+    await page.locator('img.image-content').first().waitFor({
+      state: 'visible',
+      timeout: 30000,
+    });
+
+    await control({
+      op: 'receive_media',
+      account: accountId,
+      peer: 'sim_mei',
+      kind: 'file',
+    });
+    await waitForTrace(
+      'GPUI file metadata lookup',
+      (event) =>
+        event.event === 'media.lookup' &&
+        event.slot === 'file' &&
+        event.filename === 'simulator-note.txt',
+      30000,
+    );
+    await page
+      .locator('.local-file-name', { hasText: 'simulator-note.txt' })
+      .first()
+      .waitFor({ state: 'visible', timeout: 30000 });
+
+    await control({
+      op: 'receive_media',
+      account: accountId,
+      peer: 'sim_mei',
+      kind: 'video',
+    });
+    await waitForTrace(
+      'GPUI video poster ready',
+      (event) =>
+        event.event === 'media.ready' &&
+        event.kind === 'video_poster' &&
+        event.slot === 'poster' &&
+        typeof event.bytes === 'number' &&
+        event.bytes > 0,
+      30000,
+    );
+    // The hub may have proactively cached the full video, in which case React
+    // renders a video element instead of the poster button.
+    await page
+      .locator('[data-mid] video, [data-mid] button.video-poster img')
+      .first()
+      .waitFor({ state: 'visible', timeout: 30000 });
+
+    await control({
+      op: 'receive_media',
+      account: accountId,
+      peer: 'sim_mei',
+      kind: 'voice',
+    });
+    await waitForTrace(
+      'GPUI voice WAV loaded',
+      (event) =>
+        event.event === 'voice.loaded' &&
+        event.contentType === 'audio/wav' &&
+        typeof event.bytes === 'number' &&
+        event.bytes > 0,
+      30000,
+    );
+    await page.locator('.voice-bubble').first().waitFor({
+      state: 'visible',
+      timeout: 30000,
+    });
+
     // The hub paces human sends per conversation: a second submission to the
     // same thread within 30 seconds is refused. Wait for the pacing window
     // before sending from GPUI so both clients target the same conversation.
-    console.log('waiting 31s for the hub conversation send pacing window');
-    await sleep(31_000);
+    const remaining = Math.max(0, 31_000 - (Date.now() - reactSendAt));
+    if (remaining > 0) {
+      console.log(
+        `waiting ${(remaining / 1000).toFixed(1)}s for the hub conversation send pacing window`,
+      );
+      await sleep(remaining);
+    }
 
-    // 8. Send from GPUI with real keyboard input and observe it in React.
+    // 9. Send from GPUI with real keyboard input and observe it in React.
     const xenv = { ...process.env, DISPLAY: display };
     const xdotool = (args) => {
       const result = spawnSync('xdotool', args, { env: xenv, encoding: 'utf8' });
@@ -668,6 +760,12 @@ async function main() {
             inboundToBoth: inboundText,
             reactSendToBoth: reactSendText,
             gpuiSendToBoth: gpuiSendText,
+            media: {
+              image: true,
+              fileMetadata: 'simulator-note.txt',
+              videoPoster: true,
+              voiceWav: true,
+            },
           },
         },
         null,

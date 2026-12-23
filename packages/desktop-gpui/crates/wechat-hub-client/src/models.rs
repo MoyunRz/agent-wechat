@@ -101,25 +101,106 @@ pub struct Message {
     pub created_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// A separately hashed still preview of an image the hub already has.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPreview {
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub byte_length: Option<u64>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_url: Option<String>,
+}
+
+/// One copy of a message attachment and whether its bytes are verified.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaAsset {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub actual_variant: Option<String>,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub content_type: Option<String>,
     #[serde(default)]
+    pub byte_length: Option<u64>,
+    #[serde(default)]
+    pub advertised_byte_length: Option<u64>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
     pub content_url: Option<String>,
+    #[serde(default)]
+    pub animation_frames: Option<u32>,
+    #[serde(default)]
+    pub preview: Option<MediaPreview>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaLookupItem {
     pub message_id: String,
     #[serde(default)]
     pub assets: Vec<MediaAsset>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// A download or upload job returned by the media API.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaJob {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub server_message_id: Option<String>,
+    #[serde(default)]
+    pub completed_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub result: serde_json::Value,
 }
 
 /// Lifecycle of a login operation as exposed by the hub.
