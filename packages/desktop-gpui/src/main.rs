@@ -2,9 +2,45 @@
 //!
 //! This is a standalone experiment, not a shipped application. See README.md.
 
+#[cfg(feature = "chat-slice")]
 mod chat_view;
+#[cfg(not(feature = "chat-slice"))]
+mod chat_view {
+    use gpui_kit::{component::label::Label, prelude::*, *};
+    use std::sync::Arc;
+    use wechat_hub_client::HubClient;
+
+    pub struct ChatView {
+        status: String,
+    }
+
+    impl ChatView {
+        pub fn new(
+            _hub: Option<Arc<HubClient>>,
+            initial_status: String,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Self {
+            Self {
+                status: initial_status,
+            }
+        }
+    }
+
+    impl Render for ChatView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().p_4().child(Label::new(format!(
+                "Chat slice disabled (build with --features chat-slice). {}",
+                self.status
+            )))
+        }
+    }
+}
+
 mod tray;
+#[cfg(feature = "chat-slice")]
 mod video;
+#[cfg(feature = "chat-slice")]
 mod voice;
 
 use anyhow::{Context, Result};

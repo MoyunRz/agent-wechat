@@ -16,4 +16,4 @@ pub use client::HubClient;
 pub use config::{Config, Connection};
 pub use models::*;
 pub use state::{ChatState, EventEffect};
-pub use tasks::{ChatSnapshot, LoginOutcome};
+pub use tasks::{ChatSnapshot, LoginUpdate};

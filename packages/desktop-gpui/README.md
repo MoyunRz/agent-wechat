@@ -7,12 +7,18 @@ interfaces.
 
 ## Layout
 
-- `src/`: GPUI Kit desktop shell (chat view, tray, voice playback adapter and
-  video frame adapter).
+- `src/`: GPUI Kit desktop shell (Phase 2 chat view, tray, voice playback
+  adapter and video frame adapter). The chat view is behind the default
+  `chat-slice` feature; building with `--no-default-features` keeps only the
+  window shell and skips the image/audio dependencies.
 - `crates/wechat-hub-client/`: UI-independent core shared with future frontends:
-  hub `/v1` HTTP/SSE client, desktop config and keyring access, chat state,
-  background task helpers and media helpers. It has no GPUI or Tauri dependency,
-  so its tests run on their own.
+  hub `/v1` HTTP/SSE client, desktop config and keyring access, chat/login
+  models, chat state, background task helpers (snapshot fetch, QR login
+  polling with generation refresh, cursor-tracking event reconnection) and
+  media helpers. It has no GPUI or Tauri dependency, so its tests run on their
+  own.
+- `scripts/simulator-parity.mjs`: Linux parity check that runs the GPUI window
+  and the React UI against one isolated simulator hub.
 
 ## Why it has its own toolchain pin
 
@@ -25,6 +31,7 @@ or the existing CI pins.
 
 ```sh
 cargo check --manifest-path packages/desktop-gpui/Cargo.toml
+cargo +1.100.1 check -p agent-wechat-desktop-gpui --no-default-features --manifest-path packages/desktop-gpui/Cargo.toml
 cargo fmt --all --check --manifest-path packages/desktop-gpui/Cargo.toml
 cargo clippy --all-targets --locked --manifest-path packages/desktop-gpui/Cargo.toml -- -D warnings
 cargo build --manifest-path packages/desktop-gpui/Cargo.toml
@@ -57,9 +64,19 @@ Closing the main window quits the app; use `Minimize` to hide to the tray.
 
 The window reads the shipped desktop app's settings (`desktop.json`) and access
 key from the system keyring, loads accounts/threads/messages from the hub's
-`/v1` API, streams `/v1/accounts/{id}/events/stream` via SSE, and shows QR
-login images through GPUI's image element. The Composer uses `InputState`, so
-CJK IME composition and color emoji can be checked in a desktop session.
+`/v1` API, and keeps the event stream connected. Signed-out accounts show a QR
+login panel with the current login stage, QR generation and cancellation;
+the client polls until the attempt reaches a terminal state, refreshes the QR
+image when its generation changes, and reloads accounts and chat after a
+successful sign-in. The event stream reconnects with the last handled cursor
+and falls back to a fresh stream plus a full refresh when the hub reports that
+the cursor expired. The Composer uses `InputState`, so CJK IME composition and
+color emoji can be checked in a desktop session.
+
+Thread rows show display name, unread count, muted/pinned/group markers and
+the latest preview. Message rows show direction alignment, sender, timestamp,
+quote and recall state, with local Play/Stop buttons for verified voice
+messages.
 
 Outgoing sends are disabled unless `GPUI_POC_SEND=1` is set, so the PoC cannot
 send to a live account by accident.
@@ -74,10 +91,39 @@ plays the first voice message if a synthetic hub provides a verified WAV copy,
 and `GPUI_POC_VIDEO=<path>` decodes and animates a local video through FFmpeg
 and GPUI `RenderImage` (bounded to 320x180 at 5 fps, 60 frames).
 
+`GPUI_POC_TRACE=1` prints JSON lines prefixed with `[gpui-trace]` to stderr for
+hub events, snapshots and sends. The trace includes message bodies and must
+only be enabled against synthetic data, never a live account.
+
+## Parallel parity check (Linux)
+
+`scripts/simulator-parity.mjs` starts `wx-dev dev` in a temporary private data
+directory, signs in a synthetic `parity` account through the GPUI QR flow,
+loads the same account in the React Vite dev server, and checks that an
+inbound simulator message, a React send and a GPUI keyboard send reach both
+clients. It starts a dedicated Xvfb display and uses xdotool for the GPUI
+window. It never contacts a real WeChat connection.
+
+Prerequisites: a built simulator (`cargo +1.93.1 build --locked --manifest-path
+packages/native-client-rust/Cargo.toml -p wechat-simulator --bin wx-dev`), a
+built GPUI debug binary, `wechat-ui/node_modules` (`npm ci`), Xvfb, xdotool and
+a Playwright Chromium browser. Then run:
+
+```sh
+node packages/desktop-gpui/scripts/simulator-parity.mjs
+```
+
+The hub limits human sends per conversation, so the script waits about 31
+seconds between the React and GPUI sends to the same thread. Set
+`PARITY_KEEP=1` to keep the temporary data directory and logs, or
+`PARITY_ARTIFACTS_DIR=<dir>` to save a React screenshot, an `xwd` capture of
+the GPUI display and the JSONL trace. `WX_DEV_BIN` and `GPUI_PARITY_BIN`
+override the default binary paths.
+
 On a normal hub, voice messages show Play/Stop buttons and fetch only
 hub-verified `audio/wav` bytes; the hub already decodes SILK, so the client
 does not bundle its own codec or audio cache.
 
-Remaining Phase 0 checks: real desktop audio device and CJK IME / color emoji
+Remaining checks: real desktop audio device and CJK IME / color emoji
 rendering, tray and notification activation on Windows/macOS/Linux, and
 signed installer/auto-updater parity with the shipped desktop release.

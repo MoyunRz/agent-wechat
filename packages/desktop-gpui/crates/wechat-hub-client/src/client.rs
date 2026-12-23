@@ -126,6 +126,20 @@ impl HubClient {
         Ok(response.bytes()?.to_vec())
     }
 
+    pub fn cancel_login(&self, account: &str, attempt: &str) -> Result<LoginAttempt> {
+        let response = self
+            .client
+            .post(self.url(&format!(
+                "accounts/{account}/login-attempts/{attempt}/cancel"
+            ))?)
+            .bearer_auth(self.token.as_str())
+            .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+            .json(&serde_json::json!({}))
+            .send()?
+            .error_for_status()?;
+        Ok(response.json()?)
+    }
+
     pub fn lookup_media(
         &self,
         account: &str,
@@ -159,6 +173,18 @@ impl HubClient {
         &self,
         account: &str,
         after: Option<&str>,
+        on_event: impl FnMut(WechatEvent),
+    ) -> Result<()> {
+        self.stream_events_with(account, after, || {}, on_event)
+    }
+
+    /// Like [`Self::stream_events`], and calls `on_open` once the response has
+    /// been accepted, before the first event is read.
+    pub fn stream_events_with(
+        &self,
+        account: &str,
+        after: Option<&str>,
+        mut on_open: impl FnMut(),
         mut on_event: impl FnMut(WechatEvent),
     ) -> Result<()> {
         let mut request = self
@@ -168,6 +194,7 @@ impl HubClient {
             request = request.query(&[("after", after)]);
         }
         let response = request.send()?.error_for_status()?;
+        on_open();
         let mut reader = BufReader::new(response);
         let mut line = String::new();
         let (mut id, mut event, mut data) = (String::new(), String::new(), String::new());
@@ -178,10 +205,13 @@ impl HubClient {
             }
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
-                if !data.is_empty()
-                    && let Some(parsed) = parse_frame(&id, &event, &data)
-                {
-                    on_event(parsed);
+                if !data.is_empty() {
+                    if event == "error" {
+                        bail!("event stream error: {data}");
+                    }
+                    if let Some(parsed) = parse_frame(&id, &event, &data) {
+                        on_event(parsed);
+                    }
                 }
                 id.clear();
                 event.clear();

@@ -15,6 +15,7 @@ pub enum EventEffect {
 #[derive(Clone, Debug, Default)]
 pub struct ChatState {
     pub account: Option<String>,
+    pub account_authenticated: bool,
     pub threads: Vec<Thread>,
     pub selected_thread: Option<String>,
     pub messages: Vec<Message>,
@@ -26,13 +27,18 @@ impl ChatState {
     /// Sets the active account, preferring an authenticated account and then
     /// the first account on the hub.
     pub fn set_accounts(&mut self, accounts: &[AccountSummary]) -> Option<String> {
-        let account = accounts
+        let selected = accounts
             .iter()
             .find(|item| item.authenticated)
-            .or_else(|| accounts.first())
-            .map(|item| item.id.clone());
+            .or_else(|| accounts.first());
+        let account = selected.map(|item| item.id.clone());
         self.account = account.clone();
+        self.account_authenticated = selected.is_some_and(|item| item.authenticated);
         account
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.account.is_some() && self.account_authenticated
     }
 
     /// Replaces the thread list and keeps the selected thread when it still
@@ -62,6 +68,15 @@ impl ChatState {
         self.messages = messages;
     }
 
+    /// Clears conversation state when switching accounts or signing out.
+    pub fn clear_chat(&mut self) {
+        self.threads.clear();
+        self.selected_thread = None;
+        self.messages.clear();
+        self.event_count = 0;
+        self.last_event = None;
+    }
+
     /// Applies a fetched thread list, selection and message list together.
     pub fn apply_snapshot(
         &mut self,
@@ -84,7 +99,10 @@ impl ChatState {
         ));
         if event.kind == "stream.error" {
             EventEffect::Redraw
-        } else if event.kind.contains("message") || event.kind.contains("thread") {
+        } else if event.kind.contains("message")
+            || event.kind.contains("thread")
+            || event.kind == "send.updated"
+        {
             EventEffect::Refresh
         } else {
             EventEffect::Redraw
@@ -111,14 +129,17 @@ mod tests {
         AccountSummary {
             id: id.into(),
             authenticated,
+            saved_login: false,
+            own_username: None,
+            connection: None,
+            alias: None,
         }
     }
 
     fn thread(id: &str) -> Thread {
         Thread {
             id: id.into(),
-            display_name: None,
-            last_message: None,
+            ..Default::default()
         }
     }
 
@@ -128,11 +149,16 @@ mod tests {
         let accounts = vec![account("a", false), account("b", true), account("c", true)];
         assert_eq!(state.set_accounts(&accounts).as_deref(), Some("b"));
         assert_eq!(state.account.as_deref(), Some("b"));
+        assert!(state.account_authenticated);
+        assert!(state.is_signed_in());
 
         let accounts = vec![account("a", false), account("c", false)];
         assert_eq!(state.set_accounts(&accounts).as_deref(), Some("a"));
+        assert!(!state.account_authenticated);
+        assert!(!state.is_signed_in());
         assert_eq!(state.set_accounts(&[]), None);
         assert_eq!(state.account, None);
+        assert!(!state.is_signed_in());
     }
 
     #[test]
@@ -160,16 +186,38 @@ mod tests {
         };
         state.set_messages(vec![Message {
             id: "m1".into(),
-            kind: 1,
-            direction: None,
-            body: None,
-            created_at: None,
+            ..Default::default()
         }]);
         assert!(!state.select_thread("t1".into()));
         assert_eq!(state.messages.len(), 1);
         assert!(state.select_thread("t2".into()));
         assert!(state.messages.is_empty());
         assert_eq!(state.selected_thread.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn clear_chat_resets_conversation_data() {
+        let mut state = ChatState::default();
+        state.apply_snapshot(
+            vec![thread("t1")],
+            Some("t1".into()),
+            vec![Message {
+                id: "m1".into(),
+                ..Default::default()
+            }],
+        );
+        state.record_event(&WechatEvent {
+            cursor: "1".into(),
+            kind: "message.committed".into(),
+            data: serde_json::Value::Null,
+            created_at: "now".into(),
+        });
+        state.clear_chat();
+        assert!(state.threads.is_empty());
+        assert_eq!(state.selected_thread, None);
+        assert!(state.messages.is_empty());
+        assert_eq!(state.event_count, 0);
+        assert_eq!(state.last_event, None);
     }
 
     #[test]
@@ -181,9 +229,8 @@ mod tests {
             vec![Message {
                 id: "m1".into(),
                 kind: 1,
-                direction: None,
                 body: Some("hello".into()),
-                created_at: None,
+                ..Default::default()
             }],
         );
         assert_eq!(state.threads.len(), 1);
@@ -208,13 +255,24 @@ mod tests {
             state.record_event(&event("thread.updated")),
             EventEffect::Refresh
         );
+        assert_eq!(
+            state.record_event(&event("send.updated")),
+            EventEffect::Refresh
+        );
         assert_eq!(state.record_event(&event("ping")), EventEffect::Redraw);
         assert_eq!(
             state.record_event(&event("stream.error")),
             EventEffect::Redraw
         );
-        assert_eq!(state.event_count, 4);
-        assert_eq!(state.last_event.as_deref(), Some("stream.error (9) now"));
+        assert_eq!(
+            state.record_event(&event("stream.connected")),
+            EventEffect::Redraw
+        );
+        assert_eq!(state.event_count, 6);
+        assert_eq!(
+            state.last_event.as_deref(),
+            Some("stream.connected (9) now")
+        );
     }
 
     #[test]

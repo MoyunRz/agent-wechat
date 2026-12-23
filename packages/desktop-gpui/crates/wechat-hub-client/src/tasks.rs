@@ -3,10 +3,10 @@
 use crate::{
     client::HubClient,
     media::select_voice_asset,
-    models::{LoginAttempt, Message, Thread},
+    models::{LoginAttempt, LoginStage, Message, Thread, WechatEvent},
 };
 use anyhow::{Context, Result, bail};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Threads, selected thread and messages fetched together for a refresh.
 #[derive(Clone, Debug)]
@@ -63,54 +63,136 @@ pub fn fetch_voice_wav(hub: &HubClient, account: &str, message_id: &str) -> Resu
     hub.media_content(url)
 }
 
-/// Original and latest login attempt states plus the QR image when ready.
+/// One login attempt observation delivered by [`follow_login`].
 #[derive(Clone, Debug)]
-pub struct LoginOutcome {
+pub struct LoginUpdate {
     pub attempt: LoginAttempt,
-    pub current: LoginAttempt,
+    pub stage: LoginStage,
+    pub qr_generation: u64,
+    /// New QR PNG bytes when the QR image first became available or the
+    /// generation changed since the previous update.
     pub qr_png: Option<Vec<u8>>,
+    pub expires_at: Option<u64>,
+    pub detail: Option<String>,
 }
 
-/// Starts a QR login attempt and polls until the QR image can be fetched or
-/// the poll limit is reached.
-pub fn run_login_poll(
+/// Polls a login attempt until a terminal state is reached, the QR generation
+/// changes, or `on_update` returns false. Returns the last fetch error.
+pub fn follow_login(
     hub: &HubClient,
     account: &str,
-    max_polls: usize,
+    attempt_id: &str,
     interval: Duration,
-) -> Result<LoginOutcome> {
-    let attempt = hub.start_login(account)?;
-    let mut current = attempt.clone();
-    for poll in 0..max_polls {
-        let generation = current
-            .result
-            .get("qrGeneration")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        let ready = current
-            .result
-            .get("qrAvailable")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-            || current.state == "awaiting_scan";
-        if ready {
-            let qr_png = hub.login_qr(account, &current.id, generation)?;
-            return Ok(LoginOutcome {
-                attempt,
-                current,
-                qr_png: Some(qr_png),
-            });
+    mut should_stop: impl FnMut() -> bool,
+    mut on_update: impl FnMut(LoginUpdate) -> bool,
+) -> Result<()> {
+    let mut last_stage: Option<LoginStage> = None;
+    let mut last_detail: Option<String> = None;
+    let mut last_qr_generation: Option<u64> = None;
+    while !should_stop() {
+        let attempt = hub.get_login_attempt(account, attempt_id)?;
+        let stage = attempt.stage();
+        let generation = attempt.qr_generation();
+        let detail = attempt.detail().map(str::to_owned);
+        let mut qr_png = None;
+        if !stage.is_terminal() && attempt.qr_available() && last_qr_generation != Some(generation)
+        {
+            match hub.login_qr(account, attempt_id, generation) {
+                Ok(bytes) => {
+                    qr_png = Some(bytes);
+                    last_qr_generation = Some(generation);
+                }
+                Err(error) if is_http_status(&error, 409) => {
+                    // Another refresh replaced this QR; poll again for the new
+                    // generation instead of aborting the login.
+                }
+                Err(error) => return Err(error),
+            }
         }
-        if poll + 1 < max_polls {
-            std::thread::sleep(interval);
-            current = hub.get_login_attempt(account, &attempt.id)?;
+        let changed = last_stage != Some(stage) || last_detail != detail || qr_png.is_some();
+        if changed {
+            let update = LoginUpdate {
+                attempt: attempt.clone(),
+                stage,
+                qr_generation: generation,
+                qr_png,
+                expires_at: attempt.expires_at(),
+                detail: detail.clone(),
+            };
+            if !on_update(update) {
+                return Ok(());
+            }
         }
+        if stage.is_terminal() {
+            return Ok(());
+        }
+        last_stage = Some(stage);
+        last_detail = detail;
+        sleep_until_stopped(interval, &mut should_stop);
     }
-    Ok(LoginOutcome {
-        attempt,
-        current,
-        qr_png: None,
+    Ok(())
+}
+
+/// Keeps an account event stream connected, reconnecting with the last handled
+/// cursor. A cursor-expired failure clears the cursor so the next connection
+/// starts at the current event head.
+pub fn follow_events(
+    hub: &HubClient,
+    account: &str,
+    reconnect: Duration,
+    mut should_stop: impl FnMut() -> bool,
+    mut on_connected: impl FnMut(),
+    mut on_event: impl FnMut(WechatEvent),
+    mut on_error: impl FnMut(&anyhow::Error),
+) {
+    let mut cursor: Option<String> = None;
+    while !should_stop() {
+        let after = cursor.clone();
+        let result =
+            hub.stream_events_with(account, after.as_deref(), &mut on_connected, |event| {
+                if !event.cursor.is_empty() {
+                    cursor = Some(event.cursor.clone());
+                }
+                on_event(event);
+            });
+        if should_stop() {
+            break;
+        }
+        match result {
+            Ok(()) => {}
+            Err(error) => {
+                on_error(&error);
+                if is_cursor_expired(&error) {
+                    cursor = None;
+                }
+            }
+        }
+        sleep_until_stopped(reconnect, &mut should_stop);
+    }
+}
+
+fn is_http_status(error: &anyhow::Error, status: u16) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            .is_some_and(|code| code.as_u16() == status)
     })
+}
+
+fn is_cursor_expired(error: &anyhow::Error) -> bool {
+    error.to_string().contains("event_cursor_expired") || is_http_status(error, 410)
+}
+
+fn sleep_until_stopped(duration: Duration, should_stop: &mut impl FnMut() -> bool) {
+    let deadline = Instant::now() + duration;
+    while !should_stop() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+    }
 }
 
 #[cfg(test)]
@@ -191,23 +273,246 @@ mod tests {
     }
 
     #[test]
-    fn login_poll_fetches_qr_when_ready() {
+    fn login_follow_fetches_qr_then_waits_for_terminal_state() {
         let (base, requests) = serve(vec![
             (
                 "200 OK",
                 r#"{"id":"a1","state":"awaiting_scan","result":{"qrAvailable":true,"qrGeneration":4}}"#,
             ),
             ("200 OK", "PNGDATA"),
+            (
+                "200 OK",
+                r#"{"id":"a1","state":"awaiting_approval","result":{"qrAvailable":true,"qrGeneration":4}}"#,
+            ),
+            ("200 OK", r#"{"id":"a1","state":"succeeded","result":{}}"#),
         ]);
-        let outcome =
-            run_login_poll(&client(&base), "a", 3, Duration::from_millis(1)).expect("login");
-        assert_eq!(outcome.attempt.id, "a1");
-        assert_eq!(outcome.qr_png.as_deref(), Some(&b"PNGDATA"[..]));
+        let mut updates = Vec::new();
+        follow_login(
+            &client(&base),
+            "a",
+            "a1",
+            Duration::from_millis(1),
+            || false,
+            |update| {
+                updates.push(update);
+                true
+            },
+        )
+        .expect("login follow");
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].stage, LoginStage::AwaitingScan);
+        assert_eq!(updates[0].qr_generation, 4);
+        assert_eq!(updates[0].qr_png.as_deref(), Some(&b"PNGDATA"[..]));
+        assert_eq!(updates[1].stage, LoginStage::AwaitingApproval);
+        assert!(updates[1].qr_png.is_none());
+        assert_eq!(updates[2].stage, LoginStage::Succeeded);
+        assert!(updates[2].stage.is_terminal());
         assert_eq!(
             *requests.lock().unwrap(),
             vec![
-                "POST /v1/accounts/a/login-attempts",
+                "GET /v1/accounts/a/login-attempts/a1",
                 "GET /v1/accounts/a/login-attempts/a1/qr?generation=4",
+                "GET /v1/accounts/a/login-attempts/a1",
+                "GET /v1/accounts/a/login-attempts/a1",
+            ]
+        );
+    }
+
+    #[test]
+    fn login_follow_refreshes_qr_when_generation_changes() {
+        let (base, requests) = serve(vec![
+            (
+                "200 OK",
+                r#"{"id":"a1","state":"awaiting_scan","result":{"qrAvailable":true,"qrGeneration":1}}"#,
+            ),
+            ("200 OK", "PNG1"),
+            (
+                "200 OK",
+                r#"{"id":"a1","state":"awaiting_scan","result":{"qrAvailable":true,"qrGeneration":1}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"id":"a1","state":"awaiting_scan","result":{"qrAvailable":true,"qrGeneration":2}}"#,
+            ),
+            ("200 OK", "PNG2"),
+            ("200 OK", r#"{"id":"a1","state":"succeeded","result":{}}"#),
+        ]);
+        let mut updates = Vec::new();
+        follow_login(
+            &client(&base),
+            "a",
+            "a1",
+            Duration::from_millis(1),
+            || false,
+            |update| {
+                updates.push(update);
+                true
+            },
+        )
+        .expect("login follow");
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].qr_generation, 1);
+        assert_eq!(updates[0].qr_png.as_deref(), Some(&b"PNG1"[..]));
+        assert_eq!(updates[1].qr_generation, 2);
+        assert_eq!(updates[1].qr_png.as_deref(), Some(&b"PNG2"[..]));
+        assert_eq!(updates[2].stage, LoginStage::Succeeded);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                "GET /v1/accounts/a/login-attempts/a1",
+                "GET /v1/accounts/a/login-attempts/a1/qr?generation=1",
+                "GET /v1/accounts/a/login-attempts/a1",
+                "GET /v1/accounts/a/login-attempts/a1",
+                "GET /v1/accounts/a/login-attempts/a1/qr?generation=2",
+                "GET /v1/accounts/a/login-attempts/a1",
+            ]
+        );
+    }
+
+    #[test]
+    fn login_follow_retries_superseded_qr() {
+        let (base, requests) = serve(vec![
+            (
+                "200 OK",
+                r#"{"id":"a1","state":"awaiting_scan","result":{"qrAvailable":true,"qrGeneration":1}}"#,
+            ),
+            (
+                "409 Conflict",
+                r#"{"error":{"code":"login_challenge_superseded"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"id":"a1","state":"awaiting_scan","result":{"qrAvailable":true,"qrGeneration":2}}"#,
+            ),
+            ("200 OK", "PNG2"),
+            ("200 OK", r#"{"id":"a1","state":"succeeded","result":{}}"#),
+        ]);
+        let mut updates = Vec::new();
+        follow_login(
+            &client(&base),
+            "a",
+            "a1",
+            Duration::from_millis(1),
+            || false,
+            |update| {
+                updates.push(update);
+                true
+            },
+        )
+        .expect("login follow");
+        assert_eq!(updates.len(), 3);
+        assert!(updates[0].qr_png.is_none());
+        assert_eq!(updates[1].qr_generation, 2);
+        assert_eq!(updates[1].qr_png.as_deref(), Some(&b"PNG2"[..]));
+        assert_eq!(updates[2].stage, LoginStage::Succeeded);
+        assert_eq!(requests.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn event_follow_reconnects_with_last_cursor() {
+        let (base, requests) = serve(vec![
+            (
+                "200 OK",
+                "id: 1\ndata: {\"cursor\":\"1\",\"kind\":\"message.committed\",\"data\":{}}\n\nid: 2\ndata: {\"cursor\":\"2\",\"kind\":\"message.committed\",\"data\":{}}\n\n",
+            ),
+            (
+                "200 OK",
+                "id: 3\ndata: {\"cursor\":\"3\",\"kind\":\"ping\",\"data\":{}}\n\n",
+            ),
+        ]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(Mutex::new(0usize));
+        let stop = Arc::new(Mutex::new(false));
+        follow_events(
+            &client(&base),
+            "a",
+            Duration::from_millis(1),
+            {
+                let stop = stop.clone();
+                move || *stop.lock().unwrap()
+            },
+            {
+                let connections = connections.clone();
+                move || *connections.lock().unwrap() += 1
+            },
+            {
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event.cursor)
+            },
+            {
+                let errors = errors.clone();
+                let stop = stop.clone();
+                move |error| {
+                    errors.lock().unwrap().push(error.to_string());
+                    *stop.lock().unwrap() = true;
+                }
+            },
+        );
+        assert_eq!(*events.lock().unwrap(), vec!["1", "2", "3"]);
+        assert_eq!(*connections.lock().unwrap(), 2);
+        assert!(!errors.lock().unwrap().is_empty());
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                "GET /v1/accounts/a/events/stream",
+                "GET /v1/accounts/a/events/stream?after=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn event_follow_clears_cursor_after_cursor_expired() {
+        let (base, requests) = serve(vec![
+            (
+                "200 OK",
+                "id: 7\ndata: {\"cursor\":\"7\",\"kind\":\"message.committed\",\"data\":{}}\n\n",
+            ),
+            (
+                "200 OK",
+                "event: error\ndata: {\"error\":{\"code\":\"event_cursor_expired\"}}\n\n",
+            ),
+            (
+                "200 OK",
+                "id: 8\ndata: {\"cursor\":\"8\",\"kind\":\"message.committed\",\"data\":{}}\n\n",
+            ),
+        ]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(0usize));
+        let stop = Arc::new(Mutex::new(false));
+        follow_events(
+            &client(&base),
+            "a",
+            Duration::from_millis(1),
+            {
+                let stop = stop.clone();
+                move || *stop.lock().unwrap()
+            },
+            || {},
+            {
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event.cursor)
+            },
+            {
+                let errors = errors.clone();
+                let stop = stop.clone();
+                move |_| {
+                    let mut errors = errors.lock().unwrap();
+                    *errors += 1;
+                    if *errors >= 2 {
+                        *stop.lock().unwrap() = true;
+                    }
+                }
+            },
+        );
+        assert_eq!(*events.lock().unwrap(), vec!["7", "8"]);
+        assert_eq!(*errors.lock().unwrap(), 2);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                "GET /v1/accounts/a/events/stream",
+                "GET /v1/accounts/a/events/stream?after=7",
+                "GET /v1/accounts/a/events/stream",
             ]
         );
     }
