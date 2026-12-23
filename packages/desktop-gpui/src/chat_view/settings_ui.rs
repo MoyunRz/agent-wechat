@@ -706,11 +706,12 @@ impl ChatView {
                     .rounded_md()
                     .border_1()
                     .border_color(colors.border)
-                    .children(
-                        details_lines
-                            .into_iter()
-                            .map(|line| div().text_sm().child(Label::new(line))),
-                    ),
+                    .children(details_lines.into_iter().enumerate().map(|(index, line)| {
+                        div().text_sm().child(
+                            Label::new(line)
+                                .id(SharedString::from(format!("account-detail-{index}"))),
+                        )
+                    })),
             )
             .child(
                 h_flex()

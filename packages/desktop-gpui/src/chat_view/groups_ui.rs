@@ -484,6 +484,11 @@ impl ChatView {
 
     pub(super) fn toggle_member_panel(&mut self, cx: &mut Context<Self>) {
         self.groups.members_open = !self.groups.members_open;
+        self.trace(serde_json::json!({
+            "event": "thread.panel",
+            "panel": "members",
+            "open": self.groups.members_open,
+        }));
         if self.groups.members_open {
             self.groups.details_open = false;
             if let Some(thread_id) = self.state.selected_thread.clone()
@@ -497,6 +502,11 @@ impl ChatView {
 
     pub(super) fn toggle_details_panel(&mut self, cx: &mut Context<Self>) {
         self.groups.details_open = !self.groups.details_open;
+        self.trace(serde_json::json!({
+            "event": "thread.panel",
+            "panel": "details",
+            "open": self.groups.details_open,
+        }));
         if self.groups.details_open {
             self.groups.members_open = false;
         }
@@ -515,6 +525,11 @@ impl ChatView {
             return;
         }
         self.groups.mention_picker_open = !self.groups.mention_picker_open;
+        self.trace(serde_json::json!({
+            "event": "thread.panel",
+            "panel": "mention",
+            "open": self.groups.mention_picker_open,
+        }));
         if self.groups.mention_picker_open {
             self.ensure_group_context(&thread_id, cx);
             self.groups.mention_input_reset = true;
@@ -708,6 +723,11 @@ impl ChatView {
 
     pub(super) fn toggle_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.groups.thread_search_open = !self.groups.thread_search_open;
+        self.trace(serde_json::json!({
+            "event": "thread.panel",
+            "panel": "search",
+            "open": self.groups.thread_search_open,
+        }));
         if !self.groups.thread_search_open {
             self.groups.thread_search_seq = self.groups.thread_search_seq.wrapping_add(1);
             self.groups.thread_search_results.clear();
@@ -1210,6 +1230,7 @@ impl ChatView {
                 };
                 let profile_id = key.clone();
                 h_flex()
+                    .id(SharedString::from(format!("group-member-{}", member.id)))
                     .justify_between()
                     .gap_2()
                     .p_1()

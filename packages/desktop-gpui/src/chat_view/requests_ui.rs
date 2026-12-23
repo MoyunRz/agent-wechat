@@ -827,8 +827,9 @@ impl ChatView {
                             "Request history · {}",
                             history.len()
                         ))))
-                        .children(history.into_iter().map(|entry| {
+                        .children(history.into_iter().enumerate().map(|(index, entry)| {
                             div()
+                                .id(SharedString::from(format!("request-history-{index}")))
                                 .flex()
                                 .flex_col()
                                 .child(

@@ -53,8 +53,12 @@ Tauri/React 桌面前端，并把可直接复用的 hub 通信与状态逻辑收
 - `cargo +1.100.1 clippy --offline --locked --all-targets -- -D warnings`
 - `cargo +1.100.1 test --offline --locked --workspace --all-targets`（74 项通过）
 
-`scripts/simulator-parity.mjs` 在上一切片已通过（登录、双端收发、图片/文件/视频/语音
-media 状态）；本轮新增的通讯录、请求、群聊与搜索界面尚未跑过该脚本的自动化回归。
+`scripts/simulator-parity.mjs` 已通过（登录、双端收发、图片/文件/视频/语音 media
+状态）。本轮另用合成 hub 与 Xvfb/xdotool 冒烟验证了通讯录加载与分组展开、联系人详情、
+请求空态、全局搜索、设置面板，以及通过 hub API 建群后的群详情、成员面板、详情面板、
+@ 选择器与会话内搜索；期间修复了 GPUI 调试构建下重复无障碍节点 id 导致的崩溃
+（设置账户详情、联系人详情、群成员行、请求历史行）。通讯录/请求/群聊/搜索尚未并入
+`simulator-parity.mjs` 的自动化场景。
 
 ## Windows 手工测试清单
 

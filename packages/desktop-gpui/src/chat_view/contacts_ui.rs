@@ -488,9 +488,15 @@ impl ChatView {
     }
 
     pub(super) fn toggle_contact_group(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.contacts.expanded.remove(key) {
+        let expanded = !self.contacts.expanded.remove(key);
+        if expanded {
             self.contacts.expanded.insert(key.to_owned());
         }
+        self.trace(serde_json::json!({
+            "event": "contact.group",
+            "key": key,
+            "expanded": expanded,
+        }));
         cx.notify();
     }
 
@@ -2099,8 +2105,10 @@ impl ChatView {
                             lines
                                 .into_iter()
                                 .filter(|(_, value)| !value.is_empty())
-                                .map(|(label, value)| {
+                                .enumerate()
+                                .map(|(index, (label, value))| {
                                     h_flex()
+                                        .id(SharedString::from(format!("contact-line-{index}")))
                                         .gap_2()
                                         .child(
                                             div()

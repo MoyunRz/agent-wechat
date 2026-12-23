@@ -167,11 +167,16 @@ hub events, snapshots, sends and media requests/results (`media.request`,
 `media.ready`, `media.lookup`, `media.error`, `media.file.*`, `voice.*`,
 `video.*`, `media.attach.staged`, `media.send.*`), settings and cache actions
 (`account.detail*`, `account.refresh*`, `account.offline*`, `account.logout*`,
-`settings.load*`, `settings.save*`, `cache.purge*`) and AI actions
-(`ai.config.load*`, `ai.config.save*`, `ai.config.select*`, `ai.models.refresh*`,
-`ai.chat.*`, `ai.session.*`). The trace includes message bodies, AI prompts and
-AI replies, and must only be enabled against synthetic data, never a live
-account.
+`settings.load*`, `settings.save*`, `cache.purge*`), contacts and friend
+requests (`contacts.directory*`, `contacts.sync.*`, `contact.*`,
+`contact.group`, `requests.list*`, `request.action.*`), groups, conversation
+panels and search (`group.detail`, `group.members.search`, `groups.list`,
+`thread.draft`, `thread.read*`, `thread.panel`, `thread.search*`,
+`message.reply`, `message.highlight`, `search.global*`, `send.restriction`)
+and AI actions (`ai.config.load*`, `ai.config.save*`, `ai.config.select*`,
+`ai.models.refresh*`, `ai.chat.*`, `ai.session.*`). The trace includes message
+bodies, AI prompts and AI replies, and must only be enabled against synthetic
+data, never a live account.
 
 ## Parallel parity check (Linux)
 
