@@ -3,7 +3,12 @@
 //! Text is rendered directly from hub data. Color emoji and CJK IME composition
 //! are exercised through `InputState`, which uses GPUI Kit's native text input.
 
-use crate::hub::{HubClient, LoginAttempt, Message, Thread, WechatEvent};
+use crate::{
+    hub::{HubClient, LoginAttempt, MediaAsset, Message, Thread, WechatEvent},
+    video,
+    voice::VoicePlayer,
+};
+use anyhow::Context as _;
 use gpui_kit::{
     component::{
         ActiveTheme as _,
@@ -17,7 +22,7 @@ use gpui_kit::{
     *,
 };
 use smol::channel::{self, Receiver};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tempfile::NamedTempFile;
 
 /// Prevent the PoC from sending to a real account unless explicitly enabled.
@@ -34,6 +39,11 @@ pub struct ChatView {
     last_event: Option<String>,
     login_attempt: Option<LoginAttempt>,
     qr_file: Option<NamedTempFile>,
+    voice_player: VoicePlayer,
+    video_frames: Vec<Arc<RenderImage>>,
+    video_frame: usize,
+    video_label: Option<String>,
+    video_animation: bool,
     input_state: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -73,11 +83,19 @@ impl ChatView {
             last_event: None,
             login_attempt: None,
             qr_file: None,
+            voice_player: VoicePlayer::new(),
+            video_frames: Vec::new(),
+            video_frame: 0,
+            video_label: None,
+            video_animation: false,
             input_state,
             _subscriptions: subscriptions,
         };
         if this.hub.is_some() {
             this.load_accounts(cx);
+        }
+        if let Some(path) = std::env::var_os("GPUI_POC_VIDEO") {
+            this.load_video(std::path::PathBuf::from(path), cx);
         }
         this
     }
@@ -131,20 +149,29 @@ impl ChatView {
             let result = cx
                 .background_spawn(async move {
                     let threads = hub.list_threads(&account)?;
-                    let messages = match thread.as_deref() {
+                    let selected = thread.or_else(|| threads.first().map(|item| item.id.clone()));
+                    let messages = match selected.as_deref() {
                         Some(thread) => hub.list_messages(&account, thread)?,
                         None => Vec::new(),
                     };
-                    Ok::<_, anyhow::Error>((threads, messages))
+                    Ok::<_, anyhow::Error>((threads, selected, messages))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok((threads, messages)) => {
+                Ok((threads, selected, messages)) => {
                     this.threads = threads;
-                    if this.selected_thread.is_none() {
-                        this.selected_thread = this.threads.first().map(|item| item.id.clone());
-                    }
+                    this.selected_thread = selected;
                     this.messages = messages;
+                    if std::env::var_os("GPUI_POC_VOICE").is_some()
+                        && std::env::var_os(crate::config::CONFIG_OVERRIDE).is_some()
+                        && let Some(id) = this
+                            .messages
+                            .iter()
+                            .find(|message| message.kind == 34)
+                            .map(|message| message.id.clone())
+                    {
+                        this.play_voice(id, cx);
+                    }
                     cx.notify();
                 }
                 Err(error) => this.status(format!("Refresh failed: {error:#}"), cx),
@@ -267,6 +294,95 @@ impl ChatView {
         }
     }
 
+    fn play_voice(&mut self, message_id: String, cx: &mut Context<Self>) {
+        let (Some(hub), Some(account)) = (self.hub.clone(), self.account.clone()) else {
+            self.status("Select an account before playing voice", cx);
+            return;
+        };
+        self.status("Loading voice media…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let items = hub.lookup_media(&account, std::slice::from_ref(&message_id))?;
+                    let item = items
+                        .into_iter()
+                        .find(|item| item.message_id == message_id)
+                        .context("no media lookup result for message")?;
+                    let asset = select_voice_asset(&item.assets)
+                        .context("no verified voice asset available")?;
+                    let url = asset
+                        .content_url
+                        .as_deref()
+                        .context("voice asset has no content URL")?;
+                    if asset
+                        .content_type
+                        .as_deref()
+                        .is_some_and(|kind| !kind.starts_with("audio/wav"))
+                    {
+                        anyhow::bail!("unsupported voice content type");
+                    }
+                    hub.media_content(url)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(wav) => match this.voice_player.play(&wav) {
+                    Ok(()) => this.status("Playing verified voice WAV", cx),
+                    Err(error) => this.status(format!("Audio playback unavailable: {error:#}"), cx),
+                },
+                Err(error) => this.status(format!("Voice load failed: {error:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn load_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let label = path.display().to_string();
+        self.status(format!("Decoding video {label}"), cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { video::decode_frames(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(frames) => {
+                    this.video_label = Some(label);
+                    this.video_frames = frames;
+                    this.video_frame = 0;
+                    this.status(
+                        format!("Video spike: {} frames", this.video_frames.len()),
+                        cx,
+                    );
+                    this.animate_video(cx);
+                }
+                Err(error) => this.status(format!("Video decode failed: {error:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn animate_video(&mut self, cx: &mut Context<Self>) {
+        if self.video_animation || self.video_frames.len() < 2 {
+            return;
+        }
+        self.video_animation = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(Duration::from_millis(1000 / video::FPS as u64)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.video_frames.is_empty() {
+                        return false;
+                    }
+                    this.video_frame = (this.video_frame + 1) % this.video_frames.len();
+                    cx.notify();
+                    true
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Forwards hub SSE frames from a dedicated OS thread into the foreground.
     fn start_events(&mut self, cx: &mut Context<Self>) {
         let (Some(hub), Some(account)) = (self.hub.clone(), self.account.clone()) else {
@@ -320,91 +436,260 @@ impl ChatView {
     }
 }
 
+impl ChatView {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        h_flex()
+            .p_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(Label::new("Agent WeChat — Phase 0 GPUI PoC"))
+            .child(Label::new("IME / emoji: 中文输入 · 😀🎉👍🏽"))
+            .child(
+                Button::new("refresh")
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+            .child(
+                Button::new("qr")
+                    .label("QR login")
+                    .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
+            )
+            .child(
+                Button::new("video")
+                    .label("Test video")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        match std::env::var_os("GPUI_POC_VIDEO") {
+                            Some(path) => this.load_video(PathBuf::from(path), cx),
+                            None => this.status("Set GPUI_POC_VIDEO to a local video file", cx),
+                        }
+                    })),
+            )
+            .child(
+                Button::new("notify")
+                    .label("Test notification")
+                    .on_click(|_, _, cx| {
+                        cx.show_system_notification(SystemNotification {
+                            tag: "phase0".into(),
+                            title: "Agent WeChat".into(),
+                            body: "Phase 0 notification check".into(),
+                            actions: vec![
+                                SystemNotificationAction {
+                                    id: "show".into(),
+                                    label: "Show".into(),
+                                },
+                                SystemNotificationAction {
+                                    id: "dismiss".into(),
+                                    label: "Dismiss".into(),
+                                },
+                            ],
+                        });
+                    }),
+            )
+            .child(
+                Button::new("save")
+                    .label("Test file dialog")
+                    .on_click(|_, _, cx| {
+                        let start = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                        drop(cx.prompt_for_new_path(&start, Some("export.txt")));
+                    }),
+            )
+            .child(
+                Button::new("minimize")
+                    .label("Minimize")
+                    .on_click(|_, window, _| window.minimize_window()),
+            )
+            .child(
+                Button::new("quit")
+                    .label("Quit")
+                    .on_click(|_, _, cx| cx.quit()),
+            )
+    }
+
+    fn render_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .px_3()
+            .py_1()
+            .text_sm()
+            .text_color(cx.theme().colors.muted_foreground)
+            .child(Label::new(format!(
+                "{} | SSE events: {} | {}",
+                self.status,
+                self.event_count,
+                self.last_event.as_deref().unwrap_or("no events yet")
+            )))
+    }
+
+    fn render_qr(&self) -> Option<impl IntoElement + use<>> {
+        let path = self.qr_file.as_ref()?.path().to_path_buf();
+        Some(
+            div().px_3().py_2().child(
+                div()
+                    .p_2()
+                    .bg(rgb(0xffffff))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0xd0d0d0))
+                    .child(
+                        img(path)
+                            .w(px(220.))
+                            .h(px(220.))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            ),
+        )
+    }
+
+    fn render_video(&self) -> Option<impl IntoElement + use<>> {
+        let frame = self.video_frames.get(self.video_frame)?.clone();
+        let label = format!(
+            "{} — frame {}/{}",
+            self.video_label.as_deref().unwrap_or("video"),
+            self.video_frame + 1,
+            self.video_frames.len()
+        );
+        Some(
+            div().px_3().py_2().child(
+                div()
+                    .p_2()
+                    .bg(rgb(0x000000))
+                    .rounded_md()
+                    .child(
+                        img(frame)
+                            .w(px(video::WIDTH as f32))
+                            .h(px(video::HEIGHT as f32))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xe0e0e0))
+                            .child(Label::new(label)),
+                    ),
+            ),
+        )
+    }
+
+    fn render_threads(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        div()
+            .w(px(240.))
+            .flex()
+            .flex_col()
+            .p_2()
+            .gap_1()
+            .overflow_y_scrollbar()
+            .border_r_1()
+            .border_color(colors.border)
+            .children(self.threads.iter().map(|thread| {
+                let id = thread.id.clone();
+                let title = thread
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| thread.id.clone());
+                let preview = thread
+                    .last_message
+                    .as_ref()
+                    .map(|item| item.text.clone())
+                    .unwrap_or_default();
+                let selected = self.selected_thread.as_deref() == Some(id.as_str());
+                div()
+                    .id(SharedString::from(format!("thread-{id}")))
+                    .p_2()
+                    .rounded_md()
+                    .when(selected, |this| this.bg(colors.muted))
+                    .child(Label::new(title))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("thread-preview-{id}")))
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(Label::new(preview)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_thread(id.clone(), cx)))
+            }))
+    }
+
+    fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .overflow_y_scrollbar()
+            .children(self.messages.iter().enumerate().map(|(index, message)| {
+                let key = format!(
+                    "message-{index}-{}",
+                    message.created_at.as_deref().unwrap_or("")
+                );
+                let body = message.body.clone().unwrap_or_default();
+                let from = message.direction.clone().unwrap_or_default();
+                let meta = format!("{} {}", from, message.created_at.as_deref().unwrap_or(""));
+                let voice_id = if message.kind == 34 {
+                    Some(message.id.clone())
+                } else {
+                    None
+                };
+                div()
+                    .id(SharedString::from(key.clone()))
+                    .p_2()
+                    .rounded_md()
+                    .bg(colors.muted)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{key}-meta")))
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(Label::new(meta)),
+                    )
+                    .child(Label::new(body))
+                    .when_some(voice_id, |this, id| {
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new(SharedString::from(format!("{key}-play")))
+                                        .label("Play voice")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.play_voice(id.clone(), cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("{key}-stop")))
+                                        .label("Stop")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.voice_player.stop();
+                                            this.status("Voice stopped", cx);
+                                        })),
+                                ),
+                        )
+                    })
+            }))
+    }
+}
+
 impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let qr_path = self.qr_file.as_ref().map(|file| file.path().to_path_buf());
-        let sample = "IME / emoji: 中文输入 · 😀🎉👍🏽";
+        let header = self.render_header(cx);
+        let status = self.render_status(cx);
+        let qr = self.render_qr();
+        let video = self.render_video();
+        let threads = self.render_threads(cx);
+        let messages = self.render_messages(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(colors.background)
             .text_color(colors.foreground)
-            .child(
-                h_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(Label::new("Agent WeChat — Phase 0 GPUI PoC"))
-                    .child(Label::new(sample))
-                    .child(
-                        Button::new("refresh")
-                            .label("Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                    )
-                    .child(
-                        Button::new("qr")
-                            .label("QR login")
-                            .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
-                    )
-                    .child(
-                        Button::new("notify")
-                            .label("Test notification")
-                            .on_click(|_, _, cx| {
-                                cx.show_system_notification(SystemNotification {
-                                    tag: "phase0".into(),
-                                    title: "Agent WeChat".into(),
-                                    body: "Phase 0 notification check".into(),
-                                    actions: vec![],
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("save")
-                            .label("Test file dialog")
-                            .on_click(|_, _, cx| {
-                                drop(cx.prompt_for_new_path(Path::new("/tmp"), Some("export.txt")));
-                            }),
-                    )
-                    .child(
-                        Button::new("quit")
-                            .label("Quit")
-                            .on_click(|_, _, cx| cx.quit()),
-                    ),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(Label::new(format!(
-                        "{} | SSE events: {} | {}",
-                        self.status,
-                        self.event_count,
-                        self.last_event.as_deref().unwrap_or("no events yet")
-                    ))),
-            )
-            .when_some(qr_path, |this, path| {
-                this.child(
-                    div().px_3().py_2().child(
-                        div()
-                            .p_2()
-                            .bg(rgb(0xffffff))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(0xd0d0d0))
-                            .child(
-                                img(path)
-                                    .w(px(220.))
-                                    .h(px(220.))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                    ),
-                )
-            })
+            .child(header)
+            .child(status)
+            .when_some(qr, |this, qr| this.child(qr))
+            .when_some(video, |this, video| this.child(video))
             .child(
                 div()
                     .flex_1()
@@ -412,80 +697,8 @@ impl Render for ChatView {
                     .flex()
                     .border_t_1()
                     .border_color(colors.border)
-                    .child(
-                        div()
-                            .w(px(240.))
-                            .flex()
-                            .flex_col()
-                            .p_2()
-                            .gap_1()
-                            .overflow_y_scrollbar()
-                            .border_r_1()
-                            .border_color(colors.border)
-                            .children(self.threads.iter().map(|thread| {
-                                let id = thread.id.clone();
-                                let title = thread
-                                    .display_name
-                                    .clone()
-                                    .unwrap_or_else(|| thread.id.clone());
-                                let preview = thread
-                                    .last_message
-                                    .as_ref()
-                                    .map(|item| item.text.clone())
-                                    .unwrap_or_default();
-                                let selected = self.selected_thread.as_deref() == Some(id.as_str());
-                                div()
-                                    .id(SharedString::from(format!("thread-{id}")))
-                                    .p_2()
-                                    .rounded_md()
-                                    .when(selected, |this| this.bg(colors.muted))
-                                    .child(Label::new(title))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("thread-preview-{id}")))
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child(Label::new(preview)),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_thread(id.clone(), cx)
-                                    }))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .p_3()
-                            .gap_2()
-                            .overflow_y_scrollbar()
-                            .children(self.messages.iter().enumerate().map(|(index, message)| {
-                                let key = format!(
-                                    "message-{index}-{}",
-                                    message.created_at.as_deref().unwrap_or("")
-                                );
-                                let body = message.body.clone().unwrap_or_default();
-                                let from = message.direction.clone().unwrap_or_default();
-                                div()
-                                    .id(SharedString::from(key.clone()))
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(colors.muted)
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("{key}-meta")))
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child(Label::new(format!(
-                                                "{} {}",
-                                                from,
-                                                message.created_at.as_deref().unwrap_or("")
-                                            ))),
-                                    )
-                                    .child(Label::new(body))
-                            })),
-                    ),
+                    .child(threads)
+                    .child(messages),
             )
             .child(
                 h_flex()
@@ -500,5 +713,50 @@ impl Render for ChatView {
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),
             )
+    }
+}
+
+/// Pick the hub-verified WAV copy; pending, expired or external-only assets
+/// are not playable.
+fn select_voice_asset(assets: &[MediaAsset]) -> Option<&MediaAsset> {
+    assets.iter().find(|asset| {
+        asset.state == "available"
+            && asset
+                .content_url
+                .as_deref()
+                .is_some_and(|url| url.starts_with("/v1/"))
+            && (asset.kind.as_deref() == Some("voice")
+                || asset
+                    .content_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.starts_with("audio/wav")))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{chat_view::select_voice_asset, hub::MediaAsset};
+
+    fn asset(state: &str, kind: &str, url: Option<&str>) -> MediaAsset {
+        MediaAsset {
+            kind: Some(kind.into()),
+            state: state.into(),
+            content_type: Some("audio/wav".into()),
+            content_url: url.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn voice_asset_requires_available_verified_copy() {
+        let assets = vec![
+            asset("pending", "voice", Some("/v1/accounts/a/media/1/content")),
+            asset("available", "voice", Some("https://cdn.example/raw")),
+            asset("available", "voice", Some("/v1/accounts/a/media/2/content")),
+        ];
+        let picked = select_voice_asset(&assets).expect("asset");
+        assert_eq!(
+            picked.content_url.as_deref(),
+            Some("/v1/accounts/a/media/2/content")
+        );
     }
 }

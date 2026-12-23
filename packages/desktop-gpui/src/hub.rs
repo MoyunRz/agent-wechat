@@ -36,12 +36,36 @@ pub struct Thread {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub kind: u32,
     #[serde(default)]
     pub direction: Option<String>,
     #[serde(default)]
     pub body: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaAsset {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub content_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaLookupItem {
+    pub message_id: String,
+    #[serde(default)]
+    pub assets: Vec<MediaAsset>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -191,6 +215,33 @@ impl HubClient {
             ))?
             .send()?
             .error_for_status()?;
+        Ok(response.bytes()?.to_vec())
+    }
+
+    pub fn lookup_media(
+        &self,
+        account: &str,
+        message_ids: &[String],
+    ) -> Result<Vec<MediaLookupItem>> {
+        let response = self
+            .client
+            .post(self.url(&format!("accounts/{account}/media/lookup"))?)
+            .bearer_auth(self.token.as_str())
+            .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+            .json(&serde_json::json!({ "messageIds": message_ids }))
+            .send()?
+            .error_for_status()?;
+        let page: ListResponse<MediaLookupItem> = response.json()?;
+        Ok(page.items)
+    }
+
+    /// Fetches verified bytes from a hub-owned `/v1/...` content URL.
+    /// External CDN URLs are never fetched from the desktop client.
+    pub fn media_content(&self, content_url: &str) -> Result<Vec<u8>> {
+        let path = content_url
+            .strip_prefix("/v1/")
+            .context("unsupported media content URL")?;
+        let response = self.get(path)?.send()?.error_for_status()?;
         Ok(response.bytes()?.to_vec())
     }
 

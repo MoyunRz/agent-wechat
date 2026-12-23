@@ -22,8 +22,27 @@ cargo build --manifest-path packages/desktop-gpui/Cargo.toml
 
 On Linux, building needs the development headers for GTK 3, AppIndicator,
 fontconfig/freetype, X11, Wayland, xkbcommon, ALSA and Vulkan. Running needs a
-desktop session with Wayland or X11. Set `GPUI_POC_TRAY=1` to create the tray
-icon on a session with a status notifier host (a bare Xvfb display has none).
+desktop session with Wayland or X11. The tray icon is enabled by default; set
+`GPUI_POC_NO_TRAY=1` on a bare virtual display with no status notifier host.
+
+## Windows test build
+
+```powershell
+cargo +1.100.1 build --release --locked
+powershell -ExecutionPolicy Bypass -File packaging/windows-package.ps1
+```
+
+On Windows the tray, keyring (`windows-native`), native file dialogs and WASAPI
+audio output are used. Install FFmpeg on `PATH` for the video spike. Start a
+local hub with a `desktop.json` pointing to it, or let the PoC read the shipped
+desktop app's config and keyring. This produces a portable zip for manual
+testing; installer signing, notarization and auto-updates from the shipped Tauri
+release pipeline are not implemented in this experiment.
+
+Notification action buttons (`Show` / `Dismiss`), tray Show/Quit menu and a
+single-instance lock are wired up. GPUI Kit's `SystemNotification` API does not
+expose macOS inline text reply, so that Tauri/macOS feature remains a gap.
+Closing the main window quits the app; use `Minimize` to hide to the tray.
 
 The window reads the shipped desktop app's settings (`desktop.json`) and access
 key from the system keyring, loads accounts/threads/messages from the hub's
@@ -39,8 +58,15 @@ For a synthetic local hub test, set `AGENT_WECHAT_DESKTOP_CONFIG` to a temporary
 token is only consulted when `AGENT_WECHAT_DESKTOP_CONFIG` is set. With the
 normal config path, the keyring is the only credential source. Setting
 `GPUI_POC_QR=1` together with the config override starts a QR login attempt on
-launch to exercise QR image rendering in a headless check.
+launch to exercise QR image rendering in a headless check. `GPUI_POC_VOICE=1`
+plays the first voice message if a synthetic hub provides a verified WAV copy,
+and `GPUI_POC_VIDEO=<path>` decodes and animates a local video through FFmpeg
+and GPUI `RenderImage` (bounded to 320x180 at 5 fps, 60 frames).
 
-Phase 0 still needs verification for: voice playback (`wechat-audio`/SILK),
-video playback, tray and notification interaction on a real desktop session,
-packaging/signing/updater migration, and Linux/macOS/Windows parity.
+On a normal hub, voice messages show Play/Stop buttons and fetch only
+hub-verified `audio/wav` bytes; the hub already decodes SILK, so the client
+does not bundle its own codec or audio cache.
+
+Remaining Phase 0 checks: real desktop audio device and CJK IME / color emoji
+rendering, tray and notification activation on Windows/macOS/Linux, and
+signed installer/auto-updater parity with the shipped desktop release.

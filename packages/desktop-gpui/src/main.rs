@@ -5,11 +5,16 @@
 mod chat_view;
 mod config;
 mod hub;
+mod tray;
+mod video;
+mod voice;
 
+use anyhow::{Context, Result};
 use chat_view::ChatView;
 use gpui_kit::{prelude::*, *};
-use std::sync::Arc;
-use tray_icon::{Icon, TrayIconBuilder};
+use std::sync::{Arc, Mutex};
+
+const LOCK_FILE: &str = "gpui-poc.lock";
 
 fn connect_hub() -> (Option<Arc<hub::HubClient>>, String) {
     let Some(path) = config::default_path() else {
@@ -44,34 +49,93 @@ fn connect_hub() -> (Option<Arc<hub::HubClient>>, String) {
     }
 }
 
+/// Cross-platform single-instance guard released by the OS on process exit.
+fn single_instance_lock() -> Result<std::fs::File> {
+    let base = dirs::data_local_dir()
+        .context("no local data directory")?
+        .join("io.github.thisnick.agent-wechat");
+    std::fs::create_dir_all(&base)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(base.join(LOCK_FILE))?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .context("another Agent WeChat GPUI PoC instance is running")?;
+    Ok(file)
+}
+
 fn main() {
-    // A bare virtual X11 display has no status notifier host; enable the tray
-    // explicitly when running on a desktop session.
-    let _tray = if std::env::var_os("GPUI_POC_TRAY").is_some() {
-        let icon =
-            Icon::from_rgba(vec![255; 16 * 16 * 4], 16, 16).expect("valid 16x16 RGBA tray icon");
-        Some(
-            TrayIconBuilder::new()
-                .with_icon(icon)
-                .with_tooltip("Agent WeChat")
-                .build()
-                .expect("system tray icon"),
-        )
+    let _lock = match single_instance_lock() {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("{error:#}");
+            return;
+        }
+    };
+
+    let (tray_tx, tray_rx) = smol::channel::unbounded::<tray::Command>();
+    // A bare virtual X11 display has no status notifier host; opt out for headless checks.
+    let _tray = if std::env::var_os("GPUI_POC_NO_TRAY").is_none() {
+        match tray::install(tray_tx) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                eprintln!("System tray unavailable: {error:#}");
+                None
+            }
+        }
     } else {
         None
     };
 
     let (hub, status) = connect_hub();
+    let window_slot: Arc<Mutex<Option<AnyWindowHandle>>> = Arc::new(Mutex::new(None));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let hub = hub.clone();
-            let status = status.clone();
-            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                cx.new(|cx| ChatView::new(hub.clone(), status.clone(), window, cx))
+
+            let notification_slot = window_slot.clone();
+            cx.on_system_notification_response(move |response, cx| {
+                if let Some(handle) = *notification_slot.lock().unwrap() {
+                    let _ = cx.update_window(handle, |_, window, _| window.activate_window());
+                }
+                if response.action_id.as_deref() == Some("dismiss") {
+                    drop(cx.dismiss_system_notification(&response.tag));
+                }
+            });
+
+            let tray_slot = window_slot.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(command) = tray_rx.recv().await {
+                    match command {
+                        tray::Command::Activate => {
+                            if let Some(handle) = *tray_slot.lock().unwrap() {
+                                let _ = cx
+                                    .update_window(handle, |_, window, _| window.activate_window());
+                            }
+                        }
+                        tray::Command::Quit => cx.update(|app| app.quit()),
+                    }
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(800.)), cx)),
+                ..Default::default()
+            };
+            let open = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| ChatView::new(hub.clone(), status.clone(), window, cx))
+            });
+            let handle_slot = window_slot.clone();
+            cx.spawn(async move |_| {
+                if let Ok((handle, _)) = open.await {
+                    *handle_slot.lock().unwrap() = Some(handle);
+                }
+            })
+            .detach();
         });
 }
