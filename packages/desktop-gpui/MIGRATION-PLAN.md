@@ -22,7 +22,7 @@ Tauri/React 桌面前端，并把可直接复用的 hub 通信与状态逻辑收
 | Phase 0 | GPUI Kit PoC：hub API/SSE、keyring、扫码登录、会话列表与输入框、CJK IME/emoji、语音、视频 spike、托盘、通知、打包与 parity 脚手架 | 已完成 |
 | Phase 1 | 抽取 UI 无关共享核心 crate `wechat-hub-client` | 已完成 |
 | Phase 2 | 聊天纵向切片 + 模拟器 parity 检查脚本 `scripts/simulator-parity.mjs` | 已完成 |
-| Phase 3 | 媒体/语音/视频、AI 与设置、通讯录、好友请求、群聊、全局搜索、引用与 @ 提醒、Support 工作区 | 进行中；本轮完成通讯录/请求/群聊/搜索/引用与 @ 提醒，Support 仍为占位 |
+| Phase 3 | 媒体/语音/视频、AI 与设置、通讯录、好友请求、群聊、全局搜索、引用与 @ 提醒、Support 工作区 | 已完成 |
 | Phase 4 | 桌面集成：托盘与通知动作、单实例、自启动、更新器、打包与签名（含 macOS inline reply 的 API 缺口） | 待开始 |
 | Phase 5 | parity 测试场景补齐、替代 Argos 回归、保留 Tauri 回退并切流 | 待开始 |
 
@@ -71,8 +71,36 @@ Tauri/React 桌面前端，并把可直接复用的 hub 通信与状态逻辑收
 5. 既有能力回归：CJK IME 与彩色 emoji、语音播放、视频内联播放、附件上传、托盘与通知、
    离线模式与缓存清理、AI 配置与 SSE 流式对话。
 
+## 本轮交付：Phase 3 Support 工作区（含自动化）
+
+- `crates/wechat-hub-client/src/support/`：`store.rs`（每账号 JSON 文档，镜像浏览器
+  localStorage 文档结构）、`state.rs`（工单记录与草稿状态机、`build_draft_messages`）、
+  `rules.rs`（A1–A12 / B1–B8 / C1–C9 / D8–D10 规则矩阵与确认语义）、`records.rs`
+  （200 条自动记录环形缓冲）、`leads.rs`（D1–D7 线索卡）、`human_at.rs`（人工发言锚点）、
+  `sent_ledger.rs`（频率账本）、`risk.rs`（频率层/工作与安静时段/A4 关键词/A7 输出检查/
+  A12 与 C7 人工暂停/A2 回复时机）、`ai_config_gate.rs`（AI 配置 fail-closed 缓存）、
+  `executor.rs`（单定时器截止时间调度）、`auto.rs`（直聊自动回复管线）、
+  `group_auto.rs`（群聊 @ 自动回复）、`group_mention.rs`（C7 范围与确认判定）、
+  `friend_auto.rs`（好友请求自动通过）、`lifecycle.rs`（每账号后台 worker）。
+- `src/chat_view/support_ui.rs`：Support 工作区（队列/会话/草稿面板）、提示词抽屉、
+  自动规则抽屉（四段规则、确认弹窗、群列表与逐群配置、线索卡编辑器）、自动记录面板、
+  群列表只读选择、会话头部「标记为客服 / 取消标记」。
+- `src/chat_view.rs`：`RailView::Support` 激活与清除；SSE `message.committed` 新鲜事件
+  送入直聊/群聊/好友自动与人工锚点；`send.updated` 回填本地发送标识；每帧事件作为
+  deadline 唤醒源；rail 显示待接管数量；发送权限拒绝后工作台发送禁用。
+- `src/chat_view/ai_ui.rs`：保存 AI 设置时同步刷新自动化 AI 配置门。
+- 文档：`README.md` 增加 Support 工作区与自动化说明、trace 事件与发送闸门说明。
+
+## 验证结果
+
+- `cargo +1.100.1 fmt --all --check`、`cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings`、`cargo +1.100.1 test --workspace --locked`（160 项通过；含 support 核心、规则/频率/风控、直聊/群聊/好友自动化管线与 per-account worker 集成测试）均通过。
+- `cargo +1.100.1 check -p agent-wechat-desktop-gpui --no-default-features` 通过。
+- 本轮补充的自动化测试覆盖：直聊 A3 欢迎语/失败转人工/`needs_review` 不重试/A5 兜底/人工暂停/A4 关键词、群聊 @ 回复（@ 提问者、去重水位、频率/账本、C2 覆盖、关键词 hold）、好友请求自动通过（基线、黑名单、通过关键词、失败停机与重开）、worker 命令通道与共享 AI 配置门/发送闸门、AI 配置 fail-closed 重新打开后重放等待队列。
+- 缺口修复：自动化所有发送遵守 `GPUI_POC_SEND` 闸门（此前只有工作台手动发送受控）；UI 与 worker 共享同一 AI 配置门缓存（保存 AI 设置后 worker 立即生效）；`ChatView::Drop` 停止 worker；首次收到消息/打开 Support 不再误停 worker；生成草稿使用共享 store（此前读到空 store）；群聊自动回复幂等键的 attempted 集合改为实例级；工作台事件补齐 `support.*` trace。
+- Windows 手工检查清单见 `README.md`。
+
 ## 下一步
 
-1. 补齐 Support 工作区，并相应地更新导航与说明文档。
-2. 进入 Phase 4：托盘/通知、单实例、自启动、更新器、Windows/macOS 打包与签名。
-3. 扩展模拟器 parity 场景到通讯录/请求/群聊/搜索，完成 Phase 5 的 parity 回归与切流。
+1. 进入 Phase 4：自启动、更新器、Windows/macOS 打包与签名（托盘/通知动作与单实例已在
+   Phase 0 就位；macOS inline reply 受 GPUI Kit API 限制）。
+2. 扩展模拟器 parity 场景到通讯录/请求/群聊/搜索，完成 Phase 5 的 parity 回归与切流。

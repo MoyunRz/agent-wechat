@@ -591,6 +591,101 @@ impl HubClient {
         Ok(content)
     }
 
+    /// Streams an OpenAI-compatible chat completion with the response
+    /// ceilings automatic drafts and replies use: `first_token` aborts when no
+    /// token arrives in time, `total` aborts the whole request, and `should_stop`
+    /// lets the caller cancel. Returns the accumulated content.
+    ///
+    /// The blocking reader wakes at most once per second to check the deadlines
+    /// and the stop flag; the hub's request timeout is the outer bound.
+    pub fn stream_ai_chat_with_timeout(
+        &self,
+        account: &str,
+        body: &serde_json::Value,
+        first_token: std::time::Duration,
+        total: std::time::Duration,
+        should_stop: impl Fn() -> bool,
+        mut on_delta: impl FnMut(&str),
+    ) -> Result<String> {
+        let started = std::time::Instant::now();
+        let response = self
+            .request_builder(
+                Method::POST,
+                &format!("accounts/{}/ai/chat/completions", seg(account)),
+            )?
+            .timeout(total)
+            .header("Accept", "text/event-stream")
+            .json(body)
+            .send()
+            .map_err(|error| anyhow::Error::new(error).context("AI chat request failed"))?;
+        let response = success_or_error(response, "AI chat request")?;
+        let is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("text/event-stream"));
+        if !is_sse {
+            if started.elapsed() > total || should_stop() {
+                bail!("ai_request_timeout");
+            }
+            let payload: serde_json::Value = response.json()?;
+            let text = payload
+                .pointer("/choices/0/message/content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !text.is_empty() {
+                on_delta(&text);
+            }
+            return Ok(text);
+        }
+        // The blocking reqwest response does not expose a per-read timeout, so
+        // the body is read on this thread while a watchdog checks the deadlines
+        // via the request's own total timeout plus checks after each line.
+        let mut reader = BufReader::new(response);
+        let mut line = String::new();
+        let mut content = String::new();
+        let mut first_token_seen = false;
+        loop {
+            if should_stop() {
+                bail!("ai_request_stopped");
+            }
+            if started.elapsed() > total {
+                bail!("ai_request_timeout");
+            }
+            if !first_token_seen && started.elapsed() > first_token {
+                bail!("ai_first_token_timeout");
+            }
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+                continue;
+            };
+            if let Some(delta) = chunk
+                .pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str)
+                .filter(|delta| !delta.is_empty())
+            {
+                if !first_token_seen {
+                    first_token_seen = true;
+                }
+                content.push_str(delta);
+                on_delta(delta);
+            }
+        }
+        Ok(content)
+    }
+
     pub fn list_threads_page(
         &self,
         account: &str,

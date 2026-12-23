@@ -112,9 +112,9 @@ Outgoing sends are disabled unless `GPUI_POC_SEND=1` is set, so the PoC cannot
 send to a live account by accident.
 
 The left navigation rail switches between Chats, Contacts, Requests, AI,
-Support and Settings workspaces. Phase 3 implements Chats, Contacts, Requests,
-AI and Settings; Support still shows a placeholder until its slice lands. See
-`MIGRATION-PLAN.md` for the phased migration plan and current status.
+Support and Settings workspaces. Phase 3 implements all six, including the AI
+support workbench; see `MIGRATION-PLAN.md` for the phased migration plan and
+current status.
 
 Contacts covers grouped directories (personal, official, service, WeCom and
 system), contact detail with remark and relationship-privacy editing, contact
@@ -151,6 +151,50 @@ that preserves the partial reply. Streaming uses the hub
 `/v1/accounts/{account}/ai/chat/completions` route over SSE and falls back to a
 plain JSON response when the service does not stream. API keys are never
 included in trace lines.
+
+The **Support** workspace is the AI support workbench: a queue of marked direct
+chats, a read-only transcript, an AI draft panel, a prompt drawer, an automatic
+rules drawer and an automatic-records panel. Support state is stored per
+account as JSON under `gpui-support/<account>/` in the local app data directory
+(`state.json`, `rules.json`, `records.json`, `leads.json`, `human-at.json`,
+`sent-ledger.json`, `group-auto.json`), mirroring the browser frontend's
+localStorage documents. A direct chat joins/leaves the queue from the chat
+header's **Mark as support** / **Remove mark** bar; groups, system chats and the
+account itself are not eligible.
+
+The queue shows the marked chats grouped by status (waiting for an agent, AI,
+with an agent) with pending/agent filters and 20-row paging. The transcript
+shows the latest 50 messages; the draft panel edits the reply, shows the draft
+state, can generate/regenerate/stop a draft and send it. A draft is generated
+from the latest 20 messages / 8000 characters with a 20 s first-token and 120 s
+overall timeout; an uncertain send outcome stays as `needs_review` and is never
+resent automatically. Manual sends require `GPUI_POC_SEND=1` and are refused
+after a permission refusal.
+
+The **Automatic rules** drawer covers the PRD rule matrix with risk
+confirmations: direct auto-reply (A1–A12, including welcome template,
+hand-to-agent keywords, failover, work/quiet hours, frequency ceilings and
+human pause), friend-request auto-accept (B1–B8), group @ auto-reply (C1–C9,
+group list with per-group mode/prompt/range) and lead analysis (D8–D10 with a
+per-chat D1–D7 lead card). Rule edits wait for **Save rules**; the master switch
+and risk acknowledgements persist immediately. The **Records** panel shows the
+newest 200 automatic-action audit records (time, type, object, action, result,
+reason) and clears them after confirmation.
+
+The automation runs in a per-account background worker started with the signed-in
+account's event stream. Every SSE frame wakes due deadlines; direct, group and
+friend-request automation follow the same gates, ledgers and audit records as the
+React frontend, with the same idempotency keys and `needs_review` handling. Every
+automatic send (direct reply, welcome messages, group replies) and every workbench
+manual send also obeys `GPUI_POC_SEND=1`; with it unset the engines record the
+skip (`send_disabled`) without contacting the hub. The workbench and automation
+share one AI-config gate: saving AI settings refreshes the same cache the worker
+uses, and a missing or unreadable config keeps automation closed. The workbench
+and automation share the hub client's `/v1` routes; no support-specific hub
+routes exist. `GPUI_POC_TRACE=1` prints `support.*` trace events (mark,
+draft, rules, records, send, automation); like the other trace families it
+includes message bodies and must only be used against synthetic data.
+
 
 For a synthetic local hub test, set `AGENT_WECHAT_DESKTOP_CONFIG` to a temporary
 `desktop.json` and `GPUI_POC_HUB_TOKEN` to a 32+ character test token; the env

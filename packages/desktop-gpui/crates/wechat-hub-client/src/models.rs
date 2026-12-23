@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountSummary {
     pub id: String,
@@ -87,6 +87,21 @@ pub struct RecallInfo {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MessageMentions {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub user_ids: Vec<String>,
+    #[serde(rename = "self", default)]
+    pub self_mention: Option<bool>,
+    #[serde(default)]
+    pub all: Option<bool>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
     #[serde(default)]
@@ -109,6 +124,8 @@ pub struct Message {
     pub body: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub mentions: Option<MessageMentions>,
 }
 
 /// A separately hashed still preview of an image the hub already has.
@@ -788,7 +805,7 @@ impl LoginAttempt {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendIntent {
     pub id: String,
@@ -799,6 +816,10 @@ pub struct SendIntent {
     #[serde(default)]
     pub state: String,
     #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
     pub error_code: Option<String>,
     #[serde(default)]
     pub local_message_id: Option<String>,
@@ -806,7 +827,7 @@ pub struct SendIntent {
     pub created_at: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     bound(deserialize = "T: serde::Deserialize<'de>")

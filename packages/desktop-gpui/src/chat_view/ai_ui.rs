@@ -142,9 +142,19 @@ impl ChatView {
         }
         self.ai_form_models = config.models.clone();
         self.ai_form_reasoning = config.reasoning.clone();
-        self.ai_config = Some(config);
+        self.ai_config = Some(config.clone());
         self.ai_config_error = None;
         self.ai_inputs_sync_pending = true;
+        // Keep the support automation's cached AI gate in step with settings.
+        if let Some(account) = self.state.account.clone() {
+            self.support.ai_config = Some(config.clone());
+            self.support.ai_config_status = super::support_ui::AiConfigStatus::Ready;
+            self.support.gates.refresh(&account, Some(&config));
+            if let Some(automation) = &self.support.automation {
+                automation
+                    .send(wechat_hub_client::support::lifecycle::SupportCommand::AiConfigChanged);
+            }
+        }
     }
 
     pub(super) fn ensure_ai_config(&mut self, force: bool, cx: &mut Context<Self>) {

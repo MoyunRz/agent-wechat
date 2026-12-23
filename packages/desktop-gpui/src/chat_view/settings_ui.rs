@@ -71,6 +71,7 @@ impl ChatView {
         self.ai_sessions = sessions;
         self.ai_archived = store.archived;
         self.ai_active_id = self.ai_sessions.first().map(|session| session.id.clone());
+        self.support.reset_for_account(account);
     }
 
     pub(super) fn select_settings_category(

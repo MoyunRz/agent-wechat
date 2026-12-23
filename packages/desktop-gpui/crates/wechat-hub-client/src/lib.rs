@@ -10,6 +10,7 @@ pub mod config;
 pub mod media;
 pub mod models;
 pub mod state;
+pub mod support;
 pub mod tasks;
 
 pub use client::HubClient;

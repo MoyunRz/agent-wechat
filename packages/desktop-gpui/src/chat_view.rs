@@ -10,6 +10,7 @@ mod groups_ui;
 mod requests_ui;
 mod search_ui;
 mod settings_ui;
+mod support_ui;
 
 use crate::{media_ui, video, voice::VoicePlayer};
 use gpui_kit::{
@@ -20,6 +21,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         label::Label,
         scroll::ScrollableElement as _,
+        v_flex,
     },
     prelude::*,
     *,
@@ -44,6 +46,7 @@ use wechat_hub_client::{
     config::CONFIG_OVERRIDE,
     media::{self, MediaProblem, MediaProblemKind, MediaViewKind, OutboundMediaKind},
     state::stream_error_detail,
+    support::leads::SUPPORT_LEAD_SUMMARY_MAX_CHARS,
     tasks::{self, MediaFetchOutcome},
 };
 
@@ -227,6 +230,20 @@ pub struct ChatView {
     requests: requests_ui::RequestsState,
     groups: groups_ui::GroupsState,
     search: search_ui::GlobalSearchState,
+    support: support_ui::SupportState,
+    support_default_prompt_input: Entity<InputState>,
+    support_draft_input: Entity<InputState>,
+    support_prompt_override_input: Entity<InputState>,
+    support_rules_text_input: Entity<InputState>,
+    support_b3_input: Entity<InputState>,
+    support_b4_input: Entity<InputState>,
+    support_lead_summary_input: Entity<InputState>,
+    support_lead_contact_input: Entity<InputState>,
+    support_rules_category_input: Entity<InputState>,
+    support_group_search_input: Entity<InputState>,
+    support_group_prompt_target: String,
+    support_rules_category_sync: bool,
+    support_group_search_sync: bool,
     contacts_search_input: Entity<InputState>,
     contact_remark_input: Entity<InputState>,
     contact_request_input: Entity<InputState>,
@@ -251,6 +268,7 @@ impl Drop for ChatView {
         self.media_stop.store(true, Ordering::Relaxed);
         self.outbound_stop.store(true, Ordering::Relaxed);
         self.ai_stream_stop.store(true, Ordering::Relaxed);
+        self.support.stop_automation();
         self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
         self.voice_player.stop();
     }
@@ -300,6 +318,31 @@ impl ChatView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search group members"));
         let mention_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search members to mention"));
+        let support_default_prompt_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Leave empty to use the built-in prompt")
+        });
+        let support_draft_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Generate a draft or type a reply"));
+        let support_prompt_override_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Leave empty to use the account default")
+        });
+        let support_rules_text_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Write the full message that will be sent")
+        });
+        let support_b3_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Comma separated; empty accepts all")
+        });
+        let support_b4_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Comma separated blocklist keywords")
+        });
+        let support_lead_summary_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Lead summary (max 80 characters)"));
+        let support_lead_contact_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Masked contact"));
+        let support_rules_category_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Custom category"));
+        let support_group_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search support groups"));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
             &input_state,
@@ -437,6 +480,139 @@ impl ChatView {
                 _ => {}
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &support_default_prompt_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = this
+                        .support_default_prompt_input
+                        .read(cx)
+                        .value()
+                        .to_string();
+                    this.support_change_default_prompt(value, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_draft_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = this.support_draft_input.read(cx).value().to_string();
+                    this.support_change_draft(value, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_prompt_override_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = this
+                        .support_prompt_override_input
+                        .read(cx)
+                        .value()
+                        .to_string();
+                    this.support_change_prompt_override(value, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_rules_text_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = this.support_rules_text_input.read(cx).value().to_string();
+                    this.support_apply_rules_text(value);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_b3_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = this.support_b3_input.read(cx).value().to_string();
+                    this.support_patch_rules(|rules| rules.b3 = value);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_b4_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = this.support_b4_input.read(cx).value().to_string();
+                    this.support_patch_rules(|rules| rules.b4 = value);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_lead_summary_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value: String = this
+                        .support_lead_summary_input
+                        .read(cx)
+                        .value()
+                        .chars()
+                        .take(SUPPORT_LEAD_SUMMARY_MAX_CHARS)
+                        .collect();
+                    if let Some(lead) = this.support.draft_lead.as_mut() {
+                        lead.summary = value;
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_lead_contact_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = this.support_lead_contact_input.read(cx).value().to_string();
+                    if let Some(lead) = this.support.draft_lead.as_mut() {
+                        lead.contact = value;
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_rules_category_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
+                    let value = this
+                        .support_rules_category_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_owned();
+                    this.support_add_custom_category(value, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &support_group_search_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.support_group_search_changed(cx);
+                }
+            },
+        ));
 
         let mut this = Self {
             hub,
@@ -511,6 +687,20 @@ impl ChatView {
             requests: requests_ui::RequestsState::default(),
             groups: groups_ui::GroupsState::default(),
             search: search_ui::GlobalSearchState::default(),
+            support: support_ui::SupportState::new(),
+            support_default_prompt_input,
+            support_draft_input,
+            support_prompt_override_input,
+            support_rules_text_input,
+            support_b3_input,
+            support_b4_input,
+            support_lead_summary_input,
+            support_lead_contact_input,
+            support_rules_category_input,
+            support_group_search_input,
+            support_group_prompt_target: String::new(),
+            support_rules_category_sync: false,
+            support_group_search_sync: false,
             contacts_search_input,
             contact_remark_input,
             contact_request_input,
@@ -548,6 +738,7 @@ impl ChatView {
                 }
             }
             RailView::Ai => self.ensure_ai_config(false, cx),
+            RailView::Support => self.support_view_activated(cx),
             _ => {}
         }
         self.trace(serde_json::json!({
@@ -1000,6 +1191,23 @@ impl ChatView {
                             "localMessageId": intent.local_message_id,
                         }));
                         this.status(format!("Send intent {} ({})", intent.id, intent.state), cx);
+                        // A person-authored accepted send updates the human-priority
+                        // anchor and cancels any queued automatic reply.
+                        if matches!(intent.state.as_str(), "accepted" | "queued" | "submitting")
+                            && !this.support.account.is_empty()
+                        {
+                            wechat_hub_client::support::human_at::record_human_message(
+                                &this.support.store,
+                                &this.support.account,
+                                &thread_for_record,
+                                Some(wechat_hub_client::support::store::now_millis()),
+                            );
+                            if let Some(automation) = &this.support.automation {
+                                automation.send(
+                                    wechat_hub_client::support::lifecycle::SupportCommand::Wake,
+                                );
+                            }
+                        }
                         if let Some(thread) = this
                             .state
                             .threads
@@ -2105,6 +2313,9 @@ impl ChatView {
         self.stream_seq = self.stream_seq.wrapping_add(1);
         self.stream_status = "idle".into();
         self.stream_connected_before = false;
+        // No stream means no incoming events and no wake source, so the
+        // account's support automation stops with it.
+        self.support.stop_automation();
     }
 
     /// Forwards hub SSE frames from a dedicated OS thread into the foreground.
@@ -2113,6 +2324,9 @@ impl ChatView {
             return;
         };
         self.stop_events();
+        // Start the automatic takeover for this account before the stream
+        // opens, so no event can arrive without its executor.
+        self.support_ensure_automation(&self.hub.clone(), Some(&account));
         self.stream_status = "connecting".into();
         let seq = self.stream_seq;
         let stop = Arc::new(AtomicBool::new(false));
@@ -2195,6 +2409,7 @@ impl ChatView {
                         "state": state,
                     }));
                     self.status(format!("Send {id}: {state}"), cx);
+                    self.support_on_send_update(&event);
                 }
                 self.trace(serde_json::json!({
                     "event": "stream.event",
@@ -2202,6 +2417,8 @@ impl ChatView {
                     "kind": event.kind,
                     "data": event.data,
                 }));
+                self.support_on_message_event(&event, cx);
+                self.support_on_stream_wake();
                 match effect {
                     EventEffect::Refresh => self.refresh(cx),
                     EventEffect::Redraw => cx.notify(),
@@ -2926,6 +3143,7 @@ impl Render for ChatView {
         self.sync_pending_contact_inputs(window, cx);
         self.sync_pending_group_inputs(window, cx);
         self.sync_pending_search_inputs(window, cx);
+        self.sync_pending_support_inputs(window, cx);
         let colors = cx.theme().colors;
         let header = self.render_header(cx);
         let status = self.render_status(cx);
@@ -2937,9 +3155,7 @@ impl Render for ChatView {
             RailView::Contacts => self.render_contacts(cx).into_any_element(),
             RailView::Requests => self.render_requests(cx).into_any_element(),
             RailView::Ai => self.render_ai(cx).into_any_element(),
-            RailView::Support => self
-                .render_placeholder("Support", "Support workbench will appear here.", cx)
-                .into_any_element(),
+            RailView::Support => self.render_support(cx).into_any_element(),
             RailView::Settings => self.render_settings(cx).into_any_element(),
         };
         let global_search = self
@@ -3000,36 +3216,27 @@ impl ChatView {
             .border_color(colors.border)
             .children(items.into_iter().map(|(view, label)| {
                 let active = self.active_view == view;
+                let pending = if view == RailView::Support {
+                    let count = self.support.pending_count();
+                    if count > 0 {
+                        format!(
+                            " ({})",
+                            wechat_hub_client::support::state::badge_text(count)
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
                 Button::new(SharedString::from(format!("rail-{}", view.as_str())))
                     .label(if active {
-                        format!("• {label}")
+                        format!("• {label}{pending}")
                     } else {
-                        label.to_owned()
+                        format!("{label}{pending}")
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_active_view(view, cx)))
             }))
-    }
-
-    fn render_placeholder(
-        &self,
-        title: &'static str,
-        body: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let colors = cx.theme().colors;
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .child(div().text_xl().child(Label::new(title)))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(Label::new(body)),
-            )
     }
 
     fn render_chat_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -3058,6 +3265,7 @@ impl ChatView {
             .as_deref()
             .is_some_and(|id| self.member_mention_allowed(id));
         let send_denied = self.groups.send_denied;
+        let support_mark = self.render_support_mark_bar(cx);
         div()
             .flex_1()
             .min_h(px(0.))
@@ -3077,6 +3285,7 @@ impl ChatView {
                             .flex_1()
                             .min_w(px(0.))
                             .min_h(px(0.))
+                            .when_some(support_mark, |this, bar| this.child(bar))
                             .when_some(thread_search, |this, panel| this.child(panel))
                             .child(messages),
                     )

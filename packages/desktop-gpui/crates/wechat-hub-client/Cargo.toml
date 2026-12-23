@@ -8,9 +8,12 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 dirs = "7.0.0"
+regex = "1.13.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+smol = "2.0.2"
+time = { version = "0.3.55", features = ["local-offset", "parsing"] }
 uuid = { version = "1.30.0", features = ["v4"] }
 zeroize = "1.9.2"
 
@@ -22,3 +25,6 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
