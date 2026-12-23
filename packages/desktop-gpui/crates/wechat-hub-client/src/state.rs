@@ -37,6 +37,7 @@ pub struct MessageMediaState {
 pub struct ChatState {
     pub account: Option<String>,
     pub account_authenticated: bool,
+    pub account_summary: Option<AccountSummary>,
     pub threads: Vec<Thread>,
     pub selected_thread: Option<String>,
     pub messages: Vec<Message>,
@@ -56,6 +57,7 @@ impl ChatState {
         let account = selected.map(|item| item.id.clone());
         self.account = account.clone();
         self.account_authenticated = selected.is_some_and(|item| item.authenticated);
+        self.account_summary = selected.cloned();
         account
     }
 
@@ -246,6 +248,10 @@ mod tests {
             own_username: None,
             connection: None,
             alias: None,
+            contact_sync_ready: false,
+            native_runtime: false,
+            storage_mode: None,
+            offline_mode: false,
         }
     }
 

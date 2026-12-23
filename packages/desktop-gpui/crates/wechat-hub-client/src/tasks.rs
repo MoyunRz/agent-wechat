@@ -8,8 +8,8 @@ use crate::{
         select_media_asset, select_voice_asset, validate_media_bytes,
     },
     models::{
-        LoginAttempt, LoginStage, MediaAsset, MediaJob, MediaLookupItem, Message, OwnedMediaSource,
-        Thread, WechatEvent,
+        Contact, LoginAttempt, LoginStage, MediaAsset, MediaJob, MediaLookupItem, Message,
+        Operation, OwnedMediaSource, Thread, WechatEvent,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -48,6 +48,94 @@ pub fn fetch_snapshot(
         selected_thread,
         messages,
     })
+}
+
+/// Result of following one asynchronous hub operation to a terminal state.
+#[derive(Clone, Debug)]
+pub struct OperationWait {
+    pub operation: Operation,
+    pub terminal: bool,
+    pub detail: Option<String>,
+}
+
+/// Follows an operation with bounded polling. `terminal` is false when the
+/// deadline, cancellation or a poll error interrupted the wait, so callers can
+/// report an uncertain result instead of retrying a mutation blindly.
+pub fn wait_operation(
+    hub: &HubClient,
+    account: &str,
+    mut operation: Operation,
+    poll_interval: Duration,
+    timeout: Duration,
+    mut should_stop: impl FnMut() -> bool,
+) -> OperationWait {
+    if operation.is_terminal() {
+        return OperationWait {
+            operation,
+            terminal: true,
+            detail: None,
+        };
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if should_stop() {
+            return OperationWait {
+                operation,
+                terminal: false,
+                detail: Some("cancelled".into()),
+            };
+        }
+        if Instant::now() >= deadline {
+            return OperationWait {
+                operation,
+                terminal: false,
+                detail: Some("timeout".into()),
+            };
+        }
+        sleep_until_stopped(poll_interval, &mut should_stop);
+        if should_stop() {
+            return OperationWait {
+                operation,
+                terminal: false,
+                detail: Some("cancelled".into()),
+            };
+        }
+        match hub.get_operation(account, &operation.id) {
+            Ok(next) => {
+                operation = next;
+                if operation.is_terminal() {
+                    return OperationWait {
+                        operation,
+                        terminal: true,
+                        detail: None,
+                    };
+                }
+            }
+            Err(error) => {
+                return OperationWait {
+                    operation,
+                    terminal: false,
+                    detail: Some(format!("{error:#}")),
+                };
+            }
+        }
+    }
+}
+
+/// Loads the whole saved contact directory with cursor paging, bounded to
+/// forty pages of 200 rows.
+pub fn fetch_contact_directory(hub: &HubClient, account: &str) -> Result<Vec<Contact>> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..40 {
+        let page = hub.list_contacts(account, "", 200, cursor.as_deref())?;
+        items.extend(page.items);
+        cursor = page.next_cursor.filter(|next| !next.is_empty());
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(items)
 }
 
 /// Looks up a voice message's verified media asset and returns the hub-decoded
@@ -548,13 +636,6 @@ pub fn fetch_message_media(
     let deadline = Instant::now() + options.timeout;
     let mut item = lookup_message_item(hub, account, message_id)?;
     if !options.allow_transfer {
-        if let Some(problem) = lookup_problem(&item.assets, kind) {
-            return Err(MediaFetchError {
-                problem,
-                assets: item.assets,
-                detail: "lookup reported unavailable media".into(),
-            });
-        }
         if item.assets.is_empty() {
             return Err(media_failure(
                 MediaProblemKind::Missing,
@@ -563,6 +644,18 @@ pub fn fetch_message_media(
                 Vec::new(),
                 "lookup returned no assets",
             ));
+        }
+        // A metadata-only lookup may see an already cached copy (for example
+        // after the hub's proactive download finished). That is still usable
+        // metadata; callers decide whether to fetch bytes separately.
+        if select_media_asset(&item.assets, kind).is_none()
+            && let Some(problem) = lookup_problem(&item.assets, kind)
+        {
+            return Err(MediaFetchError {
+                problem,
+                assets: item.assets,
+                detail: "lookup reported unavailable media".into(),
+            });
         }
         return Ok(MediaFetchOutcome::NeedsTransfer {
             assets: item.assets,
@@ -1266,6 +1359,37 @@ mod tests {
     }
 
     #[test]
+    fn file_metadata_lookup_accepts_already_available_copy() {
+        let (base, requests) = serve_http(vec![(
+            "200 OK",
+            json_body(
+                r#"{"items":[{"messageId":"m1","assets":[{"id":"a1","kind":"file","variant":"original","state":"available","filename":"already.txt","byteLength":45,"contentType":"text/plain","contentUrl":"/v1/accounts/a/media/a1/content"}]}]}"#,
+            ),
+        )]);
+        let outcome = fetch_message_media(
+            &client(&base),
+            "a",
+            "m1",
+            MediaViewKind::File,
+            MediaFetchOptions::new(false, Duration::from_millis(1), Duration::from_secs(1)),
+            || false,
+        )
+        .expect("metadata lookup");
+        match outcome {
+            MediaFetchOutcome::NeedsTransfer { assets } => {
+                let metadata = crate::media::select_file_metadata(&assets).expect("metadata");
+                assert_eq!(metadata.filename.as_deref(), Some("already.txt"));
+                assert_eq!(metadata.byte_length, Some(45));
+            }
+            MediaFetchOutcome::Ready(_) => panic!("metadata lookup must not fetch bytes"),
+        }
+        assert_eq!(
+            media_requests(&requests),
+            vec!["POST /v1/accounts/a/media/lookup"]
+        );
+    }
+
+    #[test]
     fn pending_image_transfers_then_fetches_verified_bytes() {
         let (base, requests) = serve_http(vec![
             (
@@ -1791,6 +1915,126 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(result.job.state, "accepted");
         assert_eq!(media_requests(&requests).len(), 4);
+    }
+
+    #[test]
+    fn wait_operation_polls_until_terminal() {
+        let (base, requests) = serve_http(vec![
+            (
+                "200 OK",
+                json_body(r#"{"id":"op1","kind":"sync","state":"running"}"#),
+            ),
+            (
+                "200 OK",
+                json_body(r#"{"id":"op1","kind":"sync","state":"succeeded","result":{"count":2}}"#),
+            ),
+        ]);
+        let started: Operation =
+            serde_json::from_str(r#"{"id":"op1","kind":"sync","state":"queued"}"#)
+                .expect("operation");
+        let wait = wait_operation(
+            &client(&base),
+            "a",
+            started,
+            Duration::from_millis(1),
+            Duration::from_secs(2),
+            || false,
+        );
+        assert!(wait.terminal);
+        assert_eq!(wait.operation.state, "succeeded");
+        assert_eq!(wait.operation.result, Some(serde_json::json!({"count": 2})));
+        assert_eq!(
+            media_requests(&requests),
+            vec![
+                "GET /v1/accounts/a/operations/op1",
+                "GET /v1/accounts/a/operations/op1",
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_operation_reports_timeout_cancel_and_poll_error() {
+        let (base, requests) = serve_http(vec![
+            (
+                "200 OK",
+                json_body(r#"{"id":"op1","kind":"sync","state":"running"}"#),
+            ),
+            (
+                "500 Internal Server Error",
+                json_body(r#"{"error":{"code":"unavailable"}}"#),
+            ),
+        ]);
+        let started: Operation =
+            serde_json::from_str(r#"{"id":"op1","kind":"sync","state":"queued"}"#)
+                .expect("operation");
+        let cancelled = wait_operation(
+            &client(&base),
+            "a",
+            started.clone(),
+            Duration::from_millis(1),
+            Duration::from_secs(2),
+            || true,
+        );
+        assert!(!cancelled.terminal);
+        assert_eq!(cancelled.detail.as_deref(), Some("cancelled"));
+        assert!(media_requests(&requests).is_empty());
+
+        let timed_out = wait_operation(
+            &client(&base),
+            "a",
+            started.clone(),
+            Duration::from_millis(1),
+            Duration::ZERO,
+            || false,
+        );
+        assert!(!timed_out.terminal);
+        assert_eq!(timed_out.detail.as_deref(), Some("timeout"));
+        assert!(media_requests(&requests).is_empty());
+
+        let errored = wait_operation(
+            &client(&base),
+            "a",
+            started,
+            Duration::from_millis(1),
+            Duration::from_secs(2),
+            || false,
+        );
+        assert!(!errored.terminal);
+        assert!(errored.detail.is_some());
+        assert_eq!(
+            media_requests(&requests),
+            vec![
+                "GET /v1/accounts/a/operations/op1",
+                "GET /v1/accounts/a/operations/op1",
+            ]
+        );
+    }
+
+    #[test]
+    fn contact_directory_follows_cursor_pages() {
+        let (base, requests) = serve_http(vec![
+            (
+                "200 OK",
+                json_body(
+                    r#"{"items":[{"id":"c1","username":"wxid_1","displayName":"One"}],"nextCursor":"page2"}"#,
+                ),
+            ),
+            (
+                "200 OK",
+                json_body(r#"{"items":[{"id":"c2","username":"wxid_2","displayName":"Two"}]}"#),
+            ),
+        ]);
+        let contacts = fetch_contact_directory(&client(&base), "a").expect("contacts");
+        assert_eq!(contacts.len(), 2);
+        assert_eq!(contacts[0].username, "wxid_1");
+        assert_eq!(contacts[1].display_name.as_deref(), Some("Two"));
+        assert_eq!(
+            media_requests(&requests),
+            vec![
+                "GET /v1/accounts/a/contacts?limit=200",
+                "GET /v1/accounts/a/contacts?limit=200&cursor=page2",
+            ]
+        );
     }
 
     #[test]

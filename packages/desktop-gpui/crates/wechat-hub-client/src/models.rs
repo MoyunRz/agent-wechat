@@ -1,6 +1,6 @@
 //! JSON payload types for the native hub's `/v1` API and SSE events.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +16,14 @@ pub struct AccountSummary {
     pub connection: Option<String>,
     #[serde(default)]
     pub alias: Option<String>,
+    #[serde(default)]
+    pub contact_sync_ready: bool,
+    #[serde(default)]
+    pub native_runtime: bool,
+    #[serde(default)]
+    pub storage_mode: Option<String>,
+    #[serde(default)]
+    pub offline_mode: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -221,6 +229,442 @@ pub struct OwnedMediaSource {
     pub created_at: String,
 }
 
+/// Per-kind proactive media caching switches.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProactiveCacheKinds {
+    #[serde(default = "default_true")]
+    pub image: bool,
+    #[serde(default = "default_true")]
+    pub sticker: bool,
+    #[serde(default = "default_true")]
+    pub file: bool,
+    #[serde(default = "default_true")]
+    pub video: bool,
+    #[serde(default = "default_true")]
+    pub voice: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ProactiveCacheKinds {
+    fn default() -> Self {
+        Self {
+            image: true,
+            sticker: true,
+            file: true,
+            video: true,
+            voice: true,
+        }
+    }
+}
+
+impl ProactiveCacheKinds {
+    pub fn toggled(&self, kind: &str) -> Self {
+        let mut next = self.clone();
+        match kind {
+            "image" => next.image = !next.image,
+            "sticker" => next.sticker = !next.sticker,
+            "file" => next.file = !next.file,
+            "video" => next.video = !next.video,
+            "voice" => next.voice = !next.voice,
+            _ => {}
+        }
+        next
+    }
+
+    pub fn get(&self, kind: &str) -> bool {
+        match kind {
+            "image" => self.image,
+            "sticker" => self.sticker,
+            "file" => self.file,
+            "video" => self.video,
+            "voice" => self.voice,
+            _ => false,
+        }
+    }
+}
+
+/// Account-level media download and proactive cache settings.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSettings {
+    #[serde(default)]
+    pub auto_download_max_bytes: u64,
+    #[serde(default)]
+    pub proactive_cache: Option<ProactiveCacheKinds>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgedMediaCache {
+    #[serde(default)]
+    pub files: u64,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Operation {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl Operation {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "succeeded"
+                | "failed"
+                | "cancelled"
+                | "expired"
+                | "rejected"
+                | "needs_login"
+                | "needs_slot_login"
+                | "needs_review"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenClawConfig {
+    #[serde(default)]
+    pub config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfig {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
+    pub key_configured: bool,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfigInput {
+    pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    pub models: Vec<String>,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelsResponse {
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactPrivacySettings {
+    #[serde(default)]
+    pub chats_only: bool,
+    #[serde(default)]
+    pub hide_my_posts: bool,
+    #[serde(default)]
+    pub hide_their_posts: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactClassification {
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub business_kind: Option<String>,
+    #[serde(default)]
+    pub business_type: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contact {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub relation: Option<String>,
+    #[serde(default)]
+    pub local_type: Option<i64>,
+    #[serde(default)]
+    pub contact_flag: Option<i64>,
+    #[serde(default)]
+    pub delete_flag: Option<i64>,
+    #[serde(default)]
+    pub verify_flag: Option<i64>,
+    #[serde(default)]
+    pub privacy: Option<ContactPrivacySettings>,
+    #[serde(default)]
+    pub privacy_version: Option<String>,
+    #[serde(default)]
+    pub privacy_pending: Option<bool>,
+    #[serde(default)]
+    pub remark_pending: Option<bool>,
+    #[serde(default)]
+    pub privacy_unavailable: Option<String>,
+    #[serde(default)]
+    pub classification: Option<ContactClassification>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactLookupItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub profile_projection: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactLookupResponse {
+    #[serde(default)]
+    pub items: Vec<ContactLookupItem>,
+    #[serde(default)]
+    pub results: Vec<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactRequestHistoryItem {
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub direction: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub peer_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub is_contact: bool,
+    #[serde(default)]
+    pub actionable: bool,
+    #[serde(default)]
+    pub attention: bool,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub history: Vec<ContactRequestHistoryItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactRequestPage {
+    #[serde(default)]
+    pub items: Vec<ContactRequest>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub source_generation: String,
+    #[serde(default)]
+    pub coverage: Option<serde_json::Value>,
+    #[serde(default)]
+    pub pending_incoming_count: u64,
+    #[serde(default)]
+    pub as_of_event_cursor: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactDiscovery {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub recipient_ref: Option<String>,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub request: Option<ContactRequest>,
+    #[serde(default)]
+    pub contact_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendRequestItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub greeting: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub has_scene: bool,
+    #[serde(default)]
+    pub scene: Option<i64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendRequestList {
+    #[serde(default)]
+    pub items: Vec<FriendRequestItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendRequestPreflight {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub blocking: Vec<String>,
+    #[serde(default)]
+    pub scene: Option<i64>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub greeting: Option<String>,
+    #[serde(default)]
+    pub has_v3: bool,
+    #[serde(default)]
+    pub has_v4: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub announcement: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub deleted: Option<bool>,
+}
+
+impl GroupSummary {
+    pub fn is_live(&self) -> bool {
+        self.deleted != Some(true)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDetail {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub administrator_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub can_mention_all: Option<bool>,
+    #[serde(default)]
+    pub is_in_group: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMember {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub room_display_name: Option<String>,
+    #[serde(default)]
+    pub mention_name: Option<String>,
+    #[serde(default)]
+    pub classification: Option<serde_json::Value>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
 /// Lifecycle of a login operation as exposed by the hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginStage {
@@ -361,10 +805,15 @@ pub struct SendIntent {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "T: serde::Deserialize<'de>")
+)]
 pub struct ListResponse<T> {
     #[serde(default)]
     pub items: Vec<T>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -111,6 +111,38 @@ uploading or sending again.
 Outgoing sends are disabled unless `GPUI_POC_SEND=1` is set, so the PoC cannot
 send to a live account by accident.
 
+The left navigation rail switches between Chats, Contacts, Requests, AI,
+Support and Settings workspaces. Phase 3 currently implements Chats, AI and
+Settings; Contacts, Requests and Support show placeholders until their slices
+land.
+
+Settings covers account status and actions, media cache controls and the
+per-account AI assistant configuration:
+
+- **Account & connection** reads the selected account's detail (connection,
+  authentication, offline mode, contact sync readiness, native runtime, storage
+  mode), refreshes its status, toggles offline mode (which stops WeChat server
+  requests and reads the local cache only) and logs out.
+- **Media & cache** reads and updates the per-kind proactive cache switches
+  (images, stickers, files, video, voice) with optimistic updates and rollback
+  on failure, and clears derived media cache entries older than 24 hours, 3, 7,
+  14 or 30 days or all entries after an inline confirmation. Clearing only
+  removes derived cache files; chat history and media metadata stay.
+- **AI settings** reads and saves the per-account OpenAI-compatible base URL,
+  API key (write-only; the stored key is never shown), model list, current
+  model and reasoning effort. **Pull from service** saves the current form once
+  and fetches the provider's model list; the pulled list is written only when
+  **Save AI settings** is pressed.
+
+The **AI** workspace streams chat completions from the configured account
+service. It keeps per-account sessions in the local app data directory
+(`gpui-ai-chats-<account>.json`), supports model and reasoning selection,
+archiving, restoring, clearing and deleting sessions, and a **Stop** control
+that preserves the partial reply. Streaming uses the hub
+`/v1/accounts/{account}/ai/chat/completions` route over SSE and falls back to a
+plain JSON response when the service does not stream. API keys are never
+included in trace lines.
+
 For a synthetic local hub test, set `AGENT_WECHAT_DESKTOP_CONFIG` to a temporary
 `desktop.json` and `GPUI_POC_HUB_TOKEN` to a 32+ character test token; the env
 token is only consulted when `AGENT_WECHAT_DESKTOP_CONFIG` is set. With the
@@ -124,8 +156,13 @@ and GPUI `RenderImage` (bounded to 320x180 at 5 fps, 60 frames).
 `GPUI_POC_TRACE=1` prints JSON lines prefixed with `[gpui-trace]` to stderr for
 hub events, snapshots, sends and media requests/results (`media.request`,
 `media.ready`, `media.lookup`, `media.error`, `media.file.*`, `voice.*`,
-`video.*`, `media.attach.staged`, `media.send.*`). The trace includes message
-bodies and must only be enabled against synthetic data, never a live account.
+`video.*`, `media.attach.staged`, `media.send.*`), settings and cache actions
+(`account.detail*`, `account.refresh*`, `account.offline*`, `account.logout*`,
+`settings.load*`, `settings.save*`, `cache.purge*`) and AI actions
+(`ai.config.load*`, `ai.config.save*`, `ai.config.select*`, `ai.models.refresh*`,
+`ai.chat.*`, `ai.session.*`). The trace includes message bodies, AI prompts and
+AI replies, and must only be enabled against synthetic data, never a live
+account.
 
 ## Parallel parity check (Linux)
 

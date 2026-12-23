@@ -4,6 +4,9 @@
 //! Text is rendered directly from hub data. Color emoji and CJK IME composition
 //! are exercised through `InputState`, which uses GPUI Kit's native text input.
 
+mod ai_ui;
+mod settings_ui;
+
 use crate::{media_ui, video, voice::VoicePlayer};
 use gpui_kit::{
     component::{
@@ -17,6 +20,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use serde::{Deserialize, Serialize};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     collections::{HashMap, HashSet},
@@ -30,8 +34,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use wechat_hub_client::{
-    AccountSummary, ChatState, EventEffect, HubClient, LoginAttempt, LoginStage, LoginUpdate,
-    MediaAsset, WechatEvent,
+    AccountSettings, AccountSummary, AiConfig, AiConfigInput, ChatState, EventEffect, HubClient,
+    LoginAttempt, LoginStage, LoginUpdate, MediaAsset, ProactiveCacheKinds, PurgedMediaCache,
+    WechatEvent,
     config::CONFIG_OVERRIDE,
     media::{self, MediaProblem, MediaProblemKind, MediaViewKind, OutboundMediaKind},
     state::stream_error_detail,
@@ -40,6 +45,72 @@ use wechat_hub_client::{
 
 /// Prevent the PoC from sending to a real account unless explicitly enabled.
 const SEND_OPT_IN: &str = "GPUI_POC_SEND";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RailView {
+    Chats,
+    Contacts,
+    Requests,
+    Ai,
+    Support,
+    Settings,
+}
+
+impl RailView {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Chats => "chats",
+            Self::Contacts => "contacts",
+            Self::Requests => "requests",
+            Self::Ai => "ai",
+            Self::Support => "support",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsCategory {
+    Account,
+    Cache,
+    Ai,
+}
+
+#[derive(Clone, Debug)]
+struct PurgeConfirm {
+    seconds: Option<u64>,
+    label: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AiMessage {
+    role: String,
+    content: String,
+    #[serde(default)]
+    pending: bool,
+    #[serde(default)]
+    failed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AiSession {
+    id: String,
+    title: String,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(default)]
+    messages: Vec<AiMessage>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct AiStore {
+    #[serde(default)]
+    sessions: Vec<AiSession>,
+    #[serde(default)]
+    archived: Vec<AiSession>,
+    #[serde(default)]
+    active_id: Option<String>,
+}
 
 enum LoginMsg {
     Started(LoginAttempt),
@@ -108,6 +179,45 @@ pub struct ChatView {
     attachments: Vec<StagedAttachment>,
     attach_seq: u64,
     outbound_stop: Arc<AtomicBool>,
+    active_view: RailView,
+    settings_category: SettingsCategory,
+    settings_account: Option<AccountSummary>,
+    account_refreshing: bool,
+    logging_out: bool,
+    offline_toggling: bool,
+    account_settings: Option<AccountSettings>,
+    settings_loading: bool,
+    settings_error: Option<String>,
+    settings_saving_kind: Option<String>,
+    settings_seq: u64,
+    cache_purging: bool,
+    cache_purge_result: Option<PurgedMediaCache>,
+    purge_confirm: Option<PurgeConfirm>,
+    ai_config: Option<AiConfig>,
+    ai_config_loading: bool,
+    ai_config_error: Option<String>,
+    ai_form_models: Vec<String>,
+    ai_form_reasoning: String,
+    ai_saving: bool,
+    ai_pulling: bool,
+    ai_notice: Option<String>,
+    ai_pull_note: Option<String>,
+    ai_form_error: Option<String>,
+    ai_base_url_input: Entity<InputState>,
+    ai_api_key_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    ai_new_model_input: Entity<InputState>,
+    ai_sessions: Vec<AiSession>,
+    ai_archived: Vec<AiSession>,
+    ai_active_id: Option<String>,
+    ai_loaded_account: Option<String>,
+    ai_draft: Entity<InputState>,
+    ai_streaming: bool,
+    ai_stream_stop: Arc<AtomicBool>,
+    ai_error: Option<String>,
+    ai_seq: u64,
+    ai_config_seq: u64,
+    ai_inputs_sync_pending: bool,
     input_state: Entity<InputState>,
     trace_enabled: bool,
     _subscriptions: Vec<Subscription>,
@@ -123,6 +233,7 @@ impl Drop for ChatView {
         }
         self.media_stop.store(true, Ordering::Relaxed);
         self.outbound_stop.store(true, Ordering::Relaxed);
+        self.ai_stream_stop.store(true, Ordering::Relaxed);
         self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
         self.voice_player.stop();
     }
@@ -140,7 +251,22 @@ impl ChatView {
             InputState::new(window, cx)
                 .placeholder("Type a message (Enter to send; CJK IME and color emoji enabled)")
         });
-        let subscriptions = vec![cx.subscribe_in(
+        let ai_base_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.openai.com/v1"));
+        let ai_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API key (leave blank to keep the stored key)")
+                .masked(true)
+        });
+        let ai_model_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Current model id"));
+        let ai_new_model_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add model id, e.g. gpt-4o-mini"));
+        let ai_draft = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Ask the configured AI model (Enter to send)")
+        });
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
             &input_state,
             window,
             move |this, _, event: &InputEvent, window, cx| match event {
@@ -151,7 +277,35 @@ impl ChatView {
                 } => this.send(window, cx),
                 _ => {}
             },
-        )];
+        ));
+        for input in [
+            &ai_base_url_input,
+            &ai_api_key_input,
+            &ai_model_input,
+            &ai_new_model_input,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |_this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &ai_draft,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => this.send_ai_chat(window, cx),
+                _ => {}
+            },
+        ));
 
         let mut this = Self {
             hub,
@@ -182,6 +336,45 @@ impl ChatView {
             attachments: Vec::new(),
             attach_seq: 0,
             outbound_stop: Arc::new(AtomicBool::new(false)),
+            active_view: RailView::Chats,
+            settings_category: SettingsCategory::Account,
+            settings_account: None,
+            account_refreshing: false,
+            logging_out: false,
+            offline_toggling: false,
+            account_settings: None,
+            settings_loading: false,
+            settings_error: None,
+            settings_saving_kind: None,
+            settings_seq: 0,
+            cache_purging: false,
+            cache_purge_result: None,
+            purge_confirm: None,
+            ai_config: None,
+            ai_config_loading: false,
+            ai_config_error: None,
+            ai_form_models: Vec::new(),
+            ai_form_reasoning: String::new(),
+            ai_saving: false,
+            ai_pulling: false,
+            ai_notice: None,
+            ai_pull_note: None,
+            ai_form_error: None,
+            ai_base_url_input,
+            ai_api_key_input,
+            ai_model_input,
+            ai_new_model_input,
+            ai_sessions: Vec::new(),
+            ai_archived: Vec::new(),
+            ai_active_id: None,
+            ai_loaded_account: None,
+            ai_draft,
+            ai_streaming: false,
+            ai_stream_stop: Arc::new(AtomicBool::new(false)),
+            ai_error: None,
+            ai_seq: 0,
+            ai_config_seq: 0,
+            ai_inputs_sync_pending: false,
             input_state,
             trace_enabled: std::env::var_os("GPUI_POC_TRACE").is_some(),
             _subscriptions: subscriptions,
@@ -193,6 +386,40 @@ impl ChatView {
             this.load_video(PathBuf::from(path), cx);
         }
         this
+    }
+
+    fn set_active_view(&mut self, view: RailView, cx: &mut Context<Self>) {
+        self.active_view = view;
+        match view {
+            RailView::Settings => {
+                if self.settings_category == SettingsCategory::Ai {
+                    self.ensure_ai_config(false, cx);
+                } else {
+                    self.load_settings_account(cx);
+                    if self.settings_category == SettingsCategory::Cache {
+                        self.load_account_settings(false, cx);
+                    }
+                }
+            }
+            RailView::Ai => self.ensure_ai_config(false, cx),
+            _ => {}
+        }
+        self.trace(serde_json::json!({
+            "event": "view.select",
+            "view": view.as_str(),
+        }));
+        cx.notify();
+    }
+
+    fn open_ai_settings(&mut self, cx: &mut Context<Self>) {
+        self.active_view = RailView::Settings;
+        self.settings_category = SettingsCategory::Ai;
+        self.ensure_ai_config(false, cx);
+        self.trace(serde_json::json!({
+            "event": "view.select",
+            "view": "settings.ai",
+        }));
+        cx.notify();
     }
 
     fn trace(&self, value: serde_json::Value) {
@@ -251,6 +478,7 @@ impl ChatView {
             }));
         }
         let selected = self.state.set_accounts(accounts);
+        self.reset_account_panels(selected.as_deref(), cx);
         match selected {
             Some(id) => {
                 if previous.as_deref() != Some(id.as_str()) || !self.state.is_signed_in() {
@@ -2437,14 +2665,36 @@ impl ChatView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pending_inputs(window, cx);
         let colors = cx.theme().colors;
         let header = self.render_header(cx);
         let status = self.render_status(cx);
         let login = self.render_login(cx);
         let video = self.render_video();
-        let threads = self.render_threads(cx);
-        let messages = self.render_messages(cx);
+        let rail = self.render_rail(cx);
+        let workspace: AnyElement = match self.active_view {
+            RailView::Chats => self.render_chat_workspace(cx).into_any_element(),
+            RailView::Contacts => self
+                .render_placeholder(
+                    "Contacts",
+                    "Contacts, groups and friend requests will appear here.",
+                    cx,
+                )
+                .into_any_element(),
+            RailView::Requests => self
+                .render_placeholder(
+                    "Friend requests",
+                    "Contact request conversations will appear here.",
+                    cx,
+                )
+                .into_any_element(),
+            RailView::Ai => self.render_ai(cx).into_any_element(),
+            RailView::Support => self
+                .render_placeholder("Support", "Support workbench will appear here.", cx)
+                .into_any_element(),
+            RailView::Settings => self.render_settings(cx).into_any_element(),
+        };
         div()
             .size_full()
             .flex()
@@ -2457,11 +2707,95 @@ impl Render for ChatView {
             .when_some(video, |this, video| this.child(video))
             .child(
                 div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .min_h(px(0.))
-                    .flex()
                     .border_t_1()
                     .border_color(colors.border)
+                    .child(rail)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(workspace),
+                    ),
+            )
+    }
+}
+
+impl ChatView {
+    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        let items = [
+            (RailView::Chats, "Chats"),
+            (RailView::Contacts, "Contacts"),
+            (RailView::Requests, "Requests"),
+            (RailView::Ai, "AI"),
+            (RailView::Support, "Support"),
+            (RailView::Settings, "Settings"),
+        ];
+        div()
+            .w(px(112.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .border_r_1()
+            .border_color(colors.border)
+            .children(items.into_iter().map(|(view, label)| {
+                let active = self.active_view == view;
+                Button::new(SharedString::from(format!("rail-{}", view.as_str())))
+                    .label(if active {
+                        format!("• {label}")
+                    } else {
+                        label.to_owned()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_active_view(view, cx)))
+            }))
+    }
+
+    fn render_placeholder(
+        &self,
+        title: &'static str,
+        body: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .child(div().text_xl().child(Label::new(title)))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(Label::new(body)),
+            )
+    }
+
+    fn render_chat_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        let threads = self.render_threads(cx);
+        let messages = self.render_messages(cx);
+        let attachments = self.attachments.clone();
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.))
                     .child(threads)
                     .child(messages),
             )
@@ -2471,8 +2805,7 @@ impl Render for ChatView {
                     .flex_col()
                     .border_t_1()
                     .border_color(colors.border)
-                    .when(!self.attachments.is_empty(), |this| {
-                        let attachments = self.attachments.clone();
+                    .when(!attachments.is_empty(), |this| {
                         this.child(div().px_3().pt_2().flex().flex_wrap().gap_2().children(
                             attachments.into_iter().map(|attachment| {
                                 let remove_id = attachment.id.clone();

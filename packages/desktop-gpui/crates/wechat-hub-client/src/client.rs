@@ -6,12 +6,23 @@
 use crate::{
     config,
     models::{
-        AccountSummary, ListResponse, LoginAttempt, MediaJob, MediaLookupItem, Message,
-        OwnedMediaSource, SendIntent, Thread, WechatEvent,
+        AccountSettings, AccountSummary, AiConfig, AiConfigInput, AiModelsResponse, Contact,
+        ContactDiscovery, ContactLookupResponse, ContactPrivacySettings, ContactRequest,
+        ContactRequestPage, FriendRequestList, FriendRequestPreflight, GroupDetail, GroupMember,
+        GroupSummary, ListResponse, LoginAttempt, MediaJob, MediaLookupItem, Message,
+        OpenClawConfig, Operation, OwnedMediaSource, PurgedMediaCache, SendIntent, Thread,
+        WechatEvent,
     },
 };
 use anyhow::{Context, Result, bail};
-use reqwest::blocking::multipart::{Form, Part};
+use reqwest::{
+    Method,
+    blocking::{
+        RequestBuilder,
+        multipart::{Form, Part},
+    },
+};
+use serde::de::DeserializeOwned;
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -61,6 +72,39 @@ fn success_or_error(
     }))
 }
 
+/// Percent-encodes one dynamic path segment or query value.
+fn seg(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn query(pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (key, value) in pairs {
+        if value.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&seg(value));
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("?{out}")
+    }
+}
+
 pub struct HubClient {
     client: reqwest::blocking::Client,
     base: reqwest::Url,
@@ -98,6 +142,59 @@ impl HubClient {
             .bearer_auth(self.token.as_str()))
     }
 
+    fn request_builder(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        Ok(self
+            .client
+            .request(method, self.url(path)?)
+            .bearer_auth(self.token.as_str()))
+    }
+
+    fn send_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        idempotency_key: Option<&str>,
+        context: &str,
+    ) -> Result<T> {
+        let mut request = self.request_builder(method, path)?;
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request
+            .send()
+            .map_err(|error| anyhow::Error::new(error).context(context.to_owned()))?;
+        let response = success_or_error(response, context)?;
+        let bytes = response
+            .bytes()
+            .map_err(|error| anyhow::Error::new(error).context(context.to_owned()))?;
+        if bytes.is_empty() {
+            return serde_json::from_str("null").context("empty hub response");
+        }
+        serde_json::from_slice(&bytes).with_context(|| format!("{context}: invalid JSON response"))
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str, context: &str) -> Result<T> {
+        self.send_json(Method::GET, path, None, None, context)
+    }
+
+    fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        idempotency_key: Option<&str>,
+        context: &str,
+    ) -> Result<T> {
+        self.send_json(Method::POST, path, Some(body), idempotency_key, context)
+    }
+
+    fn idempotency() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
     pub fn list_accounts(&self) -> Result<Vec<AccountSummary>> {
         let response = self.get("accounts")?.send()?.error_for_status()?;
         let page: ListResponse<AccountSummary> = response.json()?;
@@ -106,7 +203,7 @@ impl HubClient {
 
     pub fn list_threads(&self, account: &str) -> Result<Vec<Thread>> {
         let response = self
-            .get(&format!("accounts/{account}/threads?limit=50"))?
+            .get(&format!("accounts/{}/threads?limit=50", seg(account)))?
             .send()?
             .error_for_status()?;
         let page: ListResponse<Thread> = response.json()?;
@@ -116,7 +213,9 @@ impl HubClient {
     pub fn list_messages(&self, account: &str, thread: &str) -> Result<Vec<Message>> {
         let response = self
             .get(&format!(
-                "accounts/{account}/threads/{thread}/messages?limit=50"
+                "accounts/{}/threads/{}/messages?limit=50",
+                seg(account),
+                seg(thread)
             ))?
             .send()?
             .error_for_status()?;
@@ -127,7 +226,7 @@ impl HubClient {
     pub fn send_text(&self, account: &str, thread: &str, text: &str) -> Result<SendIntent> {
         let response = self
             .client
-            .post(self.url(&format!("accounts/{account}/sends"))?)
+            .post(self.url(&format!("accounts/{}/sends", seg(account)))?)
             .bearer_auth(self.token.as_str())
             .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
             .json(&serde_json::json!({ "threadId": thread, "text": text }))
@@ -139,7 +238,7 @@ impl HubClient {
     pub fn start_login(&self, account: &str) -> Result<LoginAttempt> {
         let response = self
             .client
-            .post(self.url(&format!("accounts/{account}/login-attempts"))?)
+            .post(self.url(&format!("accounts/{}/login-attempts", seg(account)))?)
             .bearer_auth(self.token.as_str())
             .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
             .json(&serde_json::json!({
@@ -157,7 +256,11 @@ impl HubClient {
 
     pub fn get_login_attempt(&self, account: &str, attempt: &str) -> Result<LoginAttempt> {
         let response = self
-            .get(&format!("accounts/{account}/login-attempts/{attempt}"))?
+            .get(&format!(
+                "accounts/{}/login-attempts/{}",
+                seg(account),
+                seg(attempt)
+            ))?
             .send()?
             .error_for_status()?;
         Ok(response.json()?)
@@ -166,7 +269,9 @@ impl HubClient {
     pub fn login_qr(&self, account: &str, attempt: &str, generation: u64) -> Result<Vec<u8>> {
         let response = self
             .get(&format!(
-                "accounts/{account}/login-attempts/{attempt}/qr?generation={generation}"
+                "accounts/{}/login-attempts/{}/qr?generation={generation}",
+                seg(account),
+                seg(attempt)
             ))?
             .send()?
             .error_for_status()?;
@@ -177,7 +282,9 @@ impl HubClient {
         let response = self
             .client
             .post(self.url(&format!(
-                "accounts/{account}/login-attempts/{attempt}/cancel"
+                "accounts/{}/login-attempts/{}/cancel",
+                seg(account),
+                seg(attempt)
             ))?)
             .bearer_auth(self.token.as_str())
             .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
@@ -194,7 +301,7 @@ impl HubClient {
     ) -> Result<Vec<MediaLookupItem>> {
         let response = self
             .client
-            .post(self.url(&format!("accounts/{account}/media/lookup"))?)
+            .post(self.url(&format!("accounts/{}/media/lookup", seg(account)))?)
             .bearer_auth(self.token.as_str())
             .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
             .json(&serde_json::json!({ "messageIds": message_ids }))
@@ -217,7 +324,9 @@ impl HubClient {
         let response = self
             .client
             .post(self.url(&format!(
-                "accounts/{account}/messages/{message_id}/media-transfers"
+                "accounts/{}/messages/{}/media-transfers",
+                seg(account),
+                seg(message_id)
             ))?)
             .bearer_auth(self.token.as_str())
             .json(&serde_json::json!({
@@ -233,7 +342,7 @@ impl HubClient {
     /// Reads the current state of a media or send job.
     pub fn get_job(&self, account: &str, job_id: &str) -> Result<MediaJob> {
         let response = self
-            .get(&format!("accounts/{account}/jobs/{job_id}"))?
+            .get(&format!("accounts/{}/jobs/{}", seg(account), seg(job_id)))?
             .send()?
             .error_for_status()?;
         Ok(response.json()?)
@@ -257,7 +366,7 @@ impl HubClient {
         let form = Form::new().part("file", part);
         let response = self
             .client
-            .post(self.url(&format!("accounts/{account}/uploads"))?)
+            .post(self.url(&format!("accounts/{}/uploads", seg(account)))?)
             .bearer_auth(self.token.as_str())
             .timeout(Duration::from_secs(600))
             .multipart(form)
@@ -277,7 +386,7 @@ impl HubClient {
     ) -> Result<MediaJob> {
         let response = self
             .client
-            .post(self.url(&format!("accounts/{account}/sends"))?)
+            .post(self.url(&format!("accounts/{}/sends", seg(account)))?)
             .bearer_auth(self.token.as_str())
             .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
             .json(&serde_json::json!({
@@ -293,6 +402,620 @@ impl HubClient {
             .map_err(|error| anyhow::Error::new(error).context("attachment send failed"))?;
         let response = success_or_error(response, "attachment send")?;
         Ok(response.json()?)
+    }
+
+    pub fn create_account(&self, alias: &str) -> Result<AccountSummary> {
+        let value: serde_json::Value = self.post_json(
+            "accounts",
+            &serde_json::json!({ "alias": alias }),
+            None,
+            "create account",
+        )?;
+        if let Some(item) = value.get("item").filter(|item| !item.is_null()) {
+            return serde_json::from_value(item.clone()).context("invalid account response");
+        }
+        serde_json::from_value(value).context("invalid account response")
+    }
+
+    pub fn get_account(&self, account: &str) -> Result<AccountSummary> {
+        self.get_json(&format!("accounts/{}", seg(account)), "read account")
+    }
+
+    pub fn remove_account(&self, account: &str) -> Result<serde_json::Value> {
+        self.send_json(
+            Method::DELETE,
+            &format!("accounts/{}", seg(account)),
+            Some(&serde_json::json!({ "confirmAccountId": account })),
+            None,
+            "remove account",
+        )
+    }
+
+    pub fn logout(&self, account: &str) -> Result<serde_json::Value> {
+        let key = Self::idempotency();
+        self.post_json(
+            &format!("accounts/{}/logout", seg(account)),
+            &serde_json::json!({}),
+            Some(&key),
+            "logout",
+        )
+    }
+
+    pub fn set_offline_mode(&self, account: &str, enabled: bool) -> Result<serde_json::Value> {
+        self.post_json(
+            &format!("accounts/{}/offline", seg(account)),
+            &serde_json::json!({ "enabled": enabled }),
+            None,
+            "set offline mode",
+        )
+    }
+
+    pub fn get_openclaw_config(&self, account: &str) -> Result<OpenClawConfig> {
+        self.get_json(
+            &format!("accounts/{}/openclaw-config", seg(account)),
+            "read OpenClaw config",
+        )
+    }
+
+    pub fn set_openclaw_config(
+        &self,
+        account: &str,
+        config: Option<&serde_json::Value>,
+    ) -> Result<OpenClawConfig> {
+        self.send_json(
+            Method::PUT,
+            &format!("accounts/{}/openclaw-config", seg(account)),
+            Some(&serde_json::json!({ "config": config })),
+            None,
+            "save OpenClaw config",
+        )
+    }
+
+    pub fn get_ai_config(&self, account: &str) -> Result<AiConfig> {
+        self.get_json(
+            &format!("accounts/{}/ai/config", seg(account)),
+            "read AI config",
+        )
+    }
+
+    pub fn save_ai_config(
+        &self,
+        account: &str,
+        input: &AiConfigInput,
+    ) -> Result<serde_json::Value> {
+        self.send_json(
+            Method::PUT,
+            &format!("accounts/{}/ai/config", seg(account)),
+            Some(&serde_json::to_value(input)?),
+            None,
+            "save AI config",
+        )
+    }
+
+    pub fn refresh_ai_models(&self, account: &str) -> Result<AiModelsResponse> {
+        self.post_json(
+            &format!("accounts/{}/ai/models", seg(account)),
+            &serde_json::json!({}),
+            None,
+            "refresh AI models",
+        )
+    }
+
+    /// Sends an OpenAI-compatible streaming chat request and forwards each
+    /// non-empty assistant content delta. Returns the accumulated content.
+    pub fn stream_ai_chat(
+        &self,
+        account: &str,
+        body: &serde_json::Value,
+        mut on_delta: impl FnMut(&str),
+    ) -> Result<String> {
+        let response = self
+            .request_builder(
+                Method::POST,
+                &format!("accounts/{}/ai/chat/completions", seg(account)),
+            )?
+            .timeout(std::time::Duration::from_secs(600))
+            .header("Accept", "text/event-stream")
+            .json(body)
+            .send()
+            .map_err(|error| anyhow::Error::new(error).context("AI chat request failed"))?;
+        let response = success_or_error(response, "AI chat request")?;
+        let is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("text/event-stream"));
+        if !is_sse {
+            let payload: serde_json::Value = response.json()?;
+            let text = payload
+                .pointer("/choices/0/message/content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !text.is_empty() {
+                on_delta(&text);
+            }
+            return Ok(text);
+        }
+        let mut reader = BufReader::new(response);
+        let mut line = String::new();
+        let mut content = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+                continue;
+            };
+            if let Some(delta) = chunk
+                .pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str)
+                .filter(|delta| !delta.is_empty())
+            {
+                content.push_str(delta);
+                on_delta(delta);
+            }
+        }
+        Ok(content)
+    }
+
+    pub fn list_threads_page(
+        &self,
+        account: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ListResponse<Thread>> {
+        let limit = limit.clamp(1, 200).to_string();
+        let path = format!(
+            "accounts/{}/threads{}",
+            seg(account),
+            query(&[("limit", limit.as_str()), ("cursor", cursor.unwrap_or(""))])
+        );
+        self.get_json(&path, "list threads")
+    }
+
+    pub fn list_messages_page(
+        &self,
+        account: &str,
+        thread: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ListResponse<Message>> {
+        let limit = limit.clamp(1, 200).to_string();
+        let path = format!(
+            "accounts/{}/threads/{}/messages{}",
+            seg(account),
+            seg(thread),
+            query(&[("limit", limit.as_str()), ("cursor", cursor.unwrap_or(""))])
+        );
+        self.get_json(&path, "list messages")
+    }
+
+    pub fn search_messages(
+        &self,
+        account: &str,
+        search: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ListResponse<Message>> {
+        let limit = limit.clamp(1, 200).to_string();
+        let path = format!(
+            "accounts/{}/messages{}",
+            seg(account),
+            query(&[
+                ("limit", limit.as_str()),
+                ("search", search),
+                ("cursor", cursor.unwrap_or("")),
+            ])
+        );
+        self.get_json(&path, "search messages")
+    }
+
+    pub fn mark_thread_read(
+        &self,
+        account: &str,
+        thread: &str,
+        expected_version: &str,
+    ) -> Result<serde_json::Value> {
+        self.post_json(
+            &format!(
+                "accounts/{}/threads/{}/read-state",
+                seg(account),
+                seg(thread)
+            ),
+            &serde_json::json!({ "expectedVersion": expected_version }),
+            None,
+            "mark thread read",
+        )
+    }
+
+    pub fn get_send(&self, account: &str, send_id: &str) -> Result<SendIntent> {
+        self.get_json(
+            &format!("accounts/{}/sends/{}", seg(account), seg(send_id)),
+            "read send",
+        )
+    }
+
+    pub fn get_operation(&self, account: &str, operation_id: &str) -> Result<Operation> {
+        self.get_json(
+            &format!("accounts/{}/operations/{}", seg(account), seg(operation_id)),
+            "read operation",
+        )
+    }
+
+    pub fn list_contacts(
+        &self,
+        account: &str,
+        search: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ListResponse<Contact>> {
+        let limit = limit.clamp(1, 200).to_string();
+        let path = format!(
+            "accounts/{}/contacts{}",
+            seg(account),
+            query(&[
+                ("limit", limit.as_str()),
+                ("search", search),
+                ("cursor", cursor.unwrap_or("")),
+            ])
+        );
+        self.get_json(&path, "list contacts")
+    }
+
+    pub fn get_contact(&self, account: &str, username: &str) -> Result<Contact> {
+        self.get_json(
+            &format!("accounts/{}/contacts/{}", seg(account), seg(username)),
+            "read contact",
+        )
+    }
+
+    pub fn lookup_contacts(&self, account: &str, ids: &[String]) -> Result<ContactLookupResponse> {
+        self.post_json(
+            &format!("accounts/{}/contacts/lookup", seg(account)),
+            &serde_json::json!({ "ids": ids }),
+            None,
+            "lookup contacts",
+        )
+    }
+
+    pub fn discover_contact(&self, account: &str, search: &str) -> Result<ContactDiscovery> {
+        self.post_json(
+            &format!("accounts/{}/search/contacts", seg(account)),
+            &serde_json::json!({ "query": search }),
+            None,
+            "discover contact",
+        )
+    }
+
+    pub fn send_contact_request(
+        &self,
+        account: &str,
+        recipient_ref: &str,
+        message: &str,
+        privacy: Option<&ContactPrivacySettings>,
+    ) -> Result<Operation> {
+        let mut body = serde_json::json!({
+            "recipientRef": recipient_ref,
+            "message": message,
+        });
+        if let Some(privacy) = privacy {
+            body["privacy"] = serde_json::to_value(privacy)?;
+        }
+        let key = Self::idempotency();
+        self.post_json(
+            &format!("accounts/{}/contact-requests", seg(account)),
+            &body,
+            Some(&key),
+            "send contact request",
+        )
+    }
+
+    pub fn list_contact_requests(
+        &self,
+        account: &str,
+        direction: Option<&str>,
+        actionable: bool,
+        search: Option<&str>,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ContactRequestPage> {
+        let limit = limit.clamp(1, 200).to_string();
+        let path = format!(
+            "accounts/{}/contact-requests{}",
+            seg(account),
+            query(&[
+                ("direction", direction.unwrap_or("")),
+                ("actionable", if actionable { "true" } else { "" }),
+                ("search", search.unwrap_or("")),
+                ("limit", limit.as_str()),
+                ("cursor", cursor.unwrap_or("")),
+            ])
+        );
+        self.get_json(&path, "list contact requests")
+    }
+
+    pub fn get_contact_request(&self, account: &str, id: &str) -> Result<ContactRequest> {
+        self.get_json(
+            &format!("accounts/{}/contact-requests/{}", seg(account), seg(id)),
+            "read contact request",
+        )
+    }
+
+    pub fn accept_contact_request(
+        &self,
+        account: &str,
+        id: &str,
+        expected_version: &str,
+        privacy: Option<&ContactPrivacySettings>,
+    ) -> Result<Operation> {
+        let mut body = serde_json::json!({ "expectedVersion": expected_version });
+        if let Some(privacy) = privacy {
+            body["privacy"] = serde_json::to_value(privacy)?;
+        }
+        let key = Self::idempotency();
+        self.post_json(
+            &format!(
+                "accounts/{}/contact-requests/{}/accept",
+                seg(account),
+                seg(id)
+            ),
+            &body,
+            Some(&key),
+            "accept contact request",
+        )
+    }
+
+    pub fn delete_contact_request(
+        &self,
+        account: &str,
+        id: &str,
+        expected_version: &str,
+    ) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.send_json(
+            Method::DELETE,
+            &format!("accounts/{}/contact-requests/{}", seg(account), seg(id)),
+            Some(&serde_json::json!({ "expectedVersion": expected_version })),
+            Some(&key),
+            "delete contact request",
+        )
+    }
+
+    pub fn update_contact(
+        &self,
+        account: &str,
+        username: &str,
+        expected_version: &str,
+        remark: Option<Option<&str>>,
+        privacy: Option<&ContactPrivacySettings>,
+    ) -> Result<Operation> {
+        let mut body = serde_json::json!({ "expectedVersion": expected_version });
+        if let Some(remark) = remark {
+            body["remark"] = serde_json::json!(remark);
+        }
+        if let Some(privacy) = privacy {
+            body["privacy"] = serde_json::to_value(privacy)?;
+        }
+        let key = Self::idempotency();
+        self.send_json(
+            Method::PATCH,
+            &format!("accounts/{}/contacts/{}", seg(account), seg(username)),
+            Some(&body),
+            Some(&key),
+            "update contact",
+        )
+    }
+
+    pub fn remove_contact(&self, account: &str, username: &str) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.send_json(
+            Method::DELETE,
+            &format!("accounts/{}/contacts/{}", seg(account), seg(username)),
+            Some(&serde_json::json!({})),
+            Some(&key),
+            "remove contact",
+        )
+    }
+
+    pub fn refresh_avatar(&self, account: &str, username: &str) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.post_json(
+            &format!(
+                "accounts/{}/avatars/{}/refresh",
+                seg(account),
+                seg(username)
+            ),
+            &serde_json::json!({}),
+            Some(&key),
+            "refresh avatar",
+        )
+    }
+
+    pub fn sync_contacts(&self, account: &str) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.post_json(
+            &format!("accounts/{}/contact-sync", seg(account)),
+            &serde_json::json!({}),
+            Some(&key),
+            "sync contacts",
+        )
+    }
+
+    pub fn sync_groups(&self, account: &str) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.post_json(
+            &format!("accounts/{}/group-sync", seg(account)),
+            &serde_json::json!({}),
+            Some(&key),
+            "sync groups",
+        )
+    }
+
+    pub fn refresh_contact_profile(&self, account: &str, username: &str) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.post_json(
+            &format!(
+                "accounts/{}/contacts/{}/refresh",
+                seg(account),
+                seg(username)
+            ),
+            &serde_json::json!({}),
+            Some(&key),
+            "refresh contact profile",
+        )
+    }
+
+    pub fn set_contact_request_gate(&self, account: &str, enabled: bool) -> Result<()> {
+        let _: serde_json::Value = self.post_json(
+            &format!("accounts/{}/contacts/verify-user/gate", seg(account)),
+            &serde_json::json!({ "enabled": enabled }),
+            None,
+            "set contact request gate",
+        )?;
+        Ok(())
+    }
+
+    pub fn list_friend_requests(&self, account: &str) -> Result<FriendRequestList> {
+        self.get_json(
+            &format!("accounts/{}/friend-requests", seg(account)),
+            "list friend requests",
+        )
+    }
+
+    pub fn preflight_friend_request(
+        &self,
+        account: &str,
+        username: &str,
+    ) -> Result<FriendRequestPreflight> {
+        self.get_json(
+            &format!(
+                "accounts/{}/friend-requests/{}/preflight",
+                seg(account),
+                seg(username)
+            ),
+            "preflight friend request",
+        )
+    }
+
+    pub fn accept_friend_request(&self, account: &str, username: &str) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.post_json(
+            &format!(
+                "accounts/{}/friend-requests/{}/accept",
+                seg(account),
+                seg(username)
+            ),
+            &serde_json::json!({}),
+            Some(&key),
+            "accept friend request",
+        )
+    }
+
+    pub fn decline_friend_request(&self, account: &str, username: &str) -> Result<Operation> {
+        let key = Self::idempotency();
+        self.post_json(
+            &format!(
+                "accounts/{}/friend-requests/{}/decline",
+                seg(account),
+                seg(username)
+            ),
+            &serde_json::json!({}),
+            Some(&key),
+            "decline friend request",
+        )
+    }
+
+    pub fn list_groups(
+        &self,
+        account: &str,
+        limit: u32,
+        cursor: Option<&str>,
+        search: &str,
+    ) -> Result<ListResponse<GroupSummary>> {
+        let limit = limit.clamp(1, 200).to_string();
+        let path = format!(
+            "accounts/{}/groups{}",
+            seg(account),
+            query(&[
+                ("limit", limit.as_str()),
+                ("cursor", cursor.unwrap_or("")),
+                ("search", search),
+            ])
+        );
+        self.get_json(&path, "list groups")
+    }
+
+    pub fn get_group(&self, account: &str, room_id: &str) -> Result<GroupDetail> {
+        self.get_json(
+            &format!("accounts/{}/groups/{}", seg(account), seg(room_id)),
+            "read group",
+        )
+    }
+
+    pub fn list_group_members(
+        &self,
+        account: &str,
+        room_id: &str,
+        limit: u32,
+        cursor: Option<&str>,
+        search: &str,
+    ) -> Result<ListResponse<GroupMember>> {
+        let limit = limit.clamp(1, 200).to_string();
+        let path = format!(
+            "accounts/{}/groups/{}/members{}",
+            seg(account),
+            seg(room_id),
+            query(&[
+                ("limit", limit.as_str()),
+                ("cursor", cursor.unwrap_or("")),
+                ("search", search),
+            ])
+        );
+        self.get_json(&path, "list group members")
+    }
+
+    pub fn get_account_settings(&self, account: &str) -> Result<AccountSettings> {
+        self.get_json(
+            &format!("accounts/{}/settings", seg(account)),
+            "read account settings",
+        )
+    }
+
+    pub fn update_account_settings(
+        &self,
+        account: &str,
+        settings: &AccountSettings,
+    ) -> Result<AccountSettings> {
+        self.send_json(
+            Method::PATCH,
+            &format!("accounts/{}/settings", seg(account)),
+            Some(&serde_json::to_value(settings)?),
+            None,
+            "update account settings",
+        )
+    }
+
+    pub fn purge_media_cache(
+        &self,
+        account: &str,
+        older_than_seconds: Option<u64>,
+    ) -> Result<PurgedMediaCache> {
+        self.post_json(
+            &format!("accounts/{}/media-cache/purge", seg(account)),
+            &serde_json::json!({ "olderThanSeconds": older_than_seconds }),
+            None,
+            "purge media cache",
+        )
     }
 
     /// Fetches verified bytes from a hub-owned `/v1/...` content URL.
@@ -326,7 +1049,7 @@ impl HubClient {
         mut on_event: impl FnMut(WechatEvent),
     ) -> Result<()> {
         let mut request = self
-            .get(&format!("accounts/{account}/events/stream"))?
+            .get(&format!("accounts/{}/events/stream", seg(account)))?
             .header("Accept", "text/event-stream");
         if let Some(after) = after {
             request = request.query(&[("after", after)]);
@@ -398,6 +1121,7 @@ fn parse_frame(id: &str, event: &str, data: &str) -> Option<WechatEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::ContactPrivacySettings;
 
     #[test]
     fn sse_frame_uses_cursor_and_kind() {
@@ -438,5 +1162,183 @@ mod tests {
         let client = HubClient::new("http://127.0.0.1:18765/", &"k".repeat(40)).expect("client");
         assert!(client.media_content("https://cdn.example/a").is_err());
         assert!(client.media_content("/v1/../outside").is_err());
+    }
+
+    struct CapturedRequest {
+        route: String,
+        headers: String,
+        body: Vec<u8>,
+    }
+
+    fn serve_raw(
+        responses: Vec<(&'static str, &'static str, Vec<u8>)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}/", listener.local_addr().expect("address"));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for (status, content_type, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let header_end;
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        header_end = raw.len();
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..read]);
+                    if let Some(index) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                        header_end = index + 4;
+                        break;
+                    }
+                }
+                let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let route = headers
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..read]);
+                }
+                let body_bytes = raw
+                    .get(header_end..(header_end + content_length).min(raw.len()))
+                    .unwrap_or(&[])
+                    .to_vec();
+                seen.lock().unwrap().push(CapturedRequest {
+                    route,
+                    headers,
+                    body: body_bytes,
+                });
+                let response_head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response_head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (base, requests)
+    }
+
+    fn test_client(base: &str) -> HubClient {
+        HubClient::new(base, &"k".repeat(40)).expect("client")
+    }
+
+    #[test]
+    fn contacts_query_encodes_paths_and_cursor() {
+        let (base, requests) = serve_raw(vec![(
+            "200 OK",
+            "application/json",
+            br#"{"items":[{"id":"c1","username":"wxid_1"}],"nextCursor":"n1"}"#.to_vec(),
+        )]);
+        let page = test_client(&base)
+            .list_contacts("a b", "张 三", 999, Some("c&d"))
+            .expect("contacts");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("n1"));
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].route,
+            "GET /v1/accounts/a%20b/contacts?limit=200&search=%E5%BC%A0%20%E4%B8%89&cursor=c%26d"
+        );
+        assert!(captured[0].headers.contains("authorization: Bearer"));
+    }
+
+    #[test]
+    fn contact_request_mutation_sends_idempotency_key_and_privacy() {
+        let (base, requests) = serve_raw(vec![(
+            "202 Accepted",
+            "application/json",
+            br#"{"id":"op1","kind":"accept","state":"queued"}"#.to_vec(),
+        )]);
+        let privacy = ContactPrivacySettings {
+            chats_only: true,
+            hide_my_posts: false,
+            hide_their_posts: true,
+        };
+        let operation = test_client(&base)
+            .accept_contact_request("a", "req/1", "v3", Some(&privacy))
+            .expect("accept request");
+        assert_eq!(operation.id, "op1");
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].route,
+            "POST /v1/accounts/a/contact-requests/req%2F1/accept"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .to_lowercase()
+                .contains("idempotency-key:")
+        );
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).expect("json body");
+        assert_eq!(body["expectedVersion"], "v3");
+        assert_eq!(body["privacy"]["chatsOnly"], true);
+        assert_eq!(body["privacy"]["hideTheirPosts"], true);
+    }
+
+    #[test]
+    fn stream_ai_chat_forwards_sse_deltas() {
+        let (base, requests) = serve_raw(vec![(
+            "200 OK",
+            "text/event-stream",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n".to_vec(),
+        )]);
+        let mut deltas = Vec::new();
+        let content = test_client(&base)
+            .stream_ai_chat(
+                "a",
+                &serde_json::json!({"model":"m","messages":[],"stream":true}),
+                |delta| deltas.push(delta.to_owned()),
+            )
+            .expect("stream");
+        assert_eq!(content, "Hello");
+        assert_eq!(deltas, vec!["Hel", "lo"]);
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured[0].route, "POST /v1/accounts/a/ai/chat/completions");
+        assert!(captured[0].headers.contains("accept: text/event-stream"));
+    }
+
+    #[test]
+    fn stream_ai_chat_accepts_non_streaming_json() {
+        let (base, _requests) = serve_raw(vec![(
+            "200 OK",
+            "application/json",
+            br#"{"choices":[{"message":{"content":"Full reply"}}]}"#.to_vec(),
+        )]);
+        let mut deltas = Vec::new();
+        let content = test_client(&base)
+            .stream_ai_chat(
+                "a",
+                &serde_json::json!({"model":"m","messages":[]}),
+                |delta| deltas.push(delta.to_owned()),
+            )
+            .expect("json fallback");
+        assert_eq!(content, "Full reply");
+        assert_eq!(deltas, vec!["Full reply"]);
     }
 }
