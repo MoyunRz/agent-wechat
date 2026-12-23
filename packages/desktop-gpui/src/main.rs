@@ -2,55 +2,45 @@
 //!
 //! This is a standalone experiment, not a shipped application. See README.md.
 
-use gpui_kit::{
-    component::{button::Button, label::Label},
-    prelude::*,
-    *,
-};
+mod chat_view;
+mod config;
+mod hub;
+
+use chat_view::ChatView;
+use gpui_kit::{prelude::*, *};
+use std::sync::Arc;
 use tray_icon::{Icon, TrayIconBuilder};
 
-struct HubConnect;
-
-impl Render for HubConnect {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .child(Label::new("Agent WeChat"))
-            .child(Label::new("Phase 0 GPUI PoC"))
-            .child(
-                Button::new("notify")
-                    .label("Test notification")
-                    .on_click(|_, _, cx| {
-                        cx.show_system_notification(SystemNotification {
-                            tag: "phase0".into(),
-                            title: "Agent WeChat".into(),
-                            body: "Phase 0 notification check".into(),
-                            actions: vec![],
-                        });
-                    }),
-            )
-            .child(
-                Button::new("save")
-                    .label("Test file dialog")
-                    .on_click(|_, _, cx| {
-                        drop(
-                            cx.prompt_for_new_path(
-                                std::path::Path::new("/tmp"),
-                                Some("export.txt"),
-                            ),
-                        );
-                    }),
-            )
-            .child(
-                Button::new("quit")
-                    .label("Quit")
-                    .on_click(|_, _, cx| cx.quit()),
-            )
+fn connect_hub() -> (Option<Arc<hub::HubClient>>, String) {
+    let Some(path) = config::default_path() else {
+        return (None, "No desktop config directory".to_owned());
+    };
+    let config = match config::load(&path) {
+        Ok(config) => config,
+        Err(error) => return (None, format!("Desktop settings unavailable: {error:#}")),
+    };
+    let Some(connection) = config::active_connection(&config) else {
+        return (None, "No active desktop connection".to_owned());
+    };
+    let token = if std::env::var_os(config::CONFIG_OVERRIDE).is_some() {
+        std::env::var("GPUI_POC_HUB_TOKEN").ok()
+    } else {
+        None
+    };
+    let token = match token {
+        Some(token) => token,
+        None => match config::read_key(&config.installation_id, &connection.id) {
+            Ok(Some(token)) => token,
+            Ok(None) => return (None, "Hub access key is not in the keyring".to_owned()),
+            Err(error) => return (None, format!("Keyring unavailable: {error:#}")),
+        },
+    };
+    match hub::HubClient::new(&connection.endpoint, &token) {
+        Ok(client) => (
+            Some(Arc::new(client)),
+            format!("Hub {} configured", connection.endpoint),
+        ),
+        Err(error) => (None, format!("Invalid hub connection: {error:#}")),
     }
 }
 
@@ -71,11 +61,17 @@ fn main() {
         None
     };
 
+    let (hub, status) = connect_hub();
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| HubConnect))
-                .detach_and_log_err(cx);
+            let hub = hub.clone();
+            let status = status.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| ChatView::new(hub.clone(), status.clone(), window, cx))
+            })
+            .detach_and_log_err(cx);
         });
 }
