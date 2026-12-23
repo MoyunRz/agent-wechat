@@ -52,6 +52,11 @@ impl ChatView {
         self.logging_out = false;
         self.offline_toggling = false;
 
+        self.draft_threads.clear();
+        self.contacts = contacts_ui::ContactsState::default();
+        self.requests = requests_ui::RequestsState::default();
+        self.groups = groups_ui::GroupsState::default();
+        self.search = search_ui::GlobalSearchState::default();
         self.ai_loaded_account = account.map(str::to_owned);
         let store = account.map(ai_ui::read_ai_store).unwrap_or_default();
         let mut sessions = store.sessions;

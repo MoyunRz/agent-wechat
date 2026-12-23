@@ -7,8 +7,8 @@ interfaces.
 
 ## Layout
 
-- `src/`: GPUI Kit desktop shell (Phase 3 media slice, tray, voice playback
-  adapter and video frame adapter). The chat view is behind the default
+- `src/`: GPUI Kit desktop shell (Phase 3 media, contacts, requests, groups and
+  search slices, tray, voice playback adapter and video frame adapter). The chat view is behind the default
   `chat-slice` feature; building with `--no-default-features` keeps only the
   window shell and skips the image/audio dependencies.
 - `crates/wechat-hub-client/`: UI-independent core shared with future frontends:
@@ -112,9 +112,18 @@ Outgoing sends are disabled unless `GPUI_POC_SEND=1` is set, so the PoC cannot
 send to a live account by accident.
 
 The left navigation rail switches between Chats, Contacts, Requests, AI,
-Support and Settings workspaces. Phase 3 currently implements Chats, AI and
-Settings; Contacts, Requests and Support show placeholders until their slices
-land.
+Support and Settings workspaces. Phase 3 implements Chats, Contacts, Requests,
+AI and Settings; Support still shows a placeholder until its slice lands. See
+`MIGRATION-PLAN.md` for the phased migration plan and current status.
+
+Contacts covers grouped directories (personal, official, service, WeCom and
+system), contact detail with remark and relationship-privacy editing, contact
+removal, WeChat-ID discovery and friend-request preflight. Requests provides an
+incoming/outgoing friend-request inbox with server search, paging, history,
+accept and delete. Chats adds group detail and member directory, a mention
+picker, quoted replies, per-conversation search and global search across
+contacts, threads and messages, plus local unread clearing tied to the hub's
+read-state version.
 
 Settings covers account status and actions, media cache controls and the
 per-account AI assistant configuration:

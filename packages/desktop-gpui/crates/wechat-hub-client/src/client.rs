@@ -10,8 +10,8 @@ use crate::{
         ContactDiscovery, ContactLookupResponse, ContactPrivacySettings, ContactRequest,
         ContactRequestPage, FriendRequestList, FriendRequestPreflight, GroupDetail, GroupMember,
         GroupSummary, ListResponse, LoginAttempt, MediaJob, MediaLookupItem, Message,
-        OpenClawConfig, Operation, OwnedMediaSource, PurgedMediaCache, SendIntent, Thread,
-        WechatEvent,
+        OpenClawConfig, Operation, OwnedMediaSource, PurgedMediaCache, SendIntent, SendTextOptions,
+        Thread, WechatEvent,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -224,15 +224,38 @@ impl HubClient {
     }
 
     pub fn send_text(&self, account: &str, thread: &str, text: &str) -> Result<SendIntent> {
-        let response = self
-            .client
-            .post(self.url(&format!("accounts/{}/sends", seg(account)))?)
-            .bearer_auth(self.token.as_str())
-            .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
-            .json(&serde_json::json!({ "threadId": thread, "text": text }))
-            .send()?
-            .error_for_status()?;
-        Ok(response.json()?)
+        self.send_text_with(account, thread, text, SendTextOptions::default())
+    }
+
+    /// Sends text with an optional quote reply, group mentions or caller-owned
+    /// idempotency key. Sends with a quote carry `kind: "text"` as the hub
+    /// expects.
+    pub fn send_text_with(
+        &self,
+        account: &str,
+        thread: &str,
+        text: &str,
+        options: SendTextOptions,
+    ) -> Result<SendIntent> {
+        let mut body = serde_json::json!({ "threadId": thread, "text": text });
+        if let Some(quote) = options.quote {
+            body["kind"] = serde_json::json!("text");
+            body["quote"] = serde_json::json!({
+                "messageId": quote.message_id,
+                "serverId": quote.server_id,
+            });
+        }
+        if let Some(mentions) = options.mentions {
+            mentions.validate()?;
+            body["mentions"] = serde_json::to_value(&mentions)?;
+        }
+        let key = options.idempotency_key.unwrap_or_else(Self::idempotency);
+        self.post_json(
+            &format!("accounts/{}/sends", seg(account)),
+            &body,
+            Some(&key),
+            "send text",
+        )
     }
 
     pub fn start_login(&self, account: &str) -> Result<LoginAttempt> {
@@ -1299,6 +1322,66 @@ mod tests {
         assert_eq!(body["expectedVersion"], "v3");
         assert_eq!(body["privacy"]["chatsOnly"], true);
         assert_eq!(body["privacy"]["hideTheirPosts"], true);
+    }
+
+    #[test]
+    fn send_text_with_quote_and_mentions_builds_hub_payload() {
+        let (base, requests) = serve_raw(vec![(
+            "202 Accepted",
+            "application/json",
+            br#"{"id":"send1","state":"queued"}"#.to_vec(),
+        )]);
+        let mentions = crate::models::TextMentions {
+            user_ids: vec!["alice".into()],
+            all: false,
+            positions: vec![crate::models::TextMentionPosition {
+                start: 0,
+                end: 7,
+                index: 0,
+            }],
+        };
+        let intent = test_client(&base)
+            .send_text_with(
+                "a",
+                "room@chatroom",
+                "@Alice\u{2005} hi",
+                SendTextOptions {
+                    quote: Some(crate::models::QuoteTarget {
+                        message_id: "m1".into(),
+                        server_id: "42".into(),
+                    }),
+                    mentions: Some(mentions),
+                    idempotency_key: Some("fixed-key".into()),
+                },
+            )
+            .expect("send");
+        assert_eq!(intent.id, "send1");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured[0].route, "POST /v1/accounts/a/sends");
+        assert!(captured[0].headers.contains("fixed-key"));
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).expect("json");
+        assert_eq!(body["kind"], "text");
+        assert_eq!(body["quote"]["messageId"], "m1");
+        assert_eq!(body["quote"]["serverId"], "42");
+        assert_eq!(body["mentions"]["userIds"][0], "alice");
+        assert_eq!(body["mentions"]["positions"][0]["end"], 7);
+    }
+
+    #[test]
+    fn send_text_without_quote_has_no_kind_field() {
+        let (base, requests) = serve_raw(vec![(
+            "202 Accepted",
+            "application/json",
+            br#"{"id":"send2","state":"queued"}"#.to_vec(),
+        )]);
+        test_client(&base)
+            .send_text("a", "peer", "plain")
+            .expect("send");
+        let captured = requests.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).expect("json");
+        assert!(body.get("kind").is_none());
+        assert!(body.get("quote").is_none());
+        assert_eq!(body["text"], "plain");
     }
 
     #[test]

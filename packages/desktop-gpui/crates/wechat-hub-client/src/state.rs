@@ -93,6 +93,56 @@ impl ChatState {
         self.messages = messages;
     }
 
+    /// Clears a thread's unread counter locally and returns the read-state
+    /// version to report, when the thread has one.
+    pub fn mark_thread_read_locally(&mut self, thread_id: &str) -> Option<String> {
+        let thread = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)?;
+        thread.unread_count = Some(0);
+        (!thread.read_state_version.is_empty()).then(|| thread.read_state_version.clone())
+    }
+
+    /// Stores the new read-state version returned by the hub.
+    pub fn set_thread_read_version(&mut self, thread_id: &str, version: &str) {
+        if let Some(thread) = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+        {
+            thread.read_state_version = version.to_owned();
+        }
+    }
+
+    /// Ensures a direct conversation exists locally before the hub has one
+    /// (starting a chat from contacts or a raw username). Returns true when a
+    /// new draft row was inserted and selected.
+    pub fn open_draft_thread(&mut self, id: &str, display_name: Option<&str>) -> bool {
+        if self.threads.iter().any(|thread| thread.id == id) {
+            return false;
+        }
+        self.threads.insert(
+            0,
+            Thread {
+                id: id.to_owned(),
+                kind: "direct".into(),
+                peer_id: Some(id.to_owned()),
+                display_name: display_name
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| Some(id.to_owned())),
+                unread_count: Some(0),
+                ..Default::default()
+            },
+        );
+        self.selected_thread = Some(id.to_owned());
+        self.messages.clear();
+        self.media.clear();
+        true
+    }
+
     /// Clears conversation state when switching accounts or signing out.
     pub fn clear_chat(&mut self) {
         self.threads.clear();
@@ -312,6 +362,27 @@ mod tests {
         assert!(state.select_thread("t2".into()));
         assert!(state.messages.is_empty());
         assert_eq!(state.selected_thread.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn mark_thread_read_updates_version_and_prefers_draft() {
+        let mut state = ChatState::default();
+        state.set_threads(vec![Thread {
+            id: "t1".into(),
+            unread_count: Some(3),
+            read_state_version: "v7".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(state.mark_thread_read_locally("t1").as_deref(), Some("v7"));
+        assert_eq!(state.threads[0].unread_count, Some(0));
+        state.set_thread_read_version("t1", "v8");
+        assert_eq!(state.threads[0].read_state_version, "v8");
+        assert_eq!(state.mark_thread_read_locally("missing"), None);
+
+        assert!(state.open_draft_thread("wxid_new", Some("New friend")));
+        assert_eq!(state.selected_thread.as_deref(), Some("wxid_new"));
+        assert_eq!(state.threads[0].display_name.as_deref(), Some("New friend"));
+        assert!(!state.open_draft_thread("wxid_new", Some("Again")));
     }
 
     #[test]

@@ -60,6 +60,8 @@ pub struct Thread {
     #[serde(default)]
     pub pinned: Option<bool>,
     #[serde(default)]
+    pub read_state_version: String,
+    #[serde(default)]
     pub last_message: Option<ThreadPreview>,
 }
 
@@ -862,6 +864,170 @@ impl WechatEvent {
     }
 }
 
+/// UTF-16 offsets into the submitted text, with an exclusive end.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextMentionPosition {
+    pub start: u32,
+    pub end: u32,
+    pub index: u32,
+}
+
+/// Group members mentioned by one text message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextMentions {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positions: Vec<TextMentionPosition>,
+}
+
+impl TextMentions {
+    /// Mirrors the hub's text mention validation so bad drafts fail locally.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.all == self.user_ids.is_empty(), "invalid_mentions");
+        let unique: std::collections::BTreeSet<&String> = self.user_ids.iter().collect();
+        anyhow::ensure!(
+            self.user_ids.len() <= 128 && unique.len() == self.user_ids.len(),
+            "invalid_mentions"
+        );
+        for id in &self.user_ids {
+            anyhow::ensure!(
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id != "notify@all"
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-@.".contains(&byte)),
+                "invalid_mentions"
+            );
+        }
+        anyhow::ensure!(self.positions.len() <= 256, "invalid_mentions");
+        if !self.positions.is_empty() {
+            let recipients = if self.all { 1 } else { self.user_ids.len() };
+            let mut covered = std::collections::BTreeSet::new();
+            let mut end = 0;
+            for position in &self.positions {
+                anyhow::ensure!(
+                    position.start >= end
+                        && position.start < position.end
+                        && (position.index as usize) < recipients,
+                    "invalid_mentions"
+                );
+                end = position.end;
+                covered.insert(position.index as usize);
+            }
+            anyhow::ensure!(covered.len() == recipients, "invalid_mentions");
+        }
+        Ok(())
+    }
+}
+
+/// One selectable entry in the mention picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionOption {
+    pub id: String,
+    pub label: String,
+    pub all: bool,
+}
+
+/// The quoted message a text reply targets. Both ids must come from a saved
+/// message with a `serverId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuoteTarget {
+    pub message_id: String,
+    pub server_id: String,
+}
+
+/// Optional fields for sending text: a quote reply, mentions and an explicit
+/// idempotency key for a caller-owned retry.
+#[derive(Clone, Debug, Default)]
+pub struct SendTextOptions {
+    pub quote: Option<QuoteTarget>,
+    pub mentions: Option<TextMentions>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Scans a draft for `@label\u{2005}` tokens inserted by the picker and builds
+/// the mention payload. Positions are UTF-16 code-unit offsets, matching the
+/// hub contract. Mixing `@all` switches the payload to a single all mention.
+pub fn build_mentions(text: &str, options: &[MentionOption]) -> Option<TextMentions> {
+    let mut spans: Vec<(u32, u32, &MentionOption)> = Vec::new();
+    let mut units = 0u32;
+    let mut iter = text.char_indices().peekable();
+    while let Some((byte, ch)) = iter.next() {
+        let start_units = units;
+        units += ch.len_utf16() as u32;
+        if ch != '@' {
+            continue;
+        }
+        let label_start = byte + ch.len_utf8();
+        let mut label_end = None;
+        let mut end_units = units;
+        while let Some(&(next_byte, next_ch)) = iter.peek() {
+            if next_ch == '\u{2005}' {
+                label_end = Some(next_byte);
+                end_units = units + 1;
+                units += 1;
+                iter.next();
+                break;
+            }
+            units += next_ch.len_utf16() as u32;
+            iter.next();
+        }
+        let Some(label_end) = label_end else {
+            break;
+        };
+        let label = &text[label_start..label_end];
+        if let Some(option) = options.iter().find(|option| option.label == label) {
+            spans.push((start_units, end_units, option));
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    if spans.iter().any(|(_, _, option)| option.all) {
+        return Some(TextMentions {
+            all: true,
+            positions: spans
+                .into_iter()
+                .map(|(start, end, _)| TextMentionPosition {
+                    start,
+                    end,
+                    index: 0,
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+    let mut user_ids: Vec<String> = Vec::new();
+    let positions = spans
+        .into_iter()
+        .map(|(start, end, option)| {
+            let index = user_ids
+                .iter()
+                .position(|id| id == &option.id)
+                .unwrap_or_else(|| {
+                    user_ids.push(option.id.clone());
+                    user_ids.len() - 1
+                });
+            TextMentionPosition {
+                start,
+                end,
+                index: index as u32,
+            }
+        })
+        .collect();
+    Some(TextMentions {
+        user_ids,
+        all: false,
+        positions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +1094,81 @@ mod tests {
             serde_json::json!({"code": "login_poll_failed", "hint": "try again"}),
         );
         assert_eq!(failed.detail(), Some("try again"));
+    }
+
+    #[test]
+    fn build_mentions_uses_utf16_offsets_and_dedupes_users() {
+        let options = vec![
+            MentionOption {
+                id: "alice".into(),
+                label: "Alice".into(),
+                all: false,
+            },
+            MentionOption {
+                id: "bob".into(),
+                label: "小明".into(),
+                all: false,
+            },
+        ];
+        let text = "😀 @Alice\u{2005} hi @小明\u{2005} and @Alice\u{2005}!";
+        let mentions = build_mentions(text, &options).expect("mentions");
+        assert!(!mentions.all);
+        assert_eq!(mentions.user_ids, vec!["alice", "bob"]);
+        assert_eq!(mentions.positions.len(), 3);
+        // The emoji takes two UTF-16 code units before the first @.
+        assert_eq!(
+            mentions.positions[0],
+            TextMentionPosition {
+                start: 3,
+                end: 10,
+                index: 0
+            }
+        );
+        assert_eq!(mentions.positions[1].index, 1);
+        assert_eq!(mentions.positions[2].index, 0);
+        mentions.validate().expect("valid");
+
+        let all = MentionOption {
+            id: "notify@all".into(),
+            label: "all".into(),
+            all: true,
+        };
+        let mixed = build_mentions("@all\u{2005} hi @Alice\u{2005}", &[all, options[0].clone()])
+            .expect("all mentions");
+        assert!(mixed.all);
+        assert!(mixed.user_ids.is_empty());
+        assert_eq!(mixed.positions[1].index, 0);
+        mixed.validate().expect("valid all");
+
+        assert!(build_mentions("no tokens", &options).is_none());
+        assert!(build_mentions("@unknown\u{2005}", &options).is_none());
+    }
+
+    #[test]
+    fn text_mentions_serialize_camel_case_and_omit_empty_fields() {
+        let mentions = TextMentions {
+            user_ids: vec!["alice".into()],
+            all: false,
+            positions: vec![TextMentionPosition {
+                start: 0,
+                end: 7,
+                index: 0,
+            }],
+        };
+        let value = serde_json::to_value(&mentions).expect("json");
+        assert_eq!(value["userIds"][0], "alice");
+        assert!(value.get("all").is_none());
+        assert_eq!(value["positions"][0]["start"], 0);
+        assert_eq!(value["positions"][0]["end"], 7);
+
+        let all = TextMentions {
+            all: true,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&all).expect("json");
+        assert_eq!(value["all"], true);
+        assert!(value.get("userIds").is_none());
+        assert!(value.get("positions").is_none());
     }
 
     #[test]

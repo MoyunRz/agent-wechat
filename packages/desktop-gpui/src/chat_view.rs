@@ -5,6 +5,10 @@
 //! are exercised through `InputState`, which uses GPUI Kit's native text input.
 
 mod ai_ui;
+mod contacts_ui;
+mod groups_ui;
+mod requests_ui;
+mod search_ui;
 mod settings_ui;
 
 use crate::{media_ui, video, voice::VoicePlayer};
@@ -36,7 +40,7 @@ use tempfile::NamedTempFile;
 use wechat_hub_client::{
     AccountSettings, AccountSummary, AiConfig, AiConfigInput, ChatState, EventEffect, HubClient,
     LoginAttempt, LoginStage, LoginUpdate, MediaAsset, ProactiveCacheKinds, PurgedMediaCache,
-    WechatEvent,
+    SendTextOptions, Thread, WechatEvent,
     config::CONFIG_OVERRIDE,
     media::{self, MediaProblem, MediaProblemKind, MediaViewKind, OutboundMediaKind},
     state::stream_error_detail,
@@ -218,6 +222,19 @@ pub struct ChatView {
     ai_seq: u64,
     ai_config_seq: u64,
     ai_inputs_sync_pending: bool,
+    draft_threads: Vec<Thread>,
+    contacts: contacts_ui::ContactsState,
+    requests: requests_ui::RequestsState,
+    groups: groups_ui::GroupsState,
+    search: search_ui::GlobalSearchState,
+    contacts_search_input: Entity<InputState>,
+    contact_remark_input: Entity<InputState>,
+    contact_request_input: Entity<InputState>,
+    requests_search_input: Entity<InputState>,
+    thread_search_input: Entity<InputState>,
+    global_search_input: Entity<InputState>,
+    group_member_search_input: Entity<InputState>,
+    mention_search_input: Entity<InputState>,
     input_state: Entity<InputState>,
     trace_enabled: bool,
     _subscriptions: Vec<Subscription>,
@@ -265,16 +282,130 @@ impl ChatView {
         let ai_draft = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Ask the configured AI model (Enter to send)")
         });
+        let contacts_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search contacts or enter a WeChat ID")
+        });
+        let contact_remark_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a remark"));
+        let contact_request_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Say hello (optional)"));
+        let requests_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search friend requests"));
+        let thread_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search in this conversation"));
+        let global_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search contacts, groups or messages")
+        });
+        let group_member_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search group members"));
+        let mention_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search members to mention"));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
             &input_state,
             window,
             move |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.maybe_open_mention_picker(cx);
+                    cx.notify();
+                }
                 InputEvent::PressEnter {
                     secondary: false,
                     shift: false,
                 } => this.send(window, cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &contacts_search_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => this.start_chat_with_query(cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &contact_remark_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => this.contact_remark_changed(cx),
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => this.save_contact_remark_now(cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &contact_request_input,
+            window,
+            move |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &requests_search_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.requests_search_changed(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &thread_search_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.thread_search_changed(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &global_search_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.global_search_changed(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => this.activate_global_search_first(cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &group_member_search_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.member_search_changed(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &mention_search_input,
+            window,
+            move |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.mention_search_changed(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => this.search_mentions(cx),
                 _ => {}
             },
         ));
@@ -375,6 +506,19 @@ impl ChatView {
             ai_seq: 0,
             ai_config_seq: 0,
             ai_inputs_sync_pending: false,
+            draft_threads: Vec::new(),
+            contacts: contacts_ui::ContactsState::default(),
+            requests: requests_ui::RequestsState::default(),
+            groups: groups_ui::GroupsState::default(),
+            search: search_ui::GlobalSearchState::default(),
+            contacts_search_input,
+            contact_remark_input,
+            contact_request_input,
+            requests_search_input,
+            thread_search_input,
+            global_search_input,
+            group_member_search_input,
+            mention_search_input,
             input_state,
             trace_enabled: std::env::var_os("GPUI_POC_TRACE").is_some(),
             _subscriptions: subscriptions,
@@ -391,6 +535,8 @@ impl ChatView {
     fn set_active_view(&mut self, view: RailView, cx: &mut Context<Self>) {
         self.active_view = view;
         match view {
+            RailView::Contacts => self.contacts_view_activated(cx),
+            RailView::Requests => self.requests_view_activated(cx),
             RailView::Settings => {
                 if self.settings_category == SettingsCategory::Ai {
                     self.ensure_ai_config(false, cx);
@@ -557,11 +703,45 @@ impl ChatView {
                 match result {
                     Ok(snapshot) => {
                         this.trace_snapshot(&trace_account, &snapshot);
-                        this.state.apply_snapshot(
-                            snapshot.threads,
-                            snapshot.selected_thread,
-                            snapshot.messages,
-                        );
+                        let selected_before = this.state.selected_thread.clone();
+                        let hub_ids: HashSet<String> = snapshot
+                            .threads
+                            .iter()
+                            .map(|thread| thread.id.clone())
+                            .collect();
+                        this.draft_threads
+                            .retain(|draft| !hub_ids.contains(&draft.id));
+                        let draft_ids: HashSet<String> = this
+                            .draft_threads
+                            .iter()
+                            .map(|draft| draft.id.clone())
+                            .collect();
+                        let selected_draft = selected_before
+                            .as_ref()
+                            .filter(|id| draft_ids.contains(*id))
+                            .cloned();
+                        let selected_was_same = snapshot.selected_thread == selected_draft;
+                        let keep_messages = selected_draft.is_some() && !selected_was_same;
+                        let mut threads = snapshot.threads;
+                        for draft in this.draft_threads.iter().rev() {
+                            threads.insert(0, draft.clone());
+                        }
+                        let selected = selected_draft.or(snapshot.selected_thread);
+                        let messages = if keep_messages {
+                            this.state.messages.clone()
+                        } else {
+                            snapshot.messages
+                        };
+                        this.state.apply_snapshot(threads, selected, messages);
+                        this.apply_contact_names();
+                        if let Some(thread) = this.active_thread().cloned() {
+                            if thread.kind == "group" {
+                                this.ensure_group_context(&thread.id, cx);
+                            }
+                            if thread.unread_count.unwrap_or(0) > 0 {
+                                this.mark_thread_read(thread, cx);
+                            }
+                        }
                         this.load_visible_media(cx);
                         if std::env::var_os("GPUI_POC_VOICE").is_some()
                             && std::env::var_os(CONFIG_OVERRIDE).is_some()
@@ -636,10 +816,28 @@ impl ChatView {
     }
 
     fn select_thread(&mut self, id: String, cx: &mut Context<Self>) {
+        let thread = self
+            .state
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .cloned();
         if !self.state.select_thread(id) {
+            if let Some(thread) = thread
+                && thread.unread_count.unwrap_or(0) > 0
+            {
+                self.mark_thread_read(thread, cx);
+            }
             return;
         }
         self.reset_media_view();
+        self.groups.clear_conversation_state();
+        if let Some(thread) = thread {
+            if thread.kind == "group" {
+                self.ensure_group_context(&thread.id, cx);
+            }
+            self.mark_thread_read(thread, cx);
+        }
         cx.notify();
         self.refresh(cx);
     }
@@ -738,6 +936,10 @@ impl ChatView {
             self.status("Sign in before sending messages", cx);
             return;
         }
+        if self.groups.send_denied {
+            self.status("Sending is disabled after a permission refusal", cx);
+            return;
+        }
         let (Some(hub), Some(account), Some(thread)) = (
             self.hub.clone(),
             self.state.account.clone(),
@@ -746,6 +948,20 @@ impl ChatView {
             self.status("Select an account and a thread before sending", cx);
             return;
         };
+        let mentions = if !text.is_empty() {
+            self.build_mentions_for_send(&text)
+        } else {
+            None
+        };
+        let quote = self.quote_target();
+        let options = SendTextOptions {
+            quote: quote.clone(),
+            mentions: mentions.clone(),
+            idempotency_key: None,
+        };
+        self.groups.reply_to = None;
+        self.groups.mention_picker_open = false;
+        self.groups.registered_mentions.clear();
         let attachments = std::mem::take(&mut self.attachments);
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -756,6 +972,12 @@ impl ChatView {
                 "account": account,
                 "thread": thread,
                 "text": text,
+                "quoted": quote.is_some(),
+                "mentions": mentions.as_ref().map(|mentions| serde_json::json!({
+                    "all": mentions.all,
+                    "userIds": mentions.user_ids,
+                    "positions": mentions.positions.len(),
+                })),
             }));
             let thread_for_bg = thread.clone();
             let thread_for_record = thread.clone();
@@ -764,7 +986,7 @@ impl ChatView {
             cx.spawn(async move |this, cx| {
                 let result = cx
                     .background_spawn(async move {
-                        hub.send_text(&account_for_bg, &thread_for_bg, &text_for_bg)
+                        hub.send_text_with(&account_for_bg, &thread_for_bg, &text_for_bg, options)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| match result {
@@ -778,9 +1000,19 @@ impl ChatView {
                             "localMessageId": intent.local_message_id,
                         }));
                         this.status(format!("Send intent {} ({})", intent.id, intent.state), cx);
+                        if let Some(thread) = this
+                            .state
+                            .threads
+                            .iter()
+                            .find(|thread| thread.id == thread_for_record)
+                            .cloned()
+                        {
+                            this.mark_thread_read(thread, cx);
+                        }
                         this.refresh(cx);
                     }
                     Err(error) => {
+                        this.apply_send_error(&error);
                         this.trace(serde_json::json!({
                             "event": "send.error",
                             "thread": thread_for_record,
@@ -2009,6 +2241,11 @@ impl ChatView {
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .child(
+                Button::new("global-search")
+                    .label("Search")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_global_search(cx))),
+            )
+            .child(
                 Button::new("qr")
                     .label("QR login")
                     .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
@@ -2585,6 +2822,14 @@ impl ChatView {
                             }
                         });
                         let voice_id = (message.kind == 34).then(|| message.id.clone());
+                        let can_quote = message
+                            .server_id
+                            .as_deref()
+                            .is_some_and(|server| !server.trim().is_empty())
+                            && message.recall.is_none();
+                        let message_for_reply = message.clone();
+                        let highlighted =
+                            self.groups.highlight_message.as_deref() == Some(message.id.as_str());
                         div()
                             .id(SharedString::from(key.clone()))
                             .w_full()
@@ -2602,7 +2847,9 @@ impl ChatView {
                                         colors.muted
                                     })
                                     .border_1()
-                                    .border_color(if outgoing {
+                                    .border_color(if highlighted {
+                                        colors.accent
+                                    } else if outgoing {
                                         colors.accent.opacity(0.4)
                                     } else {
                                         colors.border
@@ -2657,6 +2904,15 @@ impl ChatView {
                                                     })),
                                                 ),
                                         )
+                                    })
+                                    .when(can_quote, |this| {
+                                        this.child(
+                                            Button::new(SharedString::from(format!("{key}-quote")))
+                                                .label("Quote")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_reply(&message_for_reply, cx)
+                                                })),
+                                        )
                                     }),
                             )
                     }),
@@ -2667,6 +2923,9 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_pending_inputs(window, cx);
+        self.sync_pending_contact_inputs(window, cx);
+        self.sync_pending_group_inputs(window, cx);
+        self.sync_pending_search_inputs(window, cx);
         let colors = cx.theme().colors;
         let header = self.render_header(cx);
         let status = self.render_status(cx);
@@ -2675,26 +2934,18 @@ impl Render for ChatView {
         let rail = self.render_rail(cx);
         let workspace: AnyElement = match self.active_view {
             RailView::Chats => self.render_chat_workspace(cx).into_any_element(),
-            RailView::Contacts => self
-                .render_placeholder(
-                    "Contacts",
-                    "Contacts, groups and friend requests will appear here.",
-                    cx,
-                )
-                .into_any_element(),
-            RailView::Requests => self
-                .render_placeholder(
-                    "Friend requests",
-                    "Contact request conversations will appear here.",
-                    cx,
-                )
-                .into_any_element(),
+            RailView::Contacts => self.render_contacts(cx).into_any_element(),
+            RailView::Requests => self.render_requests(cx).into_any_element(),
             RailView::Ai => self.render_ai(cx).into_any_element(),
             RailView::Support => self
                 .render_placeholder("Support", "Support workbench will appear here.", cx)
                 .into_any_element(),
             RailView::Settings => self.render_settings(cx).into_any_element(),
         };
+        let global_search = self
+            .search
+            .open
+            .then(|| self.render_global_search(cx).into_any_element());
         div()
             .size_full()
             .flex()
@@ -2705,6 +2956,7 @@ impl Render for ChatView {
             .child(status)
             .when_some(login, |this, login| this.child(login))
             .when_some(video, |this, video| this.child(video))
+            .when_some(global_search, |this, search| this.child(search))
             .child(
                 div()
                     .flex()
@@ -2785,6 +3037,27 @@ impl ChatView {
         let threads = self.render_threads(cx);
         let messages = self.render_messages(cx);
         let attachments = self.attachments.clone();
+        let thread_search = self
+            .groups
+            .thread_search_open
+            .then(|| self.render_thread_search_panel(cx).into_any_element());
+        let side_panel: Option<AnyElement> = if self.groups.members_open {
+            Some(self.render_group_members_panel(cx).into_any_element())
+        } else if self.groups.details_open {
+            Some(self.render_thread_details_panel(cx).into_any_element())
+        } else {
+            None
+        };
+        let reply_preview = self.reply_preview();
+        let mention_picker = (self.groups.mention_picker_open && self.active_thread_is_group())
+            .then(|| self.render_mention_picker(cx).into_any_element());
+        let is_group = self.active_thread_is_group();
+        let mention_allowed = self
+            .state
+            .selected_thread
+            .as_deref()
+            .is_some_and(|id| self.member_mention_allowed(id));
+        let send_denied = self.groups.send_denied;
         div()
             .flex_1()
             .min_h(px(0.))
@@ -2797,7 +3070,17 @@ impl ChatView {
                     .flex_1()
                     .min_h(px(0.))
                     .child(threads)
-                    .child(messages),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .when_some(thread_search, |this, panel| this.child(panel))
+                            .child(messages),
+                    )
+                    .when_some(side_panel, |this, panel| this.child(panel)),
             )
             .child(
                 div()
@@ -2805,6 +3088,27 @@ impl ChatView {
                     .flex_col()
                     .border_t_1()
                     .border_color(colors.border)
+                    .when_some(reply_preview, |this, preview| {
+                        this.child(
+                            h_flex()
+                                .px_3()
+                                .pt_2()
+                                .gap_2()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(Label::new(preview)),
+                                )
+                                .child(
+                                    Button::new("reply-cancel").label("Cancel quote").on_click(
+                                        cx.listener(|this, _, _, cx| this.cancel_reply(cx)),
+                                    ),
+                                ),
+                        )
+                    })
+                    .when_some(mention_picker, |this, picker| this.child(picker))
                     .when(!attachments.is_empty(), |this| {
                         this.child(div().px_3().pt_2().flex().flex_wrap().gap_2().children(
                             attachments.into_iter().map(|attachment| {
@@ -2846,10 +3150,34 @@ impl ChatView {
                                     cx.listener(|this, _, _, cx| this.pick_attachments(cx)),
                                 ),
                             )
+                            .when(is_group && mention_allowed, |this| {
+                                this.child(Button::new("composer-mention").label("@").on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_mention_picker(cx)),
+                                ))
+                            })
                             .child(Input::new(&self.input_state).flex_1())
-                            .child(Button::new("send").label("Send").on_click(
-                                cx.listener(|this, _, window, cx| this.send(window, cx)),
-                            )),
+                            .child(
+                                Button::new("send")
+                                    .label(if send_denied { "Send disabled" } else { "Send" })
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                    ),
+                            )
+                            .child(Button::new("composer-search").label("Find").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_thread_search(window, cx)
+                                }),
+                            ))
+                            .child(Button::new("composer-details").label("Details").on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_details_panel(cx)),
+                            ))
+                            .when(is_group, |this| {
+                                this.child(
+                                    Button::new("composer-members").label("Members").on_click(
+                                        cx.listener(|this, _, _, cx| this.toggle_member_panel(cx)),
+                                    ),
+                                )
+                            }),
                     ),
             )
     }
