@@ -6,13 +6,60 @@
 use crate::{
     config,
     models::{
-        AccountSummary, ListResponse, LoginAttempt, MediaJob, MediaLookupItem, Message, SendIntent,
-        Thread, WechatEvent,
+        AccountSummary, ListResponse, LoginAttempt, MediaJob, MediaLookupItem, Message,
+        OwnedMediaSource, SendIntent, Thread, WechatEvent,
     },
 };
 use anyhow::{Context, Result, bail};
-use std::io::{BufRead, BufReader};
+use reqwest::blocking::multipart::{Form, Part};
+use std::{
+    io::{BufRead, BufReader},
+    path::Path,
+    time::Duration,
+};
 use zeroize::Zeroizing;
+
+/// Non-success HTTP response from the hub. The structured `code` is kept out
+/// of log messages by callers; frontends map it to display copy.
+#[derive(Debug)]
+pub struct HubApiError {
+    pub status: u16,
+    pub code: Option<String>,
+    pub detail: String,
+}
+
+impl std::fmt::Display for HubApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.detail)
+    }
+}
+
+impl std::error::Error for HubApiError {}
+
+fn success_or_error(
+    response: reqwest::blocking::Response,
+    context: &str,
+) -> Result<reqwest::blocking::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let text = response.text().unwrap_or_default();
+    let code = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/code")
+                .or_else(|| value.pointer("/data/code"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    Err(anyhow::Error::new(HubApiError {
+        status: status.as_u16(),
+        code,
+        detail: format!("{context}: HTTP {}: {text}", status.as_u16()),
+    }))
+}
 
 pub struct HubClient {
     client: reqwest::blocking::Client,
@@ -189,6 +236,62 @@ impl HubClient {
             .get(&format!("accounts/{account}/jobs/{job_id}"))?
             .send()?
             .error_for_status()?;
+        Ok(response.json()?)
+    }
+
+    /// Uploads a local file to the hub's owned upload area. The returned source
+    /// ID is passed to [`Self::send_media`] once the user confirms sending.
+    pub fn upload_media_file(
+        &self,
+        account: &str,
+        path: &Path,
+        filename: &str,
+        content_type: &str,
+    ) -> Result<OwnedMediaSource> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("cannot open attachment {}", path.display()))?;
+        let length = file.metadata()?.len();
+        let part = Part::reader_with_length(file, length)
+            .file_name(filename.to_owned())
+            .mime_str(content_type)?;
+        let form = Form::new().part("file", part);
+        let response = self
+            .client
+            .post(self.url(&format!("accounts/{account}/uploads"))?)
+            .bearer_auth(self.token.as_str())
+            .timeout(Duration::from_secs(600))
+            .multipart(form)
+            .send()
+            .map_err(|error| anyhow::Error::new(error).context("attachment upload failed"))?;
+        let response = success_or_error(response, "attachment upload")?;
+        Ok(response.json()?)
+    }
+
+    /// Starts the hub send job for an uploaded attachment source.
+    pub fn send_media(
+        &self,
+        account: &str,
+        thread_id: &str,
+        kind: &str,
+        source_id: &str,
+    ) -> Result<MediaJob> {
+        let response = self
+            .client
+            .post(self.url(&format!("accounts/{account}/sends"))?)
+            .bearer_auth(self.token.as_str())
+            .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+            .json(&serde_json::json!({
+                "threadId": thread_id,
+                "kind": kind,
+                "sourceId": source_id,
+                "standardSourceId": null,
+                "thumbnailSourceId": null,
+                "playSeconds": null,
+                "durationMs": null,
+            }))
+            .send()
+            .map_err(|error| anyhow::Error::new(error).context("attachment send failed"))?;
+        let response = success_or_error(response, "attachment send")?;
         Ok(response.json()?)
     }
 

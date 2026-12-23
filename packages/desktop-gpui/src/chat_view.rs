@@ -33,7 +33,7 @@ use wechat_hub_client::{
     AccountSummary, ChatState, EventEffect, HubClient, LoginAttempt, LoginStage, LoginUpdate,
     MediaAsset, WechatEvent,
     config::CONFIG_OVERRIDE,
-    media::{self, MediaProblem, MediaProblemKind, MediaViewKind},
+    media::{self, MediaProblem, MediaProblemKind, MediaViewKind, OutboundMediaKind},
     state::stream_error_detail,
     tasks::{self, MediaFetchOutcome},
 };
@@ -51,6 +51,15 @@ enum StreamMsg {
     Connected,
     Event(WechatEvent),
     Error(String),
+}
+
+#[derive(Clone)]
+struct StagedAttachment {
+    id: String,
+    path: PathBuf,
+    name: String,
+    size: u64,
+    kind: OutboundMediaKind,
 }
 
 struct VideoPlayback {
@@ -96,6 +105,9 @@ pub struct ChatView {
     video_playback: Option<VideoPlayback>,
     video_anim_seq: u64,
     auto_voice_played: HashSet<String>,
+    attachments: Vec<StagedAttachment>,
+    attach_seq: u64,
+    outbound_stop: Arc<AtomicBool>,
     input_state: Entity<InputState>,
     trace_enabled: bool,
     _subscriptions: Vec<Subscription>,
@@ -110,6 +122,7 @@ impl Drop for ChatView {
             stop.store(true, Ordering::Relaxed);
         }
         self.media_stop.store(true, Ordering::Relaxed);
+        self.outbound_stop.store(true, Ordering::Relaxed);
         self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
         self.voice_player.stop();
     }
@@ -166,6 +179,9 @@ impl ChatView {
             video_playback: None,
             video_anim_seq: 0,
             auto_voice_played: HashSet::new(),
+            attachments: Vec::new(),
+            attach_seq: 0,
+            outbound_stop: Arc::new(AtomicBool::new(false)),
             input_state,
             trace_enabled: std::env::var_os("GPUI_POC_TRACE").is_some(),
             _subscriptions: subscriptions,
@@ -400,9 +416,87 @@ impl ChatView {
         self.refresh(cx);
     }
 
+    fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        if !self.state.is_signed_in() {
+            self.status("Sign in before attaching files", cx);
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                let paths = match chosen {
+                    Ok(Ok(Some(paths))) => paths,
+                    Ok(Ok(None)) | Err(_) => {
+                        this.status("Attachment selection cancelled", cx);
+                        return;
+                    }
+                    Ok(Err(error)) => {
+                        this.status(format!("Attachment dialog failed: {error:#}"), cx);
+                        return;
+                    }
+                };
+                let mut staged = 0usize;
+                for path in paths {
+                    let Some(name) = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.trim().is_empty())
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    let kind = media::outbound_kind_for_file(
+                        &name,
+                        Some(media::content_type_for_filename(&name)),
+                    );
+                    if size == 0 || size > kind.max_source_bytes() {
+                        this.status(format!("Attachment skipped: {} (size limit)", name), cx);
+                        continue;
+                    }
+                    this.attach_seq = this.attach_seq.wrapping_add(1);
+                    let id = format!("att-{}", this.attach_seq);
+                    this.attachments.push(StagedAttachment {
+                        id,
+                        path,
+                        name: name.clone(),
+                        size,
+                        kind,
+                    });
+                    staged += 1;
+                    this.trace(serde_json::json!({
+                        "event": "media.attach.staged",
+                        "name": name,
+                        "kind": kind.as_str(),
+                        "bytes": size,
+                    }));
+                }
+                if staged > 0 {
+                    this.status(
+                        format!("Staged {staged} attachment(s); press Send to upload",),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_attachment(&mut self, id: &str) {
+        self.attachments.retain(|attachment| attachment.id != id);
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input_state.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        let staged = self.attachments.len();
+        if text.is_empty() && staged == 0 {
             return;
         }
         if std::env::var_os(SEND_OPT_IN).is_none() {
@@ -424,45 +518,151 @@ impl ChatView {
             self.status("Select an account and a thread before sending", cx);
             return;
         };
+        let attachments = std::mem::take(&mut self.attachments);
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.status("Sending…", cx);
+        if !text.is_empty() {
+            self.status("Sending…", cx);
+            self.trace(serde_json::json!({
+                "event": "send.request",
+                "account": account,
+                "thread": thread,
+                "text": text,
+            }));
+            let thread_for_bg = thread.clone();
+            let thread_for_record = thread.clone();
+            let text_for_bg = text.clone();
+            let account_for_bg = account.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move {
+                        hub.send_text(&account_for_bg, &thread_for_bg, &text_for_bg)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(intent) => {
+                        this.trace(serde_json::json!({
+                            "event": "send.result",
+                            "thread": thread_for_record,
+                            "text": text,
+                            "intent": intent.id,
+                            "state": intent.state,
+                            "localMessageId": intent.local_message_id,
+                        }));
+                        this.status(format!("Send intent {} ({})", intent.id, intent.state), cx);
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        this.trace(serde_json::json!({
+                            "event": "send.error",
+                            "thread": thread_for_record,
+                            "text": text,
+                            "error": format!("{error:#}"),
+                        }));
+                        this.status(format!("Send failed: {error:#}"), cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        for attachment in attachments {
+            self.send_attachment(account.clone(), thread.clone(), attachment, cx);
+        }
+    }
+
+    fn send_attachment(
+        &mut self,
+        account: String,
+        thread: String,
+        attachment: StagedAttachment,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let stop = self.outbound_stop.clone();
+        self.status(
+            format!(
+                "Uploading {} ({})",
+                attachment.name,
+                attachment.kind.label()
+            ),
+            cx,
+        );
         self.trace(serde_json::json!({
-            "event": "send.request",
+            "event": "media.send.request",
             "account": account,
             "thread": thread,
-            "text": text,
+            "name": attachment.name,
+            "kind": attachment.kind.as_str(),
+            "bytes": attachment.size,
         }));
-        let thread_for_bg = thread.clone();
-        let text_for_bg = text.clone();
         cx.spawn(async move |this, cx| {
+            let trace_account = account.clone();
+            let trace_thread = thread.clone();
+            let name = attachment.name.clone();
+            let kind = attachment.kind;
             let result = cx
-                .background_spawn(
-                    async move { hub.send_text(&account, &thread_for_bg, &text_for_bg) },
-                )
+                .background_spawn(async move {
+                    tasks::send_outbound_media(
+                        &hub,
+                        &account,
+                        &thread,
+                        tasks::OutboundAttachment {
+                            path: &attachment.path,
+                            filename: &attachment.name,
+                            kind: attachment.kind,
+                        },
+                        tasks::OutboundMediaOptions::new(
+                            Duration::from_millis(500),
+                            Duration::from_secs(300),
+                        ),
+                        || stop.load(Ordering::Relaxed),
+                    )
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(intent) => {
-                    this.trace(serde_json::json!({
-                        "event": "send.result",
-                        "thread": thread,
-                        "text": text,
-                        "intent": intent.id,
-                        "state": intent.state,
-                        "localMessageId": intent.local_message_id,
-                    }));
-                    this.status(format!("Send intent {} ({})", intent.id, intent.state), cx);
-                    this.refresh(cx);
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(sent) => {
+                        this.trace(serde_json::json!({
+                            "event": "media.send.result",
+                            "account": trace_account,
+                            "thread": trace_thread,
+                            "name": name,
+                            "kind": kind.as_str(),
+                            "sourceId": sent.source.id,
+                            "jobId": sent.job.id,
+                            "state": sent.job.state,
+                            "serverMessageId": sent.job.server_message_id,
+                        }));
+                        this.status(
+                            format!("Attachment sent: {} ({})", name, sent.job.state),
+                            cx,
+                        );
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        this.trace(serde_json::json!({
+                            "event": "media.send.error",
+                            "account": trace_account,
+                            "thread": trace_thread,
+                            "name": name,
+                            "kind": kind.as_str(),
+                            "problem": error.problem.kind.as_str(),
+                            "retryable": error.problem.retryable,
+                            "code": error.problem.code,
+                            "sourceId": error.source.as_ref().map(|source| source.id.clone()),
+                            "jobId": error.job.as_ref().map(|job| job.id.clone()),
+                            "jobState": error.job.as_ref().map(|job| job.state.clone()),
+                            "detail": error.detail,
+                        }));
+                        this.status(
+                            format!("Attachment send failed: {}", error.problem.kind.title()),
+                            cx,
+                        );
+                    }
                 }
-                Err(error) => {
-                    this.trace(serde_json::json!({
-                        "event": "send.error",
-                        "thread": thread,
-                        "text": text,
-                        "error": format!("{error:#}"),
-                    }));
-                    this.status(format!("Send failed: {error:#}"), cx);
-                }
+                cx.notify();
             });
         })
         .detach();
@@ -702,6 +902,7 @@ impl ChatView {
         self.video_anim_seq = self.video_anim_seq.wrapping_add(1);
         self.video_playback = None;
         self.auto_voice_played.clear();
+        self.attachments.clear();
     }
 
     fn load_visible_media(&mut self, cx: &mut Context<Self>) {
@@ -2265,16 +2466,57 @@ impl Render for ChatView {
                     .child(messages),
             )
             .child(
-                h_flex()
-                    .p_3()
-                    .gap_2()
+                div()
+                    .flex()
+                    .flex_col()
                     .border_t_1()
                     .border_color(colors.border)
-                    .child(Input::new(&self.input_state).flex_1())
+                    .when(!self.attachments.is_empty(), |this| {
+                        let attachments = self.attachments.clone();
+                        this.child(div().px_3().pt_2().flex().flex_wrap().gap_2().children(
+                            attachments.into_iter().map(|attachment| {
+                                let remove_id = attachment.id.clone();
+                                h_flex()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(colors.muted)
+                                    .child(Label::new(format!(
+                                        "{} · {} · {}",
+                                        attachment.name,
+                                        attachment.kind.label(),
+                                        format_bytes(attachment.size)
+                                    )))
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "{}-remove",
+                                            attachment.id
+                                        )))
+                                        .label("Remove")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.remove_attachment(&remove_id);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                            }),
+                        ))
+                    })
                     .child(
-                        Button::new("send")
-                            .label("Send")
-                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                        h_flex()
+                            .p_3()
+                            .gap_2()
+                            .child(
+                                Button::new("attach").label("Attach…").on_click(
+                                    cx.listener(|this, _, _, cx| this.pick_attachments(cx)),
+                                ),
+                            )
+                            .child(Input::new(&self.input_state).flex_1())
+                            .child(Button::new("send").label("Send").on_click(
+                                cx.listener(|this, _, window, cx| this.send(window, cx)),
+                            )),
                     ),
             )
     }

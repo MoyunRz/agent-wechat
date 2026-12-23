@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 dirs = "7.0.0"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 uuid = { version = "1.30.0", features = ["v4"] }

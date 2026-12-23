@@ -522,6 +522,118 @@ pub fn job_problem(job: &MediaJob) -> Option<MediaProblem> {
     )
 }
 
+/// Upload ceiling for images and voice notes (25 MiB minus crypto overhead).
+pub const MAX_IMAGE_VOICE_SOURCE_BYTES: u64 = 25 * 1024 * 1024 - 17;
+/// Upload ceiling for video and file attachments (512 MiB).
+pub const MAX_VIDEO_FILE_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Attachment kinds the desktop can upload and send. Stickers are inbound-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboundMediaKind {
+    Image,
+    Video,
+    Voice,
+    File,
+}
+
+impl OutboundMediaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Voice => "voice",
+            Self::File => "file",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::Video => "Video",
+            Self::Voice => "Voice",
+            Self::File => "File",
+        }
+    }
+
+    pub fn max_source_bytes(self) -> u64 {
+        match self {
+            Self::Image | Self::Voice => MAX_IMAGE_VOICE_SOURCE_BYTES,
+            Self::Video | Self::File => MAX_VIDEO_FILE_SOURCE_BYTES,
+        }
+    }
+}
+
+/// Chooses the attachment kind from the declared MIME type and file suffix,
+/// matching the desktop's upload limits and hub send kinds.
+pub fn outbound_kind_for_file(name: &str, content_type: Option<&str>) -> OutboundMediaKind {
+    let mime = content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let extension = std::path::Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if mime.starts_with("video/")
+        || matches!(extension.as_str(), "mp4" | "mov" | "3gp" | "3g2" | "mj2")
+    {
+        return OutboundMediaKind::Video;
+    }
+    if mime.starts_with("audio/")
+        || matches!(
+            extension.as_str(),
+            "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "webm" | "caf" | "amr"
+        )
+    {
+        return OutboundMediaKind::Voice;
+    }
+    if mime.starts_with("image/")
+        || matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp")
+    {
+        return OutboundMediaKind::Image;
+    }
+    OutboundMediaKind::File
+}
+
+/// MIME type sent with an upload, derived from the attachment suffix.
+pub fn content_type_for_filename(name: &str) -> &'static str {
+    let extension = std::path::Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "3gp" => "video/3gpp",
+        "3g2" => "video/3gpp2",
+        "mj2" => "video/mj2",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "webm" => "audio/webm",
+        "caf" => "audio/x-caf",
+        "amr" => "audio/amr",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 fn looks_like_image(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"\xff\xd8\xff")
@@ -882,5 +994,71 @@ mod tests {
     #[test]
     fn accepts_wav_header() {
         assert!(validate_wav(b"RIFF\x24\x00\x00\x00WAVEfmt ").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    #[test]
+    fn outbound_kind_uses_mime_and_suffix() {
+        assert_eq!(
+            outbound_kind_for_file("photo.png", Some("image/png")),
+            OutboundMediaKind::Image
+        );
+        assert_eq!(
+            outbound_kind_for_file("clip.mov", None),
+            OutboundMediaKind::Video
+        );
+        assert_eq!(
+            outbound_kind_for_file("note.wav", Some("audio/wav")),
+            OutboundMediaKind::Voice
+        );
+        assert_eq!(
+            outbound_kind_for_file("report.pdf", Some("application/pdf")),
+            OutboundMediaKind::File
+        );
+        assert_eq!(
+            outbound_kind_for_file("blob", Some("video/mp4")),
+            OutboundMediaKind::Video
+        );
+        assert_eq!(
+            outbound_kind_for_file("blob", Some("audio/ogg; codecs=opus")),
+            OutboundMediaKind::Voice
+        );
+        assert_eq!(
+            outbound_kind_for_file("blob", Some("image/jpeg")),
+            OutboundMediaKind::Image
+        );
+    }
+
+    #[test]
+    fn outbound_limits_and_content_types_match_contract() {
+        assert_eq!(
+            OutboundMediaKind::Image.max_source_bytes(),
+            25 * 1024 * 1024 - 17
+        );
+        assert_eq!(
+            OutboundMediaKind::Voice.max_source_bytes(),
+            25 * 1024 * 1024 - 17
+        );
+        assert_eq!(
+            OutboundMediaKind::Video.max_source_bytes(),
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            OutboundMediaKind::File.max_source_bytes(),
+            512 * 1024 * 1024
+        );
+        assert_eq!(OutboundMediaKind::Image.as_str(), "image");
+        assert_eq!(content_type_for_filename("photo.JPG"), "image/jpeg");
+        assert_eq!(content_type_for_filename("clip.mp4"), "video/mp4");
+        assert_eq!(content_type_for_filename("voice.WAV"), "audio/wav");
+        assert_eq!(content_type_for_filename("note.txt"), "text/plain");
+        assert_eq!(
+            content_type_for_filename("unknown.bin"),
+            "application/octet-stream"
+        );
     }
 }

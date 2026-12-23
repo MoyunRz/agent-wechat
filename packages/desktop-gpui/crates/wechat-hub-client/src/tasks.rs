@@ -1,16 +1,22 @@
 //! Blocking hub task helpers that frontends run on background workers.
 
 use crate::{
-    client::HubClient,
+    client::{HubApiError, HubClient},
     media::{
-        MediaProblem, MediaProblemKind, MediaViewKind, classify_media_problem, is_job_terminal,
-        job_problem, lookup_item_error, lookup_problem, select_media_asset, select_voice_asset,
-        validate_media_bytes,
+        MediaProblem, MediaProblemKind, MediaViewKind, OutboundMediaKind, classify_media_problem,
+        content_type_for_filename, is_job_terminal, job_problem, lookup_item_error, lookup_problem,
+        select_media_asset, select_voice_asset, validate_media_bytes,
     },
-    models::{LoginAttempt, LoginStage, MediaAsset, MediaLookupItem, Message, Thread, WechatEvent},
+    models::{
+        LoginAttempt, LoginStage, MediaAsset, MediaJob, MediaLookupItem, Message, OwnedMediaSource,
+        Thread, WechatEvent,
+    },
 };
 use anyhow::{Context, Result, bail};
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 /// Threads, selected thread and messages fetched together for a refresh.
 #[derive(Clone, Debug)]
@@ -106,13 +112,297 @@ impl std::fmt::Display for MediaFetchError {
 
 impl std::error::Error for MediaFetchError {}
 
+/// One outbound attachment selected for upload and send.
+#[derive(Clone, Copy, Debug)]
+pub struct OutboundAttachment<'a> {
+    pub path: &'a Path,
+    pub filename: &'a str,
+    pub kind: OutboundMediaKind,
+}
+
+/// Poll policy for an outbound attachment send job.
+#[derive(Clone, Copy, Debug)]
+pub struct OutboundMediaOptions {
+    pub poll_interval: Duration,
+    pub timeout: Duration,
+}
+
+impl OutboundMediaOptions {
+    pub const fn new(poll_interval: Duration, timeout: Duration) -> Self {
+        Self {
+            poll_interval,
+            timeout,
+        }
+    }
+}
+
+/// Result of an uploaded attachment whose send job reached `accepted`.
+#[derive(Clone, Debug)]
+pub struct OutboundMediaSend {
+    pub source: OwnedMediaSource,
+    pub job: MediaJob,
+}
+
+/// Structured outbound attachment failure or uncertain outcome. `job` is set
+/// once the hub created a send job; `needs_review` means the outcome is unknown
+/// and must not be resent automatically.
+#[derive(Clone, Debug)]
+pub struct OutboundMediaError {
+    pub problem: MediaProblem,
+    pub detail: String,
+    pub source: Option<Box<OwnedMediaSource>>,
+    pub job: Option<Box<MediaJob>>,
+}
+
+impl std::fmt::Display for OutboundMediaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "attachment {}: {}",
+            self.problem.kind.as_str(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for OutboundMediaError {}
+
+fn outbound_error(
+    problem: MediaProblem,
+    detail: impl Into<String>,
+    source: Option<OwnedMediaSource>,
+    job: Option<MediaJob>,
+) -> OutboundMediaError {
+    OutboundMediaError {
+        problem,
+        detail: detail.into(),
+        source: source.map(Box::new),
+        job: job.map(Box::new),
+    }
+}
+
+fn api_details(error: &anyhow::Error) -> (Option<u16>, Option<String>) {
+    for cause in error.chain() {
+        if let Some(api) = cause.downcast_ref::<HubApiError>() {
+            return (Some(api.status), api.code.clone());
+        }
+        if let Some(response) = cause.downcast_ref::<reqwest::Error>()
+            && let Some(status) = response.status()
+        {
+            return (Some(status.as_u16()), None);
+        }
+    }
+    (None, None)
+}
+
+fn upload_failure(error: anyhow::Error) -> OutboundMediaError {
+    let (status, code) = api_details(&error);
+    let retryable = status.is_none()
+        || matches!(status, Some(0 | 408 | 429))
+        || status.is_some_and(|code| code >= 500);
+    let problem = if matches!(status, Some(413))
+        || matches!(
+            code.as_deref(),
+            Some("upload_too_large" | "invalid_upload" | "file_required")
+        ) {
+        MediaProblem::unsupported(code.as_deref().unwrap_or("upload_too_large"))
+    } else if let Some(problem) = classify_media_problem(code.as_deref(), status, None, retryable) {
+        problem
+    } else if retryable {
+        MediaProblem::new(MediaProblemKind::Network, true, code)
+    } else {
+        MediaProblem::new(MediaProblemKind::Unavailable, false, code)
+    };
+    outbound_error(
+        problem,
+        format!("attachment upload failed: {error:#}"),
+        None,
+        None,
+    )
+}
+
+fn send_start_failure(error: anyhow::Error, source: OwnedMediaSource) -> OutboundMediaError {
+    let (status, code) = api_details(&error);
+    if status.is_some_and(|status| (400..500).contains(&status))
+        && !matches!(status, Some(408 | 429))
+    {
+        let problem =
+            classify_media_problem(code.as_deref(), status, None, false).unwrap_or_else(|| {
+                MediaProblem::new(MediaProblemKind::Unavailable, false, code.clone())
+            });
+        outbound_error(
+            problem,
+            format!("attachment send was rejected: {error:#}"),
+            Some(source),
+            None,
+        )
+    } else {
+        outbound_error(
+            MediaProblem::new(
+                MediaProblemKind::NeedsReview,
+                false,
+                Some("send_result_unknown".into()),
+            ),
+            format!("attachment send outcome is unknown: {error:#}"),
+            Some(source),
+            None,
+        )
+    }
+}
+
+/// Uploads one local attachment and waits for its hub send job. A definite
+/// rejection returns its structured problem; a lost or timed-out response after
+/// the send was started returns `needs_review` so callers never resend
+/// automatically.
+pub fn send_outbound_media(
+    hub: &HubClient,
+    account: &str,
+    thread_id: &str,
+    attachment: OutboundAttachment<'_>,
+    options: OutboundMediaOptions,
+    mut should_stop: impl FnMut() -> bool,
+) -> std::result::Result<OutboundMediaSend, OutboundMediaError> {
+    let metadata = std::fs::metadata(attachment.path).map_err(|error| {
+        outbound_error(
+            MediaProblem::new(
+                MediaProblemKind::Unavailable,
+                false,
+                Some("attachment_unreadable".into()),
+            ),
+            format!("cannot read attachment metadata: {error}"),
+            None,
+            None,
+        )
+    })?;
+    let size = metadata.len();
+    if size == 0 {
+        return Err(outbound_error(
+            MediaProblem::unsupported("attachment_empty"),
+            "attachment is empty",
+            None,
+            None,
+        ));
+    }
+    if size > attachment.kind.max_source_bytes() {
+        return Err(outbound_error(
+            MediaProblem::unsupported("attachment_too_large"),
+            format!(
+                "attachment is {size} bytes; limit is {} bytes",
+                attachment.kind.max_source_bytes()
+            ),
+            None,
+            None,
+        ));
+    }
+    let content_type = content_type_for_filename(attachment.filename);
+    let source = hub
+        .upload_media_file(account, attachment.path, attachment.filename, content_type)
+        .map_err(upload_failure)?;
+    if should_stop() {
+        return Err(outbound_error(
+            MediaProblem::new(MediaProblemKind::Network, true, Some("cancelled".into())),
+            "attachment upload cancelled before send",
+            Some(source),
+            None,
+        ));
+    }
+    let mut job = hub
+        .send_media(account, thread_id, attachment.kind.as_str(), &source.id)
+        .map_err(|error| send_start_failure(error, source.clone()))?;
+    let deadline = Instant::now() + options.timeout;
+    loop {
+        if job.state == "accepted" {
+            return Ok(OutboundMediaSend { source, job });
+        }
+        if job.state == "needs_review" {
+            return Err(outbound_error(
+                MediaProblem::new(
+                    MediaProblemKind::NeedsReview,
+                    false,
+                    Some("needs_review".into()),
+                ),
+                format!("send job {} needs review", job.id),
+                Some(source),
+                Some(job),
+            ));
+        }
+        if is_job_terminal(&job.state) {
+            let problem = job_problem(&job).unwrap_or_else(|| {
+                MediaProblem::new(
+                    MediaProblemKind::Unavailable,
+                    job.retryable,
+                    Some(job.state.clone()),
+                )
+            });
+            return Err(outbound_error(
+                problem,
+                format!("send job {} stopped in state {}", job.id, job.state),
+                Some(source),
+                Some(job),
+            ));
+        }
+        if should_stop() {
+            return Err(outbound_error(
+                MediaProblem::new(
+                    MediaProblemKind::NeedsReview,
+                    false,
+                    Some("send_result_unknown".into()),
+                ),
+                format!("send job {} result unknown after cancellation", job.id),
+                Some(source),
+                Some(job),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(outbound_error(
+                MediaProblem::new(
+                    MediaProblemKind::NeedsReview,
+                    false,
+                    Some("send_result_timeout".into()),
+                ),
+                format!("send job {} did not finish before timeout", job.id),
+                Some(source),
+                Some(job),
+            ));
+        }
+        sleep_until_stopped(options.poll_interval, &mut should_stop);
+        if should_stop() {
+            return Err(outbound_error(
+                MediaProblem::new(
+                    MediaProblemKind::NeedsReview,
+                    false,
+                    Some("send_result_unknown".into()),
+                ),
+                format!("send job {} result unknown after cancellation", job.id),
+                Some(source),
+                Some(job),
+            ));
+        }
+        match hub.get_job(account, &job.id) {
+            Ok(next) => job = next,
+            Err(error) => {
+                let (status, _) = api_details(&error);
+                if status.is_some_and(|status| matches!(status, 401 | 403 | 404 | 409)) {
+                    return Err(outbound_error(
+                        MediaProblem::new(
+                            MediaProblemKind::NeedsReview,
+                            false,
+                            Some("send_result_unknown".into()),
+                        ),
+                        format!("send job {} status unavailable: {error:#}", job.id),
+                        Some(source),
+                        Some(job),
+                    ));
+                }
+                // A transient poll failure keeps the existing job and retries
+                // until the deadline; the result stays uncertain otherwise.
+            }
+        }
+    }
+}
+
 fn http_status(error: &anyhow::Error) -> Option<u16> {
-    error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .and_then(reqwest::Error::status)
-            .map(|status| status.as_u16())
-    })
+    api_details(error).0
 }
 
 fn http_failure(error: anyhow::Error, assets: Vec<MediaAsset>, context: &str) -> MediaFetchError {
@@ -1222,5 +1512,304 @@ mod tests {
         assert_eq!(error.problem.kind, MediaProblemKind::Network);
         assert!(error.problem.retryable);
         assert_eq!(media_requests(&requests).len(), 1);
+    }
+    fn temp_attachment(contents: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "wechat-gpui-outbound-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, contents).expect("temp attachment");
+        path
+    }
+
+    fn outbound_options() -> OutboundMediaOptions {
+        OutboundMediaOptions::new(Duration::from_millis(1), Duration::from_secs(2))
+    }
+
+    #[test]
+    fn outbound_media_uploads_then_polls_until_accepted() {
+        let path = temp_attachment(b"hello");
+        let (base, requests) = serve_http(vec![
+            (
+                "201 Created",
+                json_body(
+                    r#"{"id":"upload_1","name":"note.txt","mediaType":"text/plain","byteLength":5,"sha256":"abc","createdAt":"2026-01-01T00:00:00Z"}"#,
+                ),
+            ),
+            (
+                "202 Accepted",
+                json_body(r#"{"id":"send_1","kind":"send","state":"queued"}"#),
+            ),
+            (
+                "200 OK",
+                json_body(r#"{"id":"send_1","kind":"send","state":"running"}"#),
+            ),
+            (
+                "200 OK",
+                json_body(
+                    r#"{"id":"send_1","kind":"send","state":"accepted","serverMessageId":"sm1"}"#,
+                ),
+            ),
+        ]);
+        let result = send_outbound_media(
+            &client(&base),
+            "a",
+            "t1",
+            OutboundAttachment {
+                path: &path,
+                filename: "note.txt",
+                kind: OutboundMediaKind::File,
+            },
+            outbound_options(),
+            || false,
+        )
+        .expect("outbound send");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(result.source.id, "upload_1");
+        assert_eq!(result.job.state, "accepted");
+        assert_eq!(result.job.server_message_id.as_deref(), Some("sm1"));
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured
+                .iter()
+                .map(|request| request.route.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "POST /v1/accounts/a/uploads",
+                "POST /v1/accounts/a/sends",
+                "GET /v1/accounts/a/jobs/send_1",
+                "GET /v1/accounts/a/jobs/send_1",
+            ]
+        );
+        let upload = String::from_utf8_lossy(&captured[0].body);
+        assert!(upload.contains("name=\"file\""));
+        assert!(upload.contains("filename=\"note.txt\""));
+        assert!(upload.contains("hello"));
+        let send: serde_json::Value = serde_json::from_slice(&captured[1].body).expect("send json");
+        assert_eq!(send["threadId"], "t1");
+        assert_eq!(send["kind"], "file");
+        assert_eq!(send["sourceId"], "upload_1");
+    }
+
+    #[test]
+    fn outbound_needs_review_is_not_retried() {
+        let path = temp_attachment(b"hello");
+        let (base, requests) = serve_http(vec![
+            (
+                "201 Created",
+                json_body(
+                    r#"{"id":"upload_1","name":"note.txt","mediaType":"text/plain","byteLength":5}"#,
+                ),
+            ),
+            (
+                "202 Accepted",
+                json_body(r#"{"id":"send_2","kind":"send","state":"needs_review"}"#),
+            ),
+        ]);
+        let error = send_outbound_media(
+            &client(&base),
+            "a",
+            "t1",
+            OutboundAttachment {
+                path: &path,
+                filename: "note.txt",
+                kind: OutboundMediaKind::File,
+            },
+            outbound_options(),
+            || false,
+        )
+        .expect_err("needs review");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(error.problem.kind, MediaProblemKind::NeedsReview);
+        assert!(!error.problem.retryable);
+        assert_eq!(
+            error.job.as_ref().map(|job| job.id.as_str()),
+            Some("send_2")
+        );
+        assert_eq!(
+            media_requests(&requests),
+            vec!["POST /v1/accounts/a/uploads", "POST /v1/accounts/a/sends"]
+        );
+    }
+
+    #[test]
+    fn outbound_terminal_failure_is_not_retried() {
+        let path = temp_attachment(b"hello");
+        let (base, requests) = serve_http(vec![
+            (
+                "201 Created",
+                json_body(
+                    r#"{"id":"upload_1","name":"note.txt","mediaType":"text/plain","byteLength":5}"#,
+                ),
+            ),
+            (
+                "202 Accepted",
+                json_body(r#"{"id":"send_3","kind":"send","state":"queued"}"#),
+            ),
+            (
+                "200 OK",
+                json_body(
+                    r#"{"id":"send_3","kind":"send","state":"failed","reason":"upload_rejected","retryable":false}"#,
+                ),
+            ),
+        ]);
+        let error = send_outbound_media(
+            &client(&base),
+            "a",
+            "t1",
+            OutboundAttachment {
+                path: &path,
+                filename: "note.txt",
+                kind: OutboundMediaKind::File,
+            },
+            outbound_options(),
+            || false,
+        )
+        .expect_err("failed job");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(error.problem.kind, MediaProblemKind::Unavailable);
+        assert!(!error.problem.retryable);
+        assert_eq!(
+            error.job.as_ref().map(|job| job.state.as_str()),
+            Some("failed")
+        );
+        assert_eq!(media_requests(&requests).len(), 3);
+    }
+
+    #[test]
+    fn outbound_upload_rejection_is_not_sent() {
+        let path = temp_attachment(b"hello");
+        let (base, requests) = serve_http(vec![(
+            "400 Bad Request",
+            json_body(r#"{"error":{"code":"upload_too_large"}}"#),
+        )]);
+        let error = send_outbound_media(
+            &client(&base),
+            "a",
+            "t1",
+            OutboundAttachment {
+                path: &path,
+                filename: "note.txt",
+                kind: OutboundMediaKind::File,
+            },
+            outbound_options(),
+            || false,
+        )
+        .expect_err("upload rejected");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(error.problem.kind, MediaProblemKind::Unsupported);
+        assert!(!error.problem.retryable);
+        assert_eq!(error.problem.code.as_deref(), Some("upload_too_large"));
+        assert_eq!(
+            media_requests(&requests),
+            vec!["POST /v1/accounts/a/uploads"]
+        );
+    }
+
+    #[test]
+    fn outbound_timeout_after_send_is_needs_review() {
+        let path = temp_attachment(b"hello");
+        let (base, requests) = serve_http(vec![
+            (
+                "201 Created",
+                json_body(
+                    r#"{"id":"upload_1","name":"note.txt","mediaType":"text/plain","byteLength":5}"#,
+                ),
+            ),
+            (
+                "202 Accepted",
+                json_body(r#"{"id":"send_4","kind":"send","state":"queued"}"#),
+            ),
+            (
+                "200 OK",
+                json_body(r#"{"id":"send_4","kind":"send","state":"running"}"#),
+            ),
+        ]);
+        let error = send_outbound_media(
+            &client(&base),
+            "a",
+            "t1",
+            OutboundAttachment {
+                path: &path,
+                filename: "note.txt",
+                kind: OutboundMediaKind::File,
+            },
+            OutboundMediaOptions::new(Duration::from_millis(1), Duration::ZERO),
+            || false,
+        )
+        .expect_err("timeout");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(error.problem.kind, MediaProblemKind::NeedsReview);
+        assert!(!error.problem.retryable);
+        assert_eq!(error.problem.code.as_deref(), Some("send_result_timeout"));
+        assert_eq!(
+            media_requests(&requests),
+            vec!["POST /v1/accounts/a/uploads", "POST /v1/accounts/a/sends"]
+        );
+    }
+
+    #[test]
+    fn outbound_transient_poll_error_keeps_polling() {
+        let path = temp_attachment(b"hello");
+        let (base, requests) = serve_http(vec![
+            (
+                "201 Created",
+                json_body(
+                    r#"{"id":"upload_1","name":"note.txt","mediaType":"text/plain","byteLength":5}"#,
+                ),
+            ),
+            (
+                "202 Accepted",
+                json_body(r#"{"id":"send_5","kind":"send","state":"queued"}"#),
+            ),
+            (
+                "500 Internal Server Error",
+                json_body(r#"{"error":{"code":"unavailable"}}"#),
+            ),
+            (
+                "200 OK",
+                json_body(r#"{"id":"send_5","kind":"send","state":"accepted"}"#),
+            ),
+        ]);
+        let result = send_outbound_media(
+            &client(&base),
+            "a",
+            "t1",
+            OutboundAttachment {
+                path: &path,
+                filename: "note.txt",
+                kind: OutboundMediaKind::File,
+            },
+            outbound_options(),
+            || false,
+        )
+        .expect("accepted after poll error");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(result.job.state, "accepted");
+        assert_eq!(media_requests(&requests).len(), 4);
+    }
+
+    #[test]
+    fn outbound_empty_file_is_rejected_before_network() {
+        let path = temp_attachment(b"");
+        let error = send_outbound_media(
+            &client("http://127.0.0.1:1/"),
+            "a",
+            "t1",
+            OutboundAttachment {
+                path: &path,
+                filename: "empty.txt",
+                kind: OutboundMediaKind::File,
+            },
+            outbound_options(),
+            || false,
+        )
+        .expect_err("empty");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(error.problem.code.as_deref(), Some("attachment_empty"));
     }
 }

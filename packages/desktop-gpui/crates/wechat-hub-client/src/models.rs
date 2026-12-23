@@ -203,6 +203,24 @@ pub struct MediaJob {
     pub result: serde_json::Value,
 }
 
+/// A file uploaded to the hub and ready to be sent as an attachment.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnedMediaSource {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub byte_length: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
 /// Lifecycle of a login operation as exposed by the hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginStage {

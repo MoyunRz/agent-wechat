@@ -97,7 +97,16 @@ The client selects only `available` assets served from hub `/v1/...` content
 paths, validates image/video/WAV bytes, never treats HTTP 403/404 as expiry and
 shows structured failure states with Retry only when the failure is retryable.
 `needs_review` and terminal transfer failures are not resent automatically.
-Outbound attachments are not implemented in this slice.
+
+Outbound attachments use **Attach…** to select files through the native path
+dialog. Selected files are staged with their name, detected kind (image, video,
+voice or file) and size; empty files and files over the per-kind ceiling
+(25 MiB minus 17 bytes for image/voice, 512 MiB for video/file) are skipped
+before any network request. **Send** uploads each staged file as multipart
+form data and creates one idempotent hub send job per file, then polls the job
+until `accepted`. A transport or poll timeout after the send request, or a
+`needs_review` job, is reported as needing review without automatically
+uploading or sending again.
 
 Outgoing sends are disabled unless `GPUI_POC_SEND=1` is set, so the PoC cannot
 send to a live account by accident.
@@ -115,8 +124,8 @@ and GPUI `RenderImage` (bounded to 320x180 at 5 fps, 60 frames).
 `GPUI_POC_TRACE=1` prints JSON lines prefixed with `[gpui-trace]` to stderr for
 hub events, snapshots, sends and media requests/results (`media.request`,
 `media.ready`, `media.lookup`, `media.error`, `media.file.*`, `voice.*`,
-`video.*`). The trace includes message bodies and must only be enabled against
-synthetic data, never a live account.
+`video.*`, `media.attach.staged`, `media.send.*`). The trace includes message
+bodies and must only be enabled against synthetic data, never a live account.
 
 ## Parallel parity check (Linux)
 
