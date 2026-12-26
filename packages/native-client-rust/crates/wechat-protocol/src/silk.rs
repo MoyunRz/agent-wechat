@@ -38,6 +38,22 @@ pub const MAX_STREAM_BYTES: usize = 512 * 1024;
 pub const MAX_NOTE_BYTES: usize = 10
     + (MAX_NOTE_MS / FRAME_MS) as usize * (2 + (BIT_RATE / 8 * FRAME_MS / 1000) as usize * 3 / 2);
 const _: () = assert!(MAX_NOTE_BYTES <= MAX_STREAM_BYTES);
+
+fn header_offset(input: &[u8]) -> Option<usize> {
+    if input.len() >= 10 && input[1..10] == *b"#!SILK_V3" {
+        Some(10)
+    } else if input.len() >= 9 && input[0..9] == *b"#!SILK_V3" {
+        Some(9)
+    } else {
+        None
+    }
+}
+
+/// True when `input` begins with a WeChat SILK v3 header, with or without
+/// WeChat's leading one-byte prefix.
+pub fn is_silk(input: &[u8]) -> bool {
+    header_offset(input).is_some()
+}
 pub fn encode(pcm: &[i16]) -> Result<Vec<u8>> {
     ensure!(
         !pcm.is_empty() && pcm.len() <= MAX_SAMPLES,

@@ -193,7 +193,7 @@ export const initialState: AppState = {
   },
   ui: {
     themeId: 'blue',
-    bubbleFontSize: 13.5,
+    bubbleFontSize: 18,
     themeMode: 'dark',
     bubbleInColor: '',
     bubbleOutColor: '',

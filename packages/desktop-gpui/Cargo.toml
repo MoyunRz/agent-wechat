@@ -13,6 +13,9 @@ publish = false
 default = ["chat-slice"]
 chat-slice = ["dep:image", "dep:rodio", "dep:tempfile"]
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [dependencies]
 anyhow = "1.0.105"
 dirs = "7.0.0"
@@ -23,6 +26,7 @@ rodio = { version = "0.23.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol = "2.0.2"
+sys-locale = "0.3"
 tempfile = { version = "3.27.0", optional = true }
 wechat-hub-client = { path = "crates/wechat-hub-client" }
 
@@ -32,3 +36,8 @@ tray-icon = "0.28.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 # KSNI avoids linking GTK/libappindicator and supports tray click events.
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+
+# Keep panic file/line info without full debug symbols so local checks and
+# tests link faster and target/ stays smaller.
+[profile.dev]
+debug = "line-tables-only"

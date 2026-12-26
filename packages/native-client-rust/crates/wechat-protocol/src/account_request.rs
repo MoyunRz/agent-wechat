@@ -83,6 +83,11 @@ impl AccountRequest<'_> {
     operation!(init_contacts(contact_sequence: u32, room_sequence: u32) -> crate::InitContactPage => init_contacts_snapshot);
     operation!(download_avatars(ids: &[String]) -> Vec<crate::AvatarBytes> => download_avatars_snapshot);
     operation!(download_voice_chunk(server_id: u64, length: u32, offset: u32) -> crate::VoiceChunk => download_voice_chunk_snapshot);
+    operation!(check_voice_trans(input: &crate::voice_trans::VoiceTransInput) -> crate::voice_trans::CheckVoiceReply => check_voice_trans_snapshot);
+    operation!(upload_voice_for_trans(input: &crate::voice_trans::VoiceTransInput, start: u32, len: u32) -> crate::voice_trans::UploadVoiceTransReply => upload_voice_for_trans_snapshot);
+    operation!(get_voice_trans_result(voice_id: &str) -> crate::voice_trans::VoiceTransResult => get_voice_trans_result_snapshot);
+    operation!(translate_texts(items: &[crate::msg_translate::TranslateTextInput], target_lang: &str) -> crate::msg_translate::TranslateReply => translate_texts_snapshot);
+    operation!(detect_text_language(text: &str) -> crate::msg_translate::TextLangDetectReply => detect_text_language_snapshot);
     operation!(
         /// Fetch one chunk of an oversized application-message attachment through CGI 221.
         download_app_attach_chunk(request: &crate::AppAttachRequest) -> crate::AppAttachChunk => download_app_attach_chunk_snapshot);

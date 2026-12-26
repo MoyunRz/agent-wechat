@@ -722,7 +722,7 @@ export default function MessageBubble({
           accountId={account.id}
           name={senderName || '?'}
           username={senderUsername}
-          size={34}
+          size={52}
         />
       )}
 
@@ -1169,7 +1169,7 @@ export default function MessageBubble({
           accountId={account.id}
           name={ownAvatarName}
           username={account.ownUsername}
-          size={34}
+          size={52}
         />
       )}
     </div>

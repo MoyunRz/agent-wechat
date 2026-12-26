@@ -169,7 +169,6 @@ pub struct FriendAuto {
     store: SupportStore,
     hub: Arc<dyn SupportHub>,
     state: Arc<Mutex<FriendAutoState>>,
-    send_gate: super::SendGate,
 }
 
 struct FriendAutoState {
@@ -204,20 +203,10 @@ impl Default for FriendAutoState {
 
 impl FriendAuto {
     pub fn new(account: impl Into<String>, store: SupportStore, hub: Arc<dyn SupportHub>) -> Self {
-        Self::new_with_send_gate(account, store, hub, super::SendGate::from_env())
-    }
-
-    pub fn new_with_send_gate(
-        account: impl Into<String>,
-        store: SupportStore,
-        hub: Arc<dyn SupportHub>,
-        send_gate: super::SendGate,
-    ) -> Self {
         let account = account.into();
         let armed = friend_auto_enabled(&load_support_rules(&store, &account));
         Self {
             account,
-            send_gate,
             store,
             hub,
             state: Arc::new(Mutex::new(FriendAutoState {
@@ -492,18 +481,6 @@ impl FriendAuto {
             mentions: None,
             idempotency_key: Some(dedupe_key.clone()),
         };
-        if !self.send_gate.enabled() {
-            record_friend_action(
-                &self.store,
-                &self.account,
-                &target,
-                "friend_welcome_skipped",
-                "skipped",
-                "send_disabled",
-                &dedupe_key,
-            );
-            return;
-        }
         match self.hub.send_text(&thread.id, &template.text, options) {
             Ok(intent) => {
                 let accepted = intent.state == "accepted";
@@ -945,12 +922,7 @@ mod tests {
             peer_id: Some("new-user".into()),
             ..Default::default()
         });
-        let auto = FriendAuto::new_with_send_gate(
-            "acct",
-            store.clone(),
-            hub.clone(),
-            crate::support::SendGate::new(true),
-        );
+        let auto = FriendAuto::new("acct", store.clone(), hub.clone());
         auto.poll();
         assert!(hub.accepts.lock().unwrap().is_empty());
         hub.requests.lock().unwrap().push(request("r1", "new-user"));

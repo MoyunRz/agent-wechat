@@ -766,6 +766,11 @@ impl Core {
             if let Some(notice) = notice {
                 value["recall"]["replacementText"] = json!(notice);
             }
+            if let Some(object) = value.as_object_mut() {
+                for key in crate::message_results::RESULT_FIELDS {
+                    object.remove(key);
+                }
+            }
         } else if quoted_recalled {
             if let Some(quote) = value["quote"].as_object_mut() {
                 quote.retain(|key, _| matches!(key.as_str(), "serverId" | "type"));

@@ -803,6 +803,46 @@ poiId: string | null,
  * as sent.
  */
 coordinateSystem: LocationCoordinateSystem, };
+export type TranscriptStatus = "done" | "failed";
+export type MessageTranscript = { 
+/**
+ * Who made the transcript.
+ */
+provider: "wechat" | (string & {}), 
+/**
+ * `done` when `text` is what the note says; `failed` when there is no text.
+ */
+status: TranscriptStatus, 
+/**
+ * The recognised text. Empty when `status` is `failed`.
+ */
+text: string, };
+export type MessageTranslationRequest = { 
+/**
+ * Language to translate to: `zh_CN`, `zh_TW`, `zh_HK`, `en`, `id`, `ms`, `es`, `ko`, `it`,
+ * `ja`, `pt`, `ru`, `th`, `vi`, `ar`, `tr`, `de` or `fr`. Any other is refused.
+ */
+to: string, };
+export type MessageTranslation = { 
+/**
+ * Who made the translation: `wechat` for WeChat's own. Accept values you don't know, because
+ * others may be added.
+ */
+provider: "wechat" | (string & {}), 
+/**
+ * The translated text.
+ */
+text: string, 
+/**
+ * Language of `text`, as WeChat names it, such as `en` or `zh_CN`. Empty when the saved
+ * message doesn't say.
+ */
+to: string, };
+export type MessageTranslationRemoval = { 
+/**
+ * ID of the message.
+ */
+messageId: string, };
 export type NativeRecallInfo = { 
 /**
  * When the daemon first saw the recall, as an RFC 3339 time.
@@ -850,6 +890,11 @@ type: number,
  */
 appMessageType?: number, 
 /**
+ * Length of a voice message in milliseconds. Omitted for other messages and when the saved
+ * voice metadata has no length.
+ */
+voiceDurationMs?: number, 
+/**
  * The message this one replies to, when it is a quote reply. Null otherwise.
  */
 quote?: NativeQuoteReference, 
@@ -862,6 +907,16 @@ link?: LinkCard,
  * Pin details when the message is a static location. Omitted for other messages.
  */
 location?: LocationCard, 
+/**
+ * The text of a voice note once it was turned into text in WeChat or with
+ * `POST /v1/accounts/{account}/messages/{id}/transcript`. Omitted for other messages.
+ */
+transcript?: MessageTranscript, 
+/**
+ * The message in another language once it was translated in WeChat or with
+ * `POST /v1/accounts/{account}/messages/{id}/translation`. Omitted when there is none.
+ */
+translation?: MessageTranslation, 
 /**
  * Recall details. Present only when the message was recalled, in which case `body` is
  * `[Message recalled]`.
@@ -2205,3 +2260,280 @@ sha256: string,
  * When the upload was stored, as an RFC 3339 time.
  */
 createdAt: string, };
+export type MomentKind = "text" | "images" | "video" | "link" | "article" | "channels" | "music" | "ting_listen" | "ting_category" | "channels_live" | "mini_program" | "lite_app" | "note" | "other";
+export type MomentMediaKind = "image" | "video";
+export type MomentMediaItem = { 
+/**
+ * Position in the post, used in the content route.
+ */
+index: number, 
+/**
+ * Photo or video.
+ */
+kind: MomentMediaKind, 
+/**
+ * Width in pixels, when advertised.
+ */
+width: number | null, 
+/**
+ * Height in pixels, when advertised.
+ */
+height: number | null, 
+/**
+ * Video length in seconds, when advertised.
+ */
+durationSeconds: number | null, 
+/**
+ * Whether the full photo or video is offered.
+ */
+full: boolean, };
+export type MomentShareKind = "link" | "article" | "channels" | "music" | "ting_listen" | "ting_category" | "channels_live" | "mini_program" | "lite_app" | "note";
+export type MomentShare = { 
+/**
+ * What is shared.
+ */
+kind: MomentShareKind, 
+/**
+ * Title, or a Channels post's text.
+ */
+title: string, 
+/**
+ * The account or Channels author it comes from, when given.
+ */
+source: string | null, 
+/**
+ * The page address, http or https. Null for Channels posts.
+ */
+url: string | null, 
+/**
+ * A second line, such as the share card's description.
+ */
+subtitle?: string, 
+/**
+ * A song's album.
+ */
+album?: string, 
+/**
+ * A song's audio address, http or https.
+ */
+audioUrl?: string, 
+/**
+ * A song's low-bandwidth audio address, http or https.
+ */
+lowAudioUrl?: string, 
+/**
+ * A cover image address given by the card itself, http or https.
+ */
+coverUrl?: string, 
+/**
+ * The app: a song's app ID, a Mini Program's user name or a LiteApp's ID.
+ */
+appId?: string, 
+/**
+ * The shared item's ID, when one is stored.
+ */
+itemId?: string, };
+export type MomentLocation = { 
+/**
+ * Place name.
+ */
+name: string | null, 
+/**
+ * Place address.
+ */
+address: string | null, 
+/**
+ * City.
+ */
+city: string | null, 
+/**
+ * Latitude in degrees, as stored with the post. WeChat's own pins
+ * commonly use GCJ-02 in mainland China.
+ */
+latitude: number | null, 
+/**
+ * Longitude in degrees, as stored with the post.
+ */
+longitude: number | null, 
+/**
+ * Latitude as the post stores it.
+ */
+wechatLatitude: number | null, 
+/**
+ * Longitude as the post stores it.
+ */
+wechatLongitude: number | null, };
+export type MomentLike = { 
+/**
+ * Who liked the post.
+ */
+user: string, 
+/**
+ * Their display name, when given.
+ */
+name: string | null, 
+/**
+ * When, in Unix seconds.
+ */
+at: bigint, };
+export type MomentReplyTo = { 
+/**
+ * Its comment ID, written in decimal.
+ */
+id: string, 
+/**
+ * Its author.
+ */
+user: string, };
+export type MomentSticker = { 
+/**
+ * Sticker MD5.
+ */
+md5: string, 
+/**
+ * Width, when given.
+ */
+width: number | null, 
+/**
+ * Height, when given.
+ */
+height: number | null, };
+export type MomentComment = { 
+/**
+ * Comment ID, written in decimal.
+ */
+id: string, 
+/**
+ * Who commented.
+ */
+user: string, 
+/**
+ * Their display name, when given.
+ */
+name: string | null, 
+/**
+ * Comment text.
+ */
+text: string, 
+/**
+ * The comment this one replies to.
+ */
+replyTo: MomentReplyTo | null, 
+/**
+ * When, in Unix seconds.
+ */
+at: bigint, 
+/**
+ * Number of photos in the comment.
+ */
+imageCount: number, 
+/**
+ * Stickers in the comment.
+ */
+stickers: Array<MomentSticker>, };
+export type Moment = { 
+/**
+ * Post ID, an unsigned 64-bit number written in decimal.
+ */
+id: string, 
+/**
+ * Author's WeChat ID.
+ */
+author: string, 
+/**
+ * Author's display name as stored with the post, when known.
+ */
+authorName: string | null, 
+/**
+ * Creation time in Unix seconds.
+ */
+createdAt: bigint, 
+/**
+ * Post text; empty when the post has none.
+ */
+text: string, 
+/**
+ * What the post holds.
+ */
+kind: MomentKind, 
+/**
+ * Photos or the video, in post order. Their content is at
+ * `/moments/{id}/media/{index}/content`.
+ */
+media: Array<MomentMediaItem>, 
+/**
+ * What the post shares, for a post that shares something: a link, an
+ * article or a Channels post.
+ */
+share: MomentShare | null, 
+/**
+ * Where the post was made, when it names a place or city.
+ */
+location: MomentLocation | null, 
+/**
+ * Likes, oldest first.
+ */
+likes: Array<MomentLike>, 
+/**
+ * Comments, oldest first; deleted comments are left out.
+ */
+comments: Array<MomentComment>, 
+/**
+ * Whether this account likes the post, read from the like list.
+ */
+likedByMe: boolean, 
+/**
+ * Whether the post is pinned to the top of its author's album. This
+ * read-only view always reports false.
+ */
+pinned: boolean, 
+/**
+ * Whether the post is known to be deleted. This read-only view always
+ * reports false.
+ */
+deleted: boolean, };
+export type MomentPage = { 
+/**
+ * Posts, newest first.
+ */
+items: Array<Moment>, 
+/**
+ * The `before` value for the next page, or null at the end.
+ */
+next: string | null, 
+/**
+ * The server's footer text for an album that ends on this page; null for
+ * this local read.
+ */
+notice: string | null, 
+/**
+ * Set on search responses; omitted by this local listing.
+ */
+scanComplete?: boolean, 
+/**
+ * Set on search responses; omitted by this local listing.
+ */
+savedCount?: number, 
+/**
+ * Set on search responses; omitted by this local listing.
+ */
+partial?: boolean, };
+export type MomentMediaVariant = "thumb" | "full";
+export type MomentsQuery = { 
+/**
+ * Only read posts by this WeChat ID. Omit to read the friend feed.
+ */
+author: string | null, 
+/**
+ * Continue below this post ID, taken from the previous page's `next`.
+ */
+before: string | null, 
+/**
+ * Number of posts to return, from 1 to 100; defaults to 20.
+ */
+limit: number | null, };
+export type MomentMediaQuery = { 
+/**
+ * Thumbnail or full copy; defaults to `full`.
+ */
+variant: MomentMediaVariant, };

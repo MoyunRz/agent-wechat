@@ -120,6 +120,47 @@ Report any remaining unrun check explicitly. Do not hand-format new Rust or use
 repeated PR failures to discover formatter output. Keep the toolchain file and
 CI workflow pins aligned when changing Rust versions.
 
+### Fast iteration during edits
+
+There are two independent Rust workspaces with separate toolchains and target
+directories: `packages/native-client-rust/` (Rust 1.93.1) and
+`packages/desktop-gpui/` (Rust 1.100.1, pinned by its local
+`rust-toolchain.toml`). Keep each workspace on its own toolchain and manifest;
+do not share one `CARGO_TARGET_DIR` between them.
+
+While editing, check only the crate being changed. Use the workspace's pinned
+toolchain and default features (do not add `--no-default-features` or
+`--all-features` during iteration):
+
+```bash
+# native-client-rust (1.93.1)
+cargo +1.93.1 check -p <crate> --tests --message-format=short --locked --manifest-path packages/native-client-rust/Cargo.toml
+cargo +1.93.1 test -p <crate> <test_name> --locked --manifest-path packages/native-client-rust/Cargo.toml
+
+# desktop-gpui (1.100.1; use `cargo` from inside the workspace or +1.100.1)
+cargo +1.100.1 check -p <crate> --tests --message-format=short --locked --manifest-path packages/desktop-gpui/Cargo.toml
+cargo +1.100.1 test -p <crate> <test_name> --locked --manifest-path packages/desktop-gpui/Cargo.toml
+```
+
+- `--message-format=short` keeps compiler errors as one line per diagnostic so
+  they do not flood the agent context. `cargo check` skips codegen and linking
+  and is much faster than `cargo build`.
+- Run a single test (or test module) during iteration. If `cargo-nextest` is
+  installed, `cargo +<toolchain> nextest run -p <crate> <test_name> --locked
+  --manifest-path <manifest>` is faster; fall back to `cargo test -p <crate>
+  <test_name>` otherwise.
+- Do not run `cargo build --release`, full-workspace `cargo test`, or release
+  packaging during iteration; run them once at the end. Run the full lint and
+  test commands above before committing or pushing, after the final Rust edit.
+- `sccache` is optional: if it is installed, set `RUSTC_WRAPPER=sccache` in the
+  environment or user-level Cargo config. Keep it out of the committed repo
+  config so CI and contributors without `sccache` are unaffected.
+- If a check seems slow, inspect the worst crates with
+  `cargo +<toolchain> check -p <crate> --timings` and disable unused default
+  features only when the dependency actually supports it without changing the
+  shipped feature set.
+  Use `--timings` output with your agent's judgement; do not commit the report.
+
 ```bash
 pnpm install
 pnpm build
@@ -139,9 +180,13 @@ For user-facing changes, add a `.changeset/*.md` file with the affected package 
 
 ## Build cache hygiene
 
-All Rust build artifacts live in `packages/native-client-rust/target/`. Reuse them across sessions; artifacts accumulate when builds scatter across directories, profiles or toolchains.
+All Rust build artifacts live in each workspace's own `target/` directory:
+`packages/native-client-rust/target/` for the native workspace and
+`packages/desktop-gpui/target/` for the GPUI workspace. Reuse them across
+sessions; artifacts accumulate when builds scatter across directories, profiles
+or toolchains.
 
-- Always run cargo against the workspace manifest (`--manifest-path packages/native-client-rust/Cargo.toml`, or from that directory) so every session shares one `target/`. Never set `CARGO_TARGET_DIR` to another location or build from a copy of the workspace.
+- Always run cargo against the workspace manifest (`--manifest-path packages/native-client-rust/Cargo.toml`, or from that directory) so every session shares one `target/`. Never set `CARGO_TARGET_DIR` to another location or build from a copy of the workspace. The same rule applies to `packages/desktop-gpui/Cargo.toml`, which has its own toolchain and target directory.
 - Never run `cargo clean` or delete `target/` without an explicit user request. Cargo fingerprints inputs and reuses unchanged artifacts; wiping only costs a full rebuild and multiplies disk use.
 - Stick to the profiles already in use: default debug for checks and tests, `cargo build --release -p wx-native` for the deployable binary. Extra profiles and `--target <triple>` directories duplicate artifacts.
 - Use the pinned toolchain (`rust-toolchain.toml`) for every command; a different rustc version invalidates the cache and re-accumulates artifacts.

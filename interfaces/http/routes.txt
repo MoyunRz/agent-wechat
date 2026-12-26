@@ -51,6 +51,14 @@ request MediaTransferRequest | object, rejects unknown fields | Request to downl
 request MediaTransferRequest.assetId | string, nullable | ID of the specific attachment to download. When null, the daemon picks the attachment that matches `quality`.
 request MediaTransferRequest.messageId | string, required | ID of the message to download from. It must match the message ID in the URL.
 request MediaTransferRequest.quality | string, values best|thumbnail|standard|original|normal|encoded, default best | Which copy to download. The default is `best`.
+request MessageTranslationRequest | object, rejects unknown fields | The language to translate a message to.
+request MessageTranslationRequest.to | string, required | Language to translate to: `zh_CN`, `zh_TW`, `zh_HK`, `en`, `id`, `ms`, `es`, `ko`, `it`, `ja`, `pt`, `ru`, `th`, `vi`, `ar`, `tr`, `de` or `fr`. Any other is refused.
+request MomentMediaQuery | object, rejects unknown fields | Options for reading a cached Moments photo or video.
+request MomentMediaQuery.variant | string, values thumb|full | Thumbnail or full copy; defaults to `full`.
+request MomentsQuery | object, rejects unknown fields | Filters and paging for the stored Moments feed or one author's album.
+request MomentsQuery.author | string, nullable, default null | Only read posts by this WeChat ID. Omit to read the friend feed.
+request MomentsQuery.before | string, nullable, default null | Continue below this post ID, taken from the previous page's `next`.
+request MomentsQuery.limit | integer, nullable, min 0, format uint, default null | Number of posts to return, from 1 to 100; defaults to 20.
 request NativeAccountRemovalRequest | object, rejects unknown fields | Request to remove a signed-out account.
 request NativeAccountRemovalRequest.confirmAccountId | string, required | Must repeat the account ID from the URL, to confirm the removal.
 request NativeAiConfigRequest | object, rejects unknown fields | Request to store the daemon-wide AI assistant configuration. `apiKey` of null or an empty string keeps the previously stored key.
@@ -285,6 +293,141 @@ response MediaJob.state | string, required | Where the job stands: `queued`, `ru
 response MediaJob.threadId | string, required, nullable | ID of the chat a send goes to. Null for downloads.
 response MediaJob.totalBytes | integer, required, nullable, min 0, format uint64 | Total bytes to transfer, when known. Null otherwise.
 response MediaJob.updatedAt | string, required | When the job last changed, as an RFC 3339 time.
+response MessageTranscript | object | The text of a voice note, saved with its message.
+response MessageTranscript.provider | string, required | Who made the transcript.
+response MessageTranscript.status | string, required, values done|failed | `done` when `text` is what the note says; `failed` when there is no text.
+response MessageTranscript.text | string, required | The recognised text. Empty when `status` is `failed`.
+response MessageTranslation | object | A message's text in another language, saved with the message.
+response MessageTranslation.provider | string, required | Who made the translation: `wechat` for WeChat's own. Accept values you don't know, because others may be added.
+response MessageTranslation.text | string, required | The translated text.
+response MessageTranslation.to | string, required | Language of `text`, as WeChat names it, such as `en` or `zh_CN`. Empty when the saved message doesn't say.
+response MessageTranslationRemoval | object | A message whose translation was removed.
+response MessageTranslationRemoval.messageId | string, required | ID of the message.
+response Moment | object | A Moments post.
+response Moment.author | string, required | Author's WeChat ID.
+response Moment.authorName | string, required, nullable | Author's display name as stored with the post, when known.
+response Moment.comments | array of object, required | Comments, oldest first; deleted comments are left out.
+response Moment.comments[] | object | A comment.
+response Moment.comments[].at | integer, required, format int64 | When, in Unix seconds.
+response Moment.comments[].id | string, required | Comment ID, written in decimal.
+response Moment.comments[].imageCount | integer, required, min 0, format uint32 | Number of photos in the comment.
+response Moment.comments[].name | string, required, nullable | Their display name, when given.
+response Moment.comments[].replyTo | object, required, nullable | The comment this one replies to.
+response Moment.comments[].replyTo.id | string, required | Its comment ID, written in decimal.
+response Moment.comments[].replyTo.user | string, required | Its author.
+response Moment.comments[].stickers | array of object, required | Stickers in the comment.
+response Moment.comments[].stickers[] | object | A sticker in a comment.
+response Moment.comments[].stickers[].height | integer, required, nullable, min 0, format uint32 | Height, when given.
+response Moment.comments[].stickers[].md5 | string, required | Sticker MD5.
+response Moment.comments[].stickers[].width | integer, required, nullable, min 0, format uint32 | Width, when given.
+response Moment.comments[].text | string, required | Comment text.
+response Moment.comments[].user | string, required | Who commented.
+response Moment.createdAt | integer, required, format int64 | Creation time in Unix seconds.
+response Moment.deleted | boolean, required | Whether the post is known to be deleted. This read-only view always reports false.
+response Moment.id | string, required | Post ID, an unsigned 64-bit number written in decimal.
+response Moment.kind | string, required, values text|images|video|link|article|channels|music|ting_listen|ting_category|channels_live|mini_program|lite_app|note|other | What the post holds.
+response Moment.likedByMe | boolean, required | Whether this account likes the post, read from the like list.
+response Moment.likes | array of object, required | Likes, oldest first.
+response Moment.likes[] | object | A like.
+response Moment.likes[].at | integer, required, format int64 | When, in Unix seconds.
+response Moment.likes[].name | string, required, nullable | Their display name, when given.
+response Moment.likes[].user | string, required | Who liked the post.
+response Moment.location | object, required, nullable | Where the post was made, when it names a place or city.
+response Moment.location.address | string, required, nullable | Place address.
+response Moment.location.city | string, required, nullable | City.
+response Moment.location.latitude | number, required, nullable, format double | Latitude in degrees, as stored with the post. WeChat's own pins commonly use GCJ-02 in mainland China.
+response Moment.location.longitude | number, required, nullable, format double | Longitude in degrees, as stored with the post.
+response Moment.location.name | string, required, nullable | Place name.
+response Moment.location.wechatLatitude | number, required, nullable, format double | Latitude as the post stores it.
+response Moment.location.wechatLongitude | number, required, nullable, format double | Longitude as the post stores it.
+response Moment.media | array of object, required | Photos or the video, in post order. Their content is at `/moments/{id}/media/{index}/content`.
+response Moment.media[] | object | One photo or video of a post.
+response Moment.media[].durationSeconds | number, required, nullable, format double | Video length in seconds, when advertised.
+response Moment.media[].full | boolean, required | Whether the full photo or video is offered.
+response Moment.media[].height | integer, required, nullable, min 0, format uint32 | Height in pixels, when advertised.
+response Moment.media[].index | integer, required, min 0, format uint32 | Position in the post, used in the content route.
+response Moment.media[].kind | string, required, values image|video | Photo or video.
+response Moment.media[].width | integer, required, nullable, min 0, format uint32 | Width in pixels, when advertised.
+response Moment.pinned | boolean, required | Whether the post is pinned to the top of its author's album. This read-only view always reports false.
+response Moment.share | object, required, nullable | What the post shares, for a post that shares something: a link, an article or a Channels post.
+response Moment.share.album | string, nullable | A song's album.
+response Moment.share.appId | string, nullable | The app: a song's app ID, a Mini Program's user name or a LiteApp's ID.
+response Moment.share.audioUrl | string, nullable | A song's audio address, http or https.
+response Moment.share.coverUrl | string, nullable | A cover image address given by the card itself, http or https.
+response Moment.share.itemId | string, nullable | The shared item's ID, when one is stored.
+response Moment.share.kind | string, required, values link|article|channels|music|ting_listen|ting_category|channels_live|mini_program|lite_app|note | What is shared.
+response Moment.share.lowAudioUrl | string, nullable | A song's low-bandwidth audio address, http or https.
+response Moment.share.source | string, required, nullable | The account or Channels author it comes from, when given.
+response Moment.share.subtitle | string, nullable | A second line, such as the share card's description.
+response Moment.share.title | string, required | Title, or a Channels post's text.
+response Moment.share.url | string, required, nullable | The page address, http or https. Null for Channels posts.
+response Moment.text | string, required | Post text; empty when the post has none.
+response MomentPage | object | A page of the feed or an album, newest first.
+response MomentPage.items | array of object, required | Posts, newest first.
+response MomentPage.items[] | object | A Moments post.
+response MomentPage.items[].author | string, required | Author's WeChat ID.
+response MomentPage.items[].authorName | string, required, nullable | Author's display name as stored with the post, when known.
+response MomentPage.items[].comments | array of object, required | Comments, oldest first; deleted comments are left out.
+response MomentPage.items[].comments[] | object | A comment.
+response MomentPage.items[].comments[].at | integer, required, format int64 | When, in Unix seconds.
+response MomentPage.items[].comments[].id | string, required | Comment ID, written in decimal.
+response MomentPage.items[].comments[].imageCount | integer, required, min 0, format uint32 | Number of photos in the comment.
+response MomentPage.items[].comments[].name | string, required, nullable | Their display name, when given.
+response MomentPage.items[].comments[].replyTo | object, required, nullable | The comment this one replies to.
+response MomentPage.items[].comments[].replyTo.id | string, required | Its comment ID, written in decimal.
+response MomentPage.items[].comments[].replyTo.user | string, required | Its author.
+response MomentPage.items[].comments[].stickers | array of object, required | Stickers in the comment.
+response MomentPage.items[].comments[].stickers[] | object | A sticker in a comment.
+response MomentPage.items[].comments[].stickers[].height | integer, required, nullable, min 0, format uint32 | Height, when given.
+response MomentPage.items[].comments[].stickers[].md5 | string, required | Sticker MD5.
+response MomentPage.items[].comments[].stickers[].width | integer, required, nullable, min 0, format uint32 | Width, when given.
+response MomentPage.items[].comments[].text | string, required | Comment text.
+response MomentPage.items[].comments[].user | string, required | Who commented.
+response MomentPage.items[].createdAt | integer, required, format int64 | Creation time in Unix seconds.
+response MomentPage.items[].deleted | boolean, required | Whether the post is known to be deleted. This read-only view always reports false.
+response MomentPage.items[].id | string, required | Post ID, an unsigned 64-bit number written in decimal.
+response MomentPage.items[].kind | string, required, values text|images|video|link|article|channels|music|ting_listen|ting_category|channels_live|mini_program|lite_app|note|other | What the post holds.
+response MomentPage.items[].likedByMe | boolean, required | Whether this account likes the post, read from the like list.
+response MomentPage.items[].likes | array of object, required | Likes, oldest first.
+response MomentPage.items[].likes[] | object | A like.
+response MomentPage.items[].likes[].at | integer, required, format int64 | When, in Unix seconds.
+response MomentPage.items[].likes[].name | string, required, nullable | Their display name, when given.
+response MomentPage.items[].likes[].user | string, required | Who liked the post.
+response MomentPage.items[].location | object, required, nullable | Where the post was made, when it names a place or city.
+response MomentPage.items[].location.address | string, required, nullable | Place address.
+response MomentPage.items[].location.city | string, required, nullable | City.
+response MomentPage.items[].location.latitude | number, required, nullable, format double | Latitude in degrees, as stored with the post. WeChat's own pins commonly use GCJ-02 in mainland China.
+response MomentPage.items[].location.longitude | number, required, nullable, format double | Longitude in degrees, as stored with the post.
+response MomentPage.items[].location.name | string, required, nullable | Place name.
+response MomentPage.items[].location.wechatLatitude | number, required, nullable, format double | Latitude as the post stores it.
+response MomentPage.items[].location.wechatLongitude | number, required, nullable, format double | Longitude as the post stores it.
+response MomentPage.items[].media | array of object, required | Photos or the video, in post order. Their content is at `/moments/{id}/media/{index}/content`.
+response MomentPage.items[].media[] | object | One photo or video of a post.
+response MomentPage.items[].media[].durationSeconds | number, required, nullable, format double | Video length in seconds, when advertised.
+response MomentPage.items[].media[].full | boolean, required | Whether the full photo or video is offered.
+response MomentPage.items[].media[].height | integer, required, nullable, min 0, format uint32 | Height in pixels, when advertised.
+response MomentPage.items[].media[].index | integer, required, min 0, format uint32 | Position in the post, used in the content route.
+response MomentPage.items[].media[].kind | string, required, values image|video | Photo or video.
+response MomentPage.items[].media[].width | integer, required, nullable, min 0, format uint32 | Width in pixels, when advertised.
+response MomentPage.items[].pinned | boolean, required | Whether the post is pinned to the top of its author's album. This read-only view always reports false.
+response MomentPage.items[].share | object, required, nullable | What the post shares, for a post that shares something: a link, an article or a Channels post.
+response MomentPage.items[].share.album | string, nullable | A song's album.
+response MomentPage.items[].share.appId | string, nullable | The app: a song's app ID, a Mini Program's user name or a LiteApp's ID.
+response MomentPage.items[].share.audioUrl | string, nullable | A song's audio address, http or https.
+response MomentPage.items[].share.coverUrl | string, nullable | A cover image address given by the card itself, http or https.
+response MomentPage.items[].share.itemId | string, nullable | The shared item's ID, when one is stored.
+response MomentPage.items[].share.kind | string, required, values link|article|channels|music|ting_listen|ting_category|channels_live|mini_program|lite_app|note | What is shared.
+response MomentPage.items[].share.lowAudioUrl | string, nullable | A song's low-bandwidth audio address, http or https.
+response MomentPage.items[].share.source | string, required, nullable | The account or Channels author it comes from, when given.
+response MomentPage.items[].share.subtitle | string, nullable | A second line, such as the share card's description.
+response MomentPage.items[].share.title | string, required | Title, or a Channels post's text.
+response MomentPage.items[].share.url | string, required, nullable | The page address, http or https. Null for Channels posts.
+response MomentPage.items[].text | string, required | Post text; empty when the post has none.
+response MomentPage.next | string, required, nullable | The `before` value for the next page, or null at the end.
+response MomentPage.notice | string, required, nullable | The server's footer text for an album that ends on this page; null for this local read.
+response MomentPage.partial | boolean, nullable | Set on search responses; omitted by this local listing.
+response MomentPage.savedCount | integer, nullable, min 0, format uint64 | Set on search responses; omitted by this local listing.
+response MomentPage.scanComplete | boolean, nullable | Set on search responses; omitted by this local listing.
 response NativeAccountRemoval | object | Result of removing an account.
 response NativeAccountRemoval.accountId | string, required | ID of the account that was removed.
 response NativeAccountRemoval.filesRetained | boolean, required | True when the account's local files were kept. They are always kept.
@@ -671,8 +814,17 @@ response NativeMessage.recall.replacementText | string, nullable | The notice te
 response NativeMessage.senderId | string, required, nullable | ID of the sender. Null for system notices and when the sender cannot be determined.
 response NativeMessage.serverId | string, required, nullable | WeChat's own ID for the message, as a string because it can exceed the largest whole number JavaScript holds exactly. Null when the saved message has none.
 response NativeMessage.threadId | string, required | ID of the chat the message is in.
+response NativeMessage.transcript | object, nullable | The text of a voice note once it was turned into text in WeChat or with `POST /v1/accounts/{account}/messages/{id}/transcript`. Omitted for other messages.
+response NativeMessage.transcript.provider | string, required | Who made the transcript.
+response NativeMessage.transcript.status | string, required, values done|failed | `done` when `text` is what the note says; `failed` when there is no text.
+response NativeMessage.transcript.text | string, required | The recognised text. Empty when `status` is `failed`.
+response NativeMessage.translation | object, nullable | The message in another language once it was translated in WeChat or with `POST /v1/accounts/{account}/messages/{id}/translation`. Omitted when there is none.
+response NativeMessage.translation.provider | string, required | Who made the translation: `wechat` for WeChat's own. Accept values you don't know, because others may be added.
+response NativeMessage.translation.text | string, required | The translated text.
+response NativeMessage.translation.to | string, required | Language of `text`, as WeChat names it, such as `en` or `zh_CN`. Empty when the saved message doesn't say.
 response NativeMessage.type | integer, required, format int32 | WeChat's numeric message type, such as 1 text, 3 image, 34 voice, 43 video, 47 sticker, 48 location, 49 app message (links, files, quotes) and 10000 system notice.
 response NativeMessage.version | string, required | Fingerprint of the saved profile data this message was read from. It changes whenever the profile files change, not only when this message changes.
+response NativeMessage.voiceDurationMs | integer, nullable, min 0, format uint32 | Length of a voice message in milliseconds. Omitted for other messages and when the saved voice metadata has no length.
 response NativeMessagePage | object | One page of a list. `items` holds the resources, `nextCursor` continues the list, and the other fields describe the saved data the list was read from.
 response NativeMessagePage.asOfEventCursor | string, required, nullable | Event cursor that was current when the list was first read. Resume the event stream from it to catch changes made after the read.
 response NativeMessagePage.coverage | any, required | Which saved databases the read covered, as `partial` (true when some could not be read) and `databases` (each one with its state). It describes local data, not completeness on WeChat's servers.
@@ -731,8 +883,17 @@ response NativeMessagePage.items[]<NativeMessage>.recall.replacementText | strin
 response NativeMessagePage.items[]<NativeMessage>.senderId | string, required, nullable | ID of the sender. Null for system notices and when the sender cannot be determined.
 response NativeMessagePage.items[]<NativeMessage>.serverId | string, required, nullable | WeChat's own ID for the message, as a string because it can exceed the largest whole number JavaScript holds exactly. Null when the saved message has none.
 response NativeMessagePage.items[]<NativeMessage>.threadId | string, required | ID of the chat the message is in.
+response NativeMessagePage.items[]<NativeMessage>.transcript | object, nullable | The text of a voice note once it was turned into text in WeChat or with `POST /v1/accounts/{account}/messages/{id}/transcript`. Omitted for other messages.
+response NativeMessagePage.items[]<NativeMessage>.transcript.provider | string, required | Who made the transcript.
+response NativeMessagePage.items[]<NativeMessage>.transcript.status | string, required, values done|failed | `done` when `text` is what the note says; `failed` when there is no text.
+response NativeMessagePage.items[]<NativeMessage>.transcript.text | string, required | The recognised text. Empty when `status` is `failed`.
+response NativeMessagePage.items[]<NativeMessage>.translation | object, nullable | The message in another language once it was translated in WeChat or with `POST /v1/accounts/{account}/messages/{id}/translation`. Omitted when there is none.
+response NativeMessagePage.items[]<NativeMessage>.translation.provider | string, required | Who made the translation: `wechat` for WeChat's own. Accept values you don't know, because others may be added.
+response NativeMessagePage.items[]<NativeMessage>.translation.text | string, required | The translated text.
+response NativeMessagePage.items[]<NativeMessage>.translation.to | string, required | Language of `text`, as WeChat names it, such as `en` or `zh_CN`. Empty when the saved message doesn't say.
 response NativeMessagePage.items[]<NativeMessage>.type | integer, required, format int32 | WeChat's numeric message type, such as 1 text, 3 image, 34 voice, 43 video, 47 sticker, 48 location, 49 app message (links, files, quotes) and 10000 system notice.
 response NativeMessagePage.items[]<NativeMessage>.version | string, required | Fingerprint of the saved profile data this message was read from. It changes whenever the profile files change, not only when this message changes.
+response NativeMessagePage.items[]<NativeMessage>.voiceDurationMs | integer, nullable, min 0, format uint32 | Length of a voice message in milliseconds. Omitted for other messages and when the saved voice metadata has no length.
 response NativeMessagePage.items[]<NativeTombstone> | object | Stands in for a resource that was in the list when it was first read but is no longer in the saved profile. It keeps the resource's place in the list.
 response NativeMessagePage.items[]<NativeTombstone>.deleted | boolean, required | Always true, marking the resource as removed.
 response NativeMessagePage.items[]<NativeTombstone>.id | string, required | ID of the removed resource.
@@ -883,6 +1044,7 @@ route DELETE /v1/accounts/{a}/contacts/{id} | scope admin, idempotency key requi
 route DELETE /v1/accounts/{a}/groups/{id}/announcement | scope admin, idempotency key required, response NativeOperation, status 202, sdk response NativeOperation | Clear the announcement of a group.
 route DELETE /v1/accounts/{a}/groups/{room}/members | scope admin, idempotency key required, request NativeGroupMembersRequest, response NativeOperation, status 202, sdk response NativeOperation | Remove members from a group.
 route DELETE /v1/accounts/{a}/login-attempts/{id} | scope varies, response NativeOperation, sdk response NativeOperation | Cancel a login attempt. Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; sync and metadata need read; every other kind needs admin.
+route DELETE /v1/accounts/{a}/messages/{id}/translation | scope read, response MessageTranslationRemoval, sdk response MessageTranslationRemoval | Remove the translation saved with a message. Removing none is no error.
 route DELETE /v1/accounts/{a}/operations/{id} | scope varies, response NativeOperation, sdk response NativeOperation | Ask a background operation to stop. Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; sync and metadata need read; every other kind needs admin.
 route DELETE /v1/accounts/{a}/uploads/{id} | scope send, response untyped | Delete an upload you have finished with, such as the source of an added sticker. Returns `released: false` when it is already gone; an upload a pending send or preparation needs is kept (409 `upload_in_use`).
 route DELETE /v1/tokens/{id} | scope owner token, response untyped | Revoke an API token so it stops working.
@@ -921,6 +1083,9 @@ route GET /v1/accounts/{a}/messages | scope read, query PageQuery, response Nati
 route GET /v1/accounts/{a}/messages/{id} | scope read, response NativeMessage, sdk response NativeMessage | Show one saved message.
 route GET /v1/accounts/{a}/messages/{id}/image | scope media, query MediaQuery, response image/* | Get a saved image message at the requested quality.
 route GET /v1/accounts/{a}/messages/{id}/media | scope media, response untyped, sdk response MediaAsset | List the media attached to a message and whether each file is available.
+route GET /v1/accounts/{a}/moments | scope read, query MomentsQuery, response MomentPage, sdk response MomentPage | List stored Moments posts newest first, or one author's album. Read-only; it never contacts WeChat.
+route GET /v1/accounts/{a}/moments/{id} | scope read, response Moment, sdk response Moment | Show one stored Moments post by its ID.
+route GET /v1/accounts/{a}/moments/{id}/media/{index}/content | scope media, query MomentMediaQuery, response bytes of the asset's media type | Get a cached thumbnail or full photo or video of a Moments post. It never downloads media.
 route GET /v1/accounts/{a}/openclaw-config | scope read, response untyped | Show one account's stored OpenClaw configuration document, or null when the account falls back to the OpenClaw host config.
 route GET /v1/accounts/{a}/operations/{id} | scope varies, response NativeOperation, sdk response NativeOperation | Show the state and result of a background operation. Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; sync and metadata need read; every other kind needs admin.
 route GET /v1/accounts/{a}/operations/{id}/qr | scope login, query QrQuery, response image/png | Get the current QR code of a login operation as a PNG image.
@@ -975,6 +1140,8 @@ route POST /v1/accounts/{a}/media-writeback/repair | scope media, request Native
 route POST /v1/accounts/{a}/media/lookup | scope media, request NativeMediaBatchRequest, response untyped, sdk response NativeMediaBatch | List the media of up to 40 messages in one request, without downloading anything.
 route POST /v1/accounts/{a}/messages/{id}/media-transfers | scope media, request MediaTransferRequest, response untyped, status 202, sdk request MediaTransferRequest, sdk response MediaJob | Start downloading one media file of a message. Poll the returned job.
 route POST /v1/accounts/{a}/messages/{id}/recall | scope send, idempotency key required, request NativeRecallRequest, response NativeOperation, status 202, sdk response NativeOperation | Recall a message you sent, identified by its exact server ID. Poll the returned operation.
+route POST /v1/accounts/{a}/messages/{id}/transcript | scope read and media, response MessageTranscript, sdk response MessageTranscript | Turn a voice note into text with WeChat's own transcription. The daemon downloads the note if needed, sends its audio to WeChat, waits up to a minute for the text and saves it with the message. A text that is already saved is returned without asking WeChat. The status is `failed` when no speech was heard.
+route POST /v1/accounts/{a}/messages/{id}/translation | scope read, request MessageTranslationRequest, response MessageTranslation, sdk response MessageTranslation | Translate a text message, the reply text of a quote, or the saved transcript of a voice note with WeChat's own translation. The text is sent to WeChat, and the translation is saved with the message in place of the one it had. One that is already saved in the wanted language is returned without asking WeChat.
 route POST /v1/accounts/{a}/offline | scope login, request NativeOfflineModeRequest, response untyped | Turn the account's offline mode on or off. While it is on, no WeChat server request is admitted and reads come from the local cache; enabling also disconnects the live connection.
 route POST /v1/accounts/{a}/projection/recover | scope admin, response untyped | Repair the account profile from records the daemon already holds. It never resends messages or starts transfers.
 route POST /v1/accounts/{a}/search/contacts | scope read, request NativeContactSearchRequest, response NativeContactSearch, sdk response NativeContactSearch | Discover a person on WeChat and return an opaque send reference.

@@ -61,6 +61,19 @@ impl ChatState {
         account
     }
 
+    /// Selects a specific account from the listed accounts, even when it is
+    /// signed out or another account is also signed in. Returns false when the
+    /// account is no longer present in the list.
+    pub fn select_account(&mut self, accounts: &[AccountSummary], id: &str) -> bool {
+        let Some(selected) = accounts.iter().find(|item| item.id == id) else {
+            return false;
+        };
+        self.account = Some(selected.id.clone());
+        self.account_authenticated = selected.authenticated;
+        self.account_summary = Some(selected.clone());
+        true
+    }
+
     pub fn is_signed_in(&self) -> bool {
         self.account.is_some() && self.account_authenticated
     }
@@ -296,6 +309,7 @@ mod tests {
             authenticated,
             saved_login: false,
             own_username: None,
+            own_nickname: None,
             connection: None,
             alias: None,
             contact_sync_ready: false,
@@ -328,6 +342,31 @@ mod tests {
         assert_eq!(state.set_accounts(&[]), None);
         assert_eq!(state.account, None);
         assert!(!state.is_signed_in());
+    }
+
+    #[test]
+    fn select_account_switches_even_when_signed_out() {
+        let mut state = ChatState::default();
+        let accounts = vec![account("a", true), account("b", false), account("c", true)];
+        assert_eq!(state.set_accounts(&accounts).as_deref(), Some("a"));
+
+        assert!(state.select_account(&accounts, "b"));
+        assert_eq!(state.account.as_deref(), Some("b"));
+        assert!(!state.account_authenticated);
+        assert!(!state.is_signed_in());
+        assert_eq!(
+            state.account_summary.as_ref().map(|item| item.id.as_str()),
+            Some("b")
+        );
+
+        assert!(state.select_account(&accounts, "c"));
+        assert_eq!(state.account.as_deref(), Some("c"));
+        assert!(state.account_authenticated);
+        assert!(state.is_signed_in());
+
+        assert!(!state.select_account(&accounts, "missing"));
+        assert_eq!(state.account.as_deref(), Some("c"));
+        assert!(state.account_authenticated);
     }
 
     #[test]

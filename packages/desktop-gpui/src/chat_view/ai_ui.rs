@@ -1,14 +1,18 @@
 //! AI assistant chat and per-account AI configuration settings.
 
 use super::*;
-use gpui_kit::component::label::Label;
 use std::{
     path::PathBuf,
     sync::atomic::AtomicU64,
     time::{SystemTime, UNIX_EPOCH},
 };
+use wechat_hub_client::support::store::local_clock;
 
 const NEW_SESSION_TITLE: &str = "New chat";
+const AI_SIDEBAR_WIDTH: f32 = 256.0;
+fn new_session_title() -> String {
+    i18n::t(NEW_SESSION_TITLE)
+}
 const AI_SESSION_STORE_PREFIX: &str = "gpui-ai-chats-";
 const REASONING_OPTIONS: [(&str, &str); 5] = [
     ("", "Default"),
@@ -17,6 +21,28 @@ const REASONING_OPTIONS: [(&str, &str); 5] = [
     ("medium", "Medium"),
     ("high", "High"),
 ];
+
+fn reasoning_label(value: &str) -> String {
+    let label = REASONING_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == value)
+        .map(|(_, label)| *label)
+        .unwrap_or("Default");
+    i18n::t(label)
+}
+
+fn ai_config_load_error_message(error: &anyhow::Error) -> &'static str {
+    let api_error = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HubApiError>());
+
+    match api_error {
+        Some(api) if api.status == 404 && api.code.as_deref() == Some("not_found") => {
+            "The connected service may not support AI settings. Update and restart it, then try again."
+        }
+        _ => "Could not load AI settings. Check the service connection and try again.",
+    }
+}
 
 enum AiStreamMsg {
     Delta(String),
@@ -83,11 +109,102 @@ pub(super) fn new_session() -> AiSession {
     let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
     AiSession {
         id: format!("s-{now:x}-{counter:x}"),
-        title: NEW_SESSION_TITLE.to_owned(),
+        title: new_session_title(),
         created_at: now,
         updated_at: now,
         messages: Vec::new(),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AiSessionGroup {
+    Today,
+    Yesterday,
+    Previous7Days,
+    Previous30Days,
+    Older,
+}
+
+impl AiSessionGroup {
+    fn label(self) -> String {
+        match self {
+            Self::Today => i18n::t("Today"),
+            Self::Yesterday => i18n::t("Yesterday"),
+            Self::Previous7Days => i18n::t("Previous 7 days"),
+            Self::Previous30Days => i18n::t("Previous 30 days"),
+            Self::Older => i18n::t("Older"),
+        }
+    }
+
+    fn for_timestamp(updated_at: i64, now_ms: i64) -> Self {
+        if updated_at <= 0 {
+            return Self::Older;
+        }
+        let (year, month, day, _, _) = local_clock(updated_at);
+        let (now_year, now_month, now_day, _, _) = local_clock(now_ms);
+        if (year, month, day) == (now_year, now_month, now_day) {
+            return Self::Today;
+        }
+        let (yesterday_year, yesterday_month, yesterday_day, _, _) =
+            local_clock(now_ms.saturating_sub(86_400_000));
+        if (year, month, day) == (yesterday_year, yesterday_month, yesterday_day) {
+            return Self::Yesterday;
+        }
+        let age = now_ms.saturating_sub(updated_at);
+        if age < 7 * 86_400_000 {
+            Self::Previous7Days
+        } else if age < 30 * 86_400_000 {
+            Self::Previous30Days
+        } else {
+            Self::Older
+        }
+    }
+}
+
+fn format_ai_session_time(updated_at: i64, now_ms: i64) -> String {
+    if updated_at <= 0 {
+        return String::new();
+    }
+    let (year, month, day, hour, minute) = local_clock(updated_at);
+    let (now_year, now_month, now_day, _, _) = local_clock(now_ms);
+    if (year, month, day) == (now_year, now_month, now_day) {
+        return format!("{hour:02}:{minute:02}");
+    }
+    let (yesterday_year, yesterday_month, yesterday_day, _, _) =
+        local_clock(now_ms.saturating_sub(86_400_000));
+    if (year, month, day) == (yesterday_year, yesterday_month, yesterday_day) {
+        return format!("{hour:02}:{minute:02}");
+    }
+    if year == now_year {
+        format!("{month}/{day}")
+    } else {
+        format!("{year}/{month}/{day}")
+    }
+}
+
+fn ai_session_matches_query(session: &AiSession, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    session.title.to_lowercase().contains(query)
+        || session
+            .messages
+            .iter()
+            .any(|message| message.content.to_lowercase().contains(query))
+}
+
+fn ai_session_group_header(label: String, first: bool) -> AnyElement {
+    div()
+        .w_full()
+        .when(!first, |this| this.mt(px(6.)))
+        .px(px(8.))
+        .pt(px(8.))
+        .pb(px(4.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::muted())
+        .child(label)
+        .into_any_element()
 }
 
 impl ChatView {
@@ -120,6 +237,23 @@ impl ChatView {
         self.ai_new_model_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+    }
+
+    /// Renames sessions still using the default "New chat" title so they
+    /// follow the current interface language after a language switch.
+    pub(super) fn ai_localize_session_titles(&mut self) {
+        // Titles saved by earlier locales still carry the old default label.
+        const PREVIOUS_DEFAULT_TITLES: [&str; 2] = [NEW_SESSION_TITLE, "新建聊天"];
+        let default = i18n::t(NEW_SESSION_TITLE);
+        for session in self
+            .ai_sessions
+            .iter_mut()
+            .chain(self.ai_archived.iter_mut())
+        {
+            if PREVIOUS_DEFAULT_TITLES.contains(&session.title.as_str()) {
+                session.title = default.clone();
+            }
+        }
     }
 
     fn persist_ai_sessions(&self) {
@@ -162,11 +296,11 @@ impl ChatView {
             return;
         }
         let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
-            self.ai_config_error = Some("No account selected".into());
+            self.ai_config_error = Some(i18n::t("No account selected"));
             return;
         };
         if !self.state.is_signed_in() {
-            self.ai_config_error = Some("Sign in before configuring AI".into());
+            self.ai_config_error = Some(i18n::t("Sign in before configuring AI"));
             return;
         }
         self.ai_config_seq = self.ai_config_seq.wrapping_add(1);
@@ -199,7 +333,7 @@ impl ChatView {
                             "event": "ai.config.error",
                             "error": format!("{error:#}"),
                         }));
-                        this.ai_config_error = Some(format!("Could not read AI config: {error:#}"));
+                        this.ai_config_error = Some(i18n::t(ai_config_load_error_message(&error)));
                     }
                 }
                 cx.notify();
@@ -231,23 +365,23 @@ impl ChatView {
             return;
         }
         let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
-            self.ai_form_error = Some("No account selected".into());
+            self.ai_form_error = Some(i18n::t("No account selected"));
             cx.notify();
             return;
         };
         if !self.state.is_signed_in() {
-            self.ai_form_error = Some("Sign in before saving AI settings".into());
+            self.ai_form_error = Some(i18n::t("Sign in before saving AI settings"));
             cx.notify();
             return;
         }
         let input = self.ai_build_input(cx);
         if input.base_url.is_empty() {
-            self.ai_form_error = Some("Service base URL is required".into());
+            self.ai_form_error = Some(i18n::t("Service base URL is required"));
             cx.notify();
             return;
         }
         if input.models.is_empty() {
-            self.ai_form_error = Some("Add at least one model ID".into());
+            self.ai_form_error = Some(i18n::t("Add at least one model ID"));
             cx.notify();
             return;
         }
@@ -274,7 +408,7 @@ impl ChatView {
                     Ok(_) => {
                         self_clear_input(&this.ai_api_key_input, window, cx);
                         this.ai_form_error = None;
-                        this.ai_notice = Some("Saved.".into());
+                        this.ai_notice = Some(i18n::t("Saved."));
                         this.trace(serde_json::json!({
                             "event": "ai.config.save",
                             "baseUrl": input.base_url,
@@ -290,7 +424,8 @@ impl ChatView {
                             "event": "ai.config.save.error",
                             "error": format!("{error:#}"),
                         }));
-                        this.ai_form_error = Some(format!("Save failed: {error:#}"));
+                        this.ai_form_error =
+                            Some(trf!("Save failed: {}", user_error_detail(&error)));
                     }
                 }
                 cx.notify();
@@ -304,13 +439,13 @@ impl ChatView {
             return;
         }
         let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
-            self.ai_form_error = Some("No account selected".into());
+            self.ai_form_error = Some(i18n::t("No account selected"));
             cx.notify();
             return;
         };
         let input = self.ai_build_input(cx);
         if input.base_url.is_empty() {
-            self.ai_form_error = Some("Service base URL is required".into());
+            self.ai_form_error = Some(i18n::t("Service base URL is required"));
             cx.notify();
             return;
         }
@@ -318,10 +453,9 @@ impl ChatView {
         self.ai_pulling = true;
         self.ai_form_error = None;
         self.ai_notice = None;
-        self.ai_pull_note = Some(
-            "Saved the current form once before fetching; pulled models are only written when you press Save."
-                .into(),
-        );
+        self.ai_pull_note = Some(i18n::t(
+            "Saved the current form once before fetching; pulled models are only written when you press Save.",
+        ));
         cx.spawn(async move |this, cx| {
             let hub_bg = hub.clone();
             let account_bg = account.clone();
@@ -358,21 +492,16 @@ impl ChatView {
                                     state.set_value(first, window, cx);
                                 });
                             }
-                            this.ai_notice = Some(format!(
-                                "Pulled {} models. Press Save to store the new list.",
-                                response.models.len()
+                            this.ai_notice = Some(trf!("Pulled {} models. Press Save to store the new list.", response.models.len()));
+                            this.ai_pull_note = Some(i18n::t(
+                                "The save before fetching took effect; the pulled list is not stored until you press Save.",
                             ));
-                            this.ai_pull_note = Some(
-                                "The save before fetching took effect; the pulled list is not stored until you press Save."
-                                    .into(),
-                            );
                         } else {
                             this.ai_notice =
-                                Some("The service returned no models; add one manually.".into());
-                            this.ai_pull_note = Some(
-                                "The save before fetching took effect; the form list is still unsaved."
-                                    .into(),
-                            );
+                                Some(i18n::t("The service returned no models; add one manually."));
+                            this.ai_pull_note = Some(i18n::t(
+                                "The save before fetching took effect; the form list is still unsaved.",
+                            ));
                         }
                     }
                     Err(error) => {
@@ -382,7 +511,8 @@ impl ChatView {
                             "event": "ai.models.refresh.error",
                             "error": format!("{error:#}"),
                         }));
-                        this.ai_form_error = Some(format!("Pull failed: {error:#}"));
+                        this.ai_form_error =
+                            Some(trf!("Pull failed: {}", user_error_detail(&error)));
                     }
                 }
                 cx.notify();
@@ -537,6 +667,16 @@ impl ChatView {
         cx.notify();
     }
 
+    fn clear_ai_session_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_session_query.is_empty() {
+            return;
+        }
+        self.ai_session_query.clear();
+        self.ai_session_search_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+    }
+
     fn archive_ai_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.ai_streaming {
             return;
@@ -568,6 +708,9 @@ impl ChatView {
         let session = self.ai_archived.remove(index);
         self.ai_active_id = Some(session.id.clone());
         self.ai_sessions.insert(0, session);
+        if self.ai_archived.is_empty() {
+            self.ai_archived_open = false;
+        }
         self.persist_ai_sessions();
         self.trace(serde_json::json!({ "event": "ai.session.restore", "id": id }));
         cx.notify();
@@ -587,6 +730,9 @@ impl ChatView {
             }
         } else {
             self.ai_archived.retain(|session| session.id != id);
+            if self.ai_archived.is_empty() {
+                self.ai_archived_open = false;
+            }
         }
         self.persist_ai_sessions();
         self.trace(serde_json::json!({ "event": "ai.session.delete", "id": id }));
@@ -602,7 +748,7 @@ impl ChatView {
         };
         if let Some(session) = self.ai_sessions.iter_mut().find(|session| session.id == id) {
             session.messages.clear();
-            session.title = NEW_SESSION_TITLE.to_owned();
+            session.title = new_session_title();
             session.updated_at = now_millis();
         }
         self.ai_error = None;
@@ -633,9 +779,9 @@ impl ChatView {
                 && message.pending
             {
                 if message.content.is_empty() {
-                    message.content = "(stopped)".into();
+                    message.content = i18n::t("(stopped)");
                 } else {
-                    message.content.push_str("\n(stopped)");
+                    message.content.push_str(&i18n::t("\n(stopped)"));
                 }
                 message.pending = false;
                 message.failed = false;
@@ -716,16 +862,15 @@ impl ChatView {
             return;
         }
         let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
-            self.ai_error = Some("Sign in to chat with AI".into());
+            self.ai_error = Some(i18n::t("Sign in to chat with AI"));
             cx.notify();
             return;
         };
         let model = self.ai_selected_model();
         if !self.ai_configured() {
-            self.ai_error = Some(
-                "Configure the AI service address, API key and model in Settings → AI settings first."
-                    .into(),
-            );
+            self.ai_error = Some(i18n::t(
+                "Configure the AI service address, API key and model in Settings → AI settings first.",
+            ));
             self.trace(serde_json::json!({
                 "event": "ai.chat.blocked",
                 "reason": "not_configured",
@@ -745,7 +890,7 @@ impl ChatView {
             .position(|session| session.id == session_id)
             .unwrap_or(0);
         let session = &mut self.ai_sessions[session_index];
-        if session.title == NEW_SESSION_TITLE {
+        if session.title == NEW_SESSION_TITLE || session.title == new_session_title() {
             session.title = text.chars().take(24).collect();
         }
         session.messages.push(AiMessage {
@@ -866,11 +1011,12 @@ impl ChatView {
                                         "error": detail,
                                         "partial": partial,
                                     }));
-                                    this.ai_error = Some(detail.clone());
+                                    let message = user_error_detail(error);
+                                    this.ai_error = Some(message.clone());
                                     this.finish_ai_reply(
                                         &session_id,
                                         reply_index,
-                                        Err(detail),
+                                        Err(message),
                                         &partial,
                                     );
                                 }
@@ -887,6 +1033,153 @@ impl ChatView {
             }
         })
         .detach();
+    }
+
+    fn render_ai_session_row(
+        &self,
+        session: &AiSession,
+        selected: bool,
+        can_delete: bool,
+        archived: bool,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = session.id.clone();
+        let select_id = id.clone();
+        let archive_id = id.clone();
+        let restore_id = id.clone();
+        let delete_id = id.clone();
+        let group_name = SharedString::from(format!("ai-session-row-{id}"));
+        let time = format_ai_session_time(session.updated_at, now_ms);
+        let delete_button_id = if archived {
+            format!("ai-archived-delete-{id}")
+        } else {
+            format!("ai-session-delete-{id}")
+        };
+        let mut row = div()
+            .id(SharedString::from(format!("ai-session-{id}")))
+            .group(group_name.clone())
+            .w_full()
+            .h(px(36.))
+            .px(px(9.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .when(selected, |this| {
+                this.bg(theme::selected_background())
+                    .text_color(theme::text())
+            })
+            .when(!selected, |this| {
+                this.text_color(theme::text_soft())
+                    .hover(|style| style.bg(theme::panel_hover()).text_color(theme::text()))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(13.))
+                    .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
+                    .child(session.title.clone()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(60.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(4.))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(theme::muted_soft())
+                            .group_hover(group_name.clone(), |this| this.invisible())
+                            .child(time),
+                    )
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .right(px(0.))
+                            .top_0()
+                            .bottom_0()
+                            .items_center()
+                            .gap(px(2.))
+                            .invisible()
+                            .group_hover(group_name.clone(), |this| this.visible())
+                            .when(archived, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ai-archived-restore-{id}"
+                                    )))
+                                    .icon(IconName::ArchiveRestore)
+                                    .ghost()
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_color(theme::muted())
+                                    .tooltip(i18n::t("Restore"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_ai_session_search(window, cx);
+                                        this.restore_ai_session(&restore_id, cx)
+                                    })),
+                                )
+                            })
+                            .when(!archived, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ai-session-archive-{id}"
+                                    )))
+                                    .icon(IconName::Archive)
+                                    .ghost()
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_color(theme::muted())
+                                    .tooltip(i18n::t("Archive"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.archive_ai_session(&archive_id, cx)
+                                    })),
+                                )
+                            })
+                            .when(can_delete, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(delete_button_id))
+                                        .icon(IconName::Trash)
+                                        .ghost()
+                                        .size(px(24.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_color(theme::danger_text())
+                                        .tooltip(i18n::t("Delete"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_ai_session(&delete_id, cx)
+                                        })),
+                                )
+                            }),
+                    ),
+            );
+        if archived {
+            row = row.on_click(cx.listener(move |this, _, window, cx| {
+                this.clear_ai_session_search(window, cx);
+                this.restore_ai_session(&select_id, cx);
+            }));
+        } else {
+            row = row.on_click(cx.listener(move |this, _, window, cx| {
+                this.clear_ai_session_search(window, cx);
+                this.select_ai_session(&select_id, cx);
+            }));
+        }
+        row.into_any_element()
     }
 
     pub(super) fn render_ai(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -909,104 +1202,227 @@ impl ChatView {
             .map(|config| config.reasoning.clone())
             .unwrap_or_default();
 
-        let sidebar = div()
-            .w(px(240.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .border_r_1()
-            .border_color(colors.border)
+        let now_ms = now_millis();
+        let query = self.ai_session_query.trim().to_lowercase();
+        let mut grouped: Vec<(AiSessionGroup, Vec<AiSession>)> = Vec::new();
+        for session in sessions
+            .iter()
+            .filter(|session| ai_session_matches_query(session, &query))
+        {
+            let group = AiSessionGroup::for_timestamp(session.updated_at, now_ms);
+            if let Some((_, items)) = grouped
+                .iter_mut()
+                .find(|(item_group, _)| *item_group == group)
+            {
+                items.push(session.clone());
+            } else {
+                grouped.push((group, vec![session.clone()]));
+            }
+        }
+        grouped.sort_by_key(|(group, _)| *group);
+        for (_, items) in &mut grouped {
+            items.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        }
+        let archived: Vec<AiSession> = archived
+            .into_iter()
+            .filter(|session| ai_session_matches_query(session, &query))
+            .collect();
+        let archived_open = self.ai_archived_open;
+
+        let mut sidebar_list = v_flex()
+            .id("ai-session-list")
+            .flex_1()
+            .min_h(px(0.))
             .overflow_y_scrollbar()
-            .child(
-                Button::new("ai-new-session")
-                    .label("New chat")
-                    .on_click(cx.listener(|this, _, _, cx| this.new_ai_session(cx))),
-            )
-            .children(sessions.iter().map(|session| {
-                let id = session.id.clone();
-                let selected = active_id.as_deref() == Some(id.as_str());
-                let select_id = id.clone();
-                let archive_id = id.clone();
-                let delete_id = id.clone();
-                div()
-                    .id(SharedString::from(format!("ai-session-{id}")))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .when(selected, |this| this.bg(colors.muted))
+            .px(px(8.))
+            .pb(px(10.))
+            .gap(px(1.));
+        if grouped.is_empty() && archived.is_empty() {
+            sidebar_list = sidebar_list.child(
+                v_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(36.))
                     .child(
-                        Button::new(SharedString::from(format!("ai-session-open-{id}")))
-                            .label(session.title.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_ai_session(&select_id, cx)
+                        Icon::new(if query.is_empty() {
+                            IconName::MessageSquare
+                        } else {
+                            IconName::Search
+                        })
+                        .size(px(18.))
+                        .text_color(theme::muted_soft()),
+                    )
+                    .child(div().text_size(px(12.)).text_color(theme::muted()).child(
+                        if query.is_empty() {
+                            i18n::t("No conversations yet")
+                        } else {
+                            i18n::t("No matching chats")
+                        },
+                    )),
+            );
+        }
+        let mut first_group = true;
+        for (group, items) in grouped {
+            sidebar_list = sidebar_list.child(ai_session_group_header(group.label(), first_group));
+            first_group = false;
+            for session in items {
+                let selected = active_id.as_deref() == Some(session.id.as_str());
+                sidebar_list = sidebar_list.child(self.render_ai_session_row(
+                    &session,
+                    selected,
+                    sessions.len() > 1,
+                    false,
+                    now_ms,
+                    cx,
+                ));
+            }
+        }
+        if !archived.is_empty() {
+            sidebar_list = sidebar_list.child(
+                h_flex()
+                    .id("ai-archived-toggle")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .when(!first_group, |this| {
+                        this.mt(px(8.))
+                            .pt(px(8.))
+                            .border_t_1()
+                            .border_color(theme::border())
+                    })
+                    .gap(px(6.))
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::panel_hover()))
+                    .child(
+                        Icon::new(if archived_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(13.))
+                        .text_color(theme::muted_soft()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::muted())
+                            .child(i18n::t("Archived")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::muted_soft())
+                            .child(archived.len().to_string()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ai_archived_open = !this.ai_archived_open;
+                        cx.notify();
+                    })),
+            );
+            if archived_open {
+                for session in archived {
+                    sidebar_list = sidebar_list
+                        .child(self.render_ai_session_row(&session, false, true, true, now_ms, cx));
+                }
+            }
+        }
+
+        let sidebar = v_flex()
+            .w(px(AI_SIDEBAR_WIDTH))
+            .h_full()
+            .min_h(px(0.))
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(theme::border())
+            .bg(theme::panel())
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .child(
+                        Button::new("ai-new-session")
+                            .secondary()
+                            .w_full()
+                            .h(px(36.))
+                            .px(px(10.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel_elevated())
+                            .cursor_pointer()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        Icon::new(IconName::SquarePen)
+                                            .size(px(15.))
+                                            .text_color(theme::text_soft()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text())
+                                            .child(i18n::t("New chat")),
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_ai_session_search(window, cx);
+                                this.new_ai_session(cx);
                             })),
                     )
                     .child(
                         h_flex()
-                            .gap_1()
+                            .h(px(34.))
+                            .w_full()
+                            .px(px(9.))
+                            .gap(px(7.))
+                            .rounded(px(9.))
+                            .bg(theme::search_background())
+                            .items_center()
                             .child(
-                                Button::new(SharedString::from(format!("ai-session-archive-{id}")))
-                                    .label("Archive")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.archive_ai_session(&archive_id, cx)
-                                    })),
+                                Icon::new(IconName::Search)
+                                    .size(px(14.))
+                                    .text_color(theme::muted_soft()),
                             )
-                            .when(sessions.len() > 1, |this| {
+                            .child(
+                                Input::new(&self.ai_session_search_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .flex_1(),
+                            )
+                            .when(!self.ai_session_query.is_empty(), |this| {
                                 this.child(
-                                    Button::new(SharedString::from(format!(
-                                        "ai-session-delete-{id}"
-                                    )))
-                                    .label("Delete")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_ai_session(&delete_id, cx)
-                                    })),
+                                    Button::new("ai-session-search-clear")
+                                        .icon(IconName::X)
+                                        .ghost()
+                                        .size(px(22.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_color(theme::muted())
+                                        .tooltip(i18n::t("Clear search"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_ai_session_search(window, cx);
+                                            cx.notify();
+                                        })),
                                 )
                             }),
-                    )
-            }))
-            .when(!archived.is_empty(), |this| {
-                this.child(
-                    div()
-                        .mt_2()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(Label::new(format!("Archived · {}", archived.len()))),
-                )
-                .children(archived.into_iter().map(|session| {
-                    let id = session.id.clone();
-                    let restore_id = id.clone();
-                    let delete_id = id.clone();
-                    h_flex()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_sm().child(Label::new(session.title.clone())))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "ai-archived-restore-{id}"
-                                    )))
-                                    .label("Restore")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.restore_ai_session(&restore_id, cx)
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "ai-archived-delete-{id}"
-                                    )))
-                                    .label("Delete")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_ai_session(&delete_id, cx)
-                                    })),
-                                ),
-                        )
-                }))
-            });
+                    ),
+            )
+            .child(sidebar_list);
 
         let mut model_buttons = div().flex().flex_wrap().gap_1();
         let mut reasoning_buttons = div().flex().flex_wrap().gap_1();
@@ -1016,7 +1432,7 @@ impl ChatView {
                 model_buttons = model_buttons.child(
                     Button::new(SharedString::from(format!("ai-model-{item}")))
                         .label(if item == model {
-                            format!("✓ {item}")
+                            trf!("✓ {}", item)
                         } else {
                             item.clone()
                         })
@@ -1028,10 +1444,11 @@ impl ChatView {
         }
         for (value, label) in REASONING_OPTIONS {
             let value_owned = value.to_owned();
+            let label = i18n::t(label);
             reasoning_buttons = reasoning_buttons.child(
                 Button::new(SharedString::from(format!("ai-reasoning-{value}")))
                     .label(if reasoning == value {
-                        format!("✓ {label}")
+                        trf!("✓ {}", label)
                     } else {
                         label.to_owned()
                     })
@@ -1041,20 +1458,20 @@ impl ChatView {
             );
         }
 
+        let reasoning_default = reasoning_label(&reasoning);
         let header_status = if !ready {
-            "AI service is not configured".to_owned()
+            i18n::t("AI service is not configured")
         } else {
-            format!("Model: {model}")
+            trf!("Model: {}", model)
         };
-        let mut list = div()
+        let mut list = v_flex()
             .id("ai-message-list")
             .flex_1()
             .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .overflow_y_scrollbar();
+            .overflow_y_scrollbar()
+            .px(px(26.))
+            .py(px(18.))
+            .gap(px(8.));
         if active_messages.is_empty() {
             list = list.child(
                 div()
@@ -1063,13 +1480,13 @@ impl ChatView {
                     .gap_2()
                     .p_3()
                     .text_color(colors.muted_foreground)
-                    .child(Label::new("Start a new conversation with the AI assistant."))
+                    .child(Label::new(i18n::t("Start a new conversation with the AI assistant.")))
                     .child(Label::new(
-                        "Configure an OpenAI-compatible base URL, API key and model in Settings → AI settings first.",
+                        i18n::t("Configure an OpenAI-compatible base URL, API key and model in Settings → AI settings first."),
                     ))
                     .child(
                         Button::new("ai-open-settings-empty")
-                            .label("Open AI settings")
+                            .label(i18n::t("Open AI settings"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_ai_settings(cx)
                             })),
@@ -1079,7 +1496,7 @@ impl ChatView {
         for (index, message) in active_messages.into_iter().enumerate() {
             let assistant = message.role == "assistant";
             let content = if message.pending && message.content.is_empty() {
-                "Thinking…".to_owned()
+                i18n::t("Thinking…")
             } else {
                 message.content.clone()
             };
@@ -1090,123 +1507,171 @@ impl ChatView {
                     .flex()
                     .when(!assistant, |this| this.justify_end())
                     .child(
-                        div()
-                            .max_w(px(620.))
-                            .p_2()
-                            .rounded_md()
-                            .bg(if assistant {
-                                colors.muted
-                            } else {
-                                colors.accent.opacity(0.16)
+                        v_flex()
+                            .max_w(px(680.))
+                            .px(px(13.))
+                            .py(px(9.))
+                            .gap(px(4.))
+                            .text_size(px(theme::bubble_font_size()))
+                            .line_height(relative(1.65))
+                            .when(assistant, |this| {
+                                this.bg(theme::bubble_in())
+                                    .text_color(theme::bubble_text(false))
+                                    .rounded(px(14.))
+                                    .rounded_bl(px(6.))
                             })
-                            .border_1()
-                            .border_color(if message.failed {
-                                Hsla::from(rgb(0xdc2626))
-                            } else {
-                                colors.border
+                            .when(!assistant, |this| {
+                                this.bg(theme::bubble_out())
+                                    .text_color(theme::bubble_text(true))
+                                    .rounded(px(14.))
+                                    .rounded_br(px(6.))
                             })
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(colors.muted_foreground).child(
-                                Label::new(if assistant {
-                                    if message.pending {
-                                        "AI · streaming"
+                            .when(message.failed, |this| {
+                                this.border_1().border_color(theme::danger())
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::bubble_meta(!assistant))
+                                    .child(if assistant {
+                                        if message.pending {
+                                            i18n::t("AI · streaming")
+                                        } else {
+                                            i18n::t("AI")
+                                        }
                                     } else {
-                                        "AI"
-                                    }
-                                } else {
-                                    "You"
-                                }),
-                            ))
-                            .child(Label::new(content))
+                                        i18n::t("You")
+                                    }),
+                            )
+                            .child(content)
                             .when(message.failed, |this| {
                                 this.child(
                                     div()
-                                        .text_xs()
-                                        .text_color(rgb(0xdc2626))
-                                        .child(Label::new("Request failed")),
+                                        .text_size(px(11.))
+                                        .text_color(theme::danger_text())
+                                        .child(i18n::t("Request failed")),
                                 )
                             }),
                     ),
             );
         }
         let composer =
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .border_t_1()
-                .border_color(colors.border)
+            v_flex()
+                .flex_shrink_0()
+                .px(px(26.))
+                .pb(px(16.))
+                .gap(px(8.))
                 .child(
                     h_flex()
                         .gap_2()
                         .flex_wrap()
                         .child(div().text_xs().text_color(colors.muted_foreground).child(
-                            Label::new(format!(
+                            Label::new(trf!(
                                 "Model: {}",
                                 if model.is_empty() { "—" } else { &model }
                             )),
                         ))
                         .child(div().text_xs().text_color(colors.muted_foreground).child(
-                            Label::new(format!(
-                                "Reasoning: {}",
-                                REASONING_OPTIONS
+                            Label::new(trf!("Reasoning: {}", REASONING_OPTIONS
                                     .iter()
                                     .find(|(value, _)| *value == reasoning)
                                     .map(|(_, label)| *label)
-                                    .unwrap_or("Default")
-                            )),
+                                    .unwrap_or(&reasoning_default))),
                         ))
                         .child(
                             Button::new("ai-open-settings")
-                                .label("AI settings")
+                                .label(i18n::t("AI settings"))
+                                .ghost()
+                                .xsmall()
+                                .text_color(theme::muted())
                                 .on_click(cx.listener(|this, _, _, cx| this.open_ai_settings(cx))),
                         ),
                 )
                 .child(model_buttons)
                 .child(reasoning_buttons)
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(Input::new(&self.ai_draft).flex_1())
-                        .when(streaming, |this| {
-                            this.child(
-                                Button::new("ai-stop").label("Stop").on_click(
-                                    cx.listener(|this, _, _, cx| this.stop_ai_stream(cx)),
-                                ),
-                            )
-                        })
-                        .when(!streaming, |this| {
-                            this.child(Button::new("ai-send").label("Send").on_click(
-                                cx.listener(|this, _, window, cx| this.send_ai_chat(window, cx)),
-                            ))
-                        }),
+                    v_flex()
+                        .w_full()
+                        .max_w(px(860.))
+                        .mx_auto()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(18.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::panel_soft())
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_end()
+                                .child(Input::new(&self.ai_draft).flex_1())
+                                .when(streaming, |this| {
+                                    this.child(
+                                        Button::new("ai-stop")
+                                            .label(i18n::t("Stop"))
+                                            .ghost()
+                                            .rounded(px(11.))
+                                            .text_color(theme::danger_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.stop_ai_stream(cx)
+                                            })),
+                                    )
+                                })
+                                .when(!streaming, |this| {
+                                    this.child(
+                                        Button::new("ai-send")
+                                            .icon(IconName::Send)
+                                            .primary()
+                                            .rounded(px(11.))
+                                            .size(px(34.))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_ai_chat(window, cx)
+                                            })),
+                                    )
+                                }),
+                        ),
                 );
 
-        div()
+        v_flex()
             .flex_1()
             .min_h(px(0.))
-            .flex()
-            .flex_col()
+            .bg(theme::background())
             .child(
                 h_flex()
-                    .p_3()
-                    .gap_3()
+                    .h(px(60.))
+                    .flex_shrink_0()
+                    .px(px(26.))
+                    .gap(px(12.))
                     .border_b_1()
-                    .border_color(colors.border)
-                    .child(div().text_xl().child(Label::new("AI chat")))
+                    .border_color(theme::border())
+                    .bg(theme::panel_glass())
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child(Label::new(header_status)),
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(i18n::t("AI chat")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::muted())
+                                    .child(header_status),
+                            ),
                     )
+                    .child(div().flex_1())
                     .when(active_id.is_some(), |this| {
                         this.child(
                             Button::new("ai-clear-session")
-                                .label("Clear conversation")
+                                .icon(IconName::Trash)
+                                .ghost()
+                                .size(px(32.))
+                                .rounded(px(10.))
+                                .text_color(theme::muted())
+                                .tooltip(i18n::t("Clear conversation"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.clear_ai_active_session(cx)),
                                 ),
@@ -1233,7 +1698,7 @@ impl ChatView {
                                         .px_3()
                                         .py_2()
                                         .text_sm()
-                                        .text_color(rgb(0xdc2626))
+                                        .text_color(theme::danger_text())
                                         .child(Label::new(error)),
                                 )
                             })
@@ -1254,7 +1719,9 @@ impl ChatView {
         if models.is_empty() {
             model_list =
                 model_list.child(div().text_sm().text_color(colors.muted_foreground).child(
-                    Label::new("No models yet; add one manually or pull from the service."),
+                    Label::new(i18n::t(
+                        "No models yet; add one manually or pull from the service.",
+                    )),
                 ));
         }
         for model in &models {
@@ -1270,7 +1737,7 @@ impl ChatView {
                     .child(Label::new(model.clone()))
                     .child(
                         Button::new(SharedString::from(remove_id))
-                            .label("Remove")
+                            .label(i18n::t("Remove"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_ai_model(&model_owned, window, cx)
                             })),
@@ -1280,10 +1747,11 @@ impl ChatView {
         let mut reasoning_row = div().flex().flex_wrap().gap_1();
         for (value, label) in REASONING_OPTIONS {
             let value_owned = value.to_owned();
+            let label = i18n::t(label);
             reasoning_row = reasoning_row.child(
                 Button::new(SharedString::from(format!("ai-settings-reasoning-{value}")))
                     .label(if reasoning == value {
-                        format!("✓ {label}")
+                        trf!("✓ {}", label)
                     } else {
                         label.to_owned()
                     })
@@ -1297,17 +1765,17 @@ impl ChatView {
             .flex_col()
             .gap_2()
             .max_w(px(760.))
-            .child(div().text_xl().child(Label::new("AI settings")))
+            .child(div().text_xl().child(Label::new(i18n::t("AI settings"))))
             .child(
                 div()
                     .text_sm()
                     .text_color(colors.muted_foreground)
                     .child(Label::new(
-                        "Configuration is stored per WeChat account. The API key is never shown after saving.",
+                        i18n::t("Configuration is stored per WeChat account. The API key is never shown after saving."),
                     )),
             )
             .when(self.ai_config_loading, |this| {
-                this.child(Label::new("Loading AI configuration…"))
+                this.child(Label::new(i18n::t("Loading AI configuration…")))
             })
             .when_some(self.ai_config_error.clone(), |this, error| {
                 this.child(
@@ -1316,12 +1784,12 @@ impl ChatView {
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(0xdc2626))
+                                .text_color(theme::danger_text())
                                 .child(Label::new(error)),
                         )
                         .child(
                             Button::new("ai-config-retry")
-                                .label("Retry")
+                                .label(i18n::t("Retry"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.ensure_ai_config(true, cx)
                                 })),
@@ -1331,25 +1799,25 @@ impl ChatView {
             .child(
                 div()
                     .text_sm()
-                    .child(Label::new("Service address (OpenAI-compatible base URL)")),
+                    .child(Label::new(i18n::t("Service address (OpenAI-compatible base URL)"))),
             )
             .child(Input::new(&self.ai_base_url_input))
             .child(
                 div().text_sm().child(Label::new(if key_configured {
-                    "API Key (configured; leave blank to keep it)"
+                    i18n::t("API Key (configured; leave blank to keep it)")
                 } else {
-                    "API Key"
+                    i18n::t("API Key")
                 })),
             )
             .child(Input::new(&self.ai_api_key_input))
-            .child(div().text_sm().child(Label::new("Models")))
+            .child(div().text_sm().child(Label::new(i18n::t("Models"))))
             .child(model_list)
             .child(
                 h_flex().gap_2()
                     .child(Input::new(&self.ai_new_model_input).flex_1())
                     .child(
                         Button::new("ai-config-add-model")
-                            .label("Add")
+                            .label(i18n::t("Add"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.add_ai_model(window, cx)
                             })),
@@ -1357,28 +1825,28 @@ impl ChatView {
                     .child(
                         Button::new("ai-config-pull-models")
                             .label(if self.ai_pulling {
-                                "Pulling…"
+                                i18n::t("Pulling…")
                             } else {
-                                "Pull from service"
+                                i18n::t("Pull from service")
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pull_ai_models(cx)
                             })),
                     ),
             )
-            .child(div().text_sm().child(Label::new("Current model")))
+            .child(div().text_sm().child(Label::new(i18n::t("Current model"))))
             .child(Input::new(&self.ai_model_input))
             .child(
                 div()
                     .text_sm()
-                    .child(Label::new("Reasoning effort (sent as reasoning_effort; Default sends none)")),
+                    .child(Label::new(i18n::t("Reasoning effort (sent as reasoning_effort; Default sends none)"))),
             )
             .child(reasoning_row)
             .when_some(self.ai_form_error.clone(), |this, error| {
                 this.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0xdc2626))
+                        .text_color(theme::danger_text())
                         .child(Label::new(error)),
                 )
             })
@@ -1386,7 +1854,7 @@ impl ChatView {
                 this.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0x16a34a))
+                        .text_color(theme::success_text())
                         .child(Label::new(notice)),
                 )
             })
@@ -1402,9 +1870,9 @@ impl ChatView {
                 h_flex().gap_2().pt_2().child(
                     Button::new("ai-config-save")
                         .label(if self.ai_saving {
-                            "Saving…"
+                            i18n::t("Saving…")
                         } else {
-                            "Save AI settings"
+                            i18n::t("Save AI settings")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.save_ai_settings(cx)

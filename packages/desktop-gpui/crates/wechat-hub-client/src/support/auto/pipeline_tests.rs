@@ -180,13 +180,7 @@ fn a3_welcome_sends_first_message_and_records_ledger() {
         .lock()
         .unwrap()
         .push(incoming("peer", "m1", "hello", "2026-01-01T00:00:01Z"));
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gate_configured(&hub),
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gate_configured(&hub), hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     let sends = hub.sends.lock().unwrap();
@@ -215,13 +209,7 @@ fn generated_reply_needs_review_never_retries() {
         .lock()
         .unwrap()
         .push(incoming("peer", "m1", "在吗", "2026-01-01T00:00:01Z"));
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gate_configured(&hub),
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gate_configured(&hub), hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     assert_eq!(hub.sends.lock().unwrap().len(), 1);
@@ -250,13 +238,7 @@ fn human_keyword_moves_thread_to_human_without_sending() {
         "我要投诉你们",
         "2026-01-01T00:00:01Z",
     ));
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gate_configured(&hub),
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gate_configured(&hub), hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     assert!(hub.sends.lock().unwrap().is_empty());
@@ -285,46 +267,10 @@ fn human_pause_blocks_automatic_reply() {
         .lock()
         .unwrap()
         .push(incoming("peer", "m1", "hi", "2026-01-01T00:00:01Z"));
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gate_configured(&hub),
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gate_configured(&hub), hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     assert!(hub.sends.lock().unwrap().is_empty());
-    auto.stop();
-}
-
-#[test]
-fn send_gate_disabled_blocks_direct_send_and_keeps_ai_waiting() {
-    let (store, _dir) = temp_store();
-    save_support_rules(&store, "acct", base_doc());
-    mark_support(&store, "peer");
-    let hub = Arc::new(FakeHub::with_ai("好的"));
-    hub.messages
-        .lock()
-        .unwrap()
-        .push(incoming("peer", "m1", "在吗", "2026-01-01T00:00:01Z"));
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gate_configured(&hub),
-        hub.clone(),
-        crate::support::SendGate::new(false),
-    );
-    auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
-    auto.wake();
-    // No hub send occurs; the generation ran but the send gate blocked it.
-    assert!(hub.sends.lock().unwrap().is_empty());
-    let records = crate::support::records::load_auto_records(&store, "acct");
-    assert!(
-        records
-            .iter()
-            .any(|record| record.kind == "auto_reply" && record.reason == "send_disabled")
-    );
     auto.stop();
 }
 
@@ -340,13 +286,7 @@ fn ai_not_configured_gate_holds_incoming_without_ai_or_send() {
         .push(incoming("peer", "m1", "在吗", "2026-01-01T00:00:01Z"));
     // Configured gate starts closed (no config read happened): fail-closed.
     let gates = Arc::new(crate::support::ai_config_gate::SupportAiGateCache::new());
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gates,
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gates, hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     assert_eq!(hub.ai_calls.load(Ordering::Relaxed), 0);
@@ -366,13 +306,7 @@ fn ai_gate_reopens_after_config_refresh_and_recheck_waiting_sends() {
         .unwrap()
         .push(incoming("peer", "m1", "在吗", "2026-01-01T00:00:01Z"));
     let gates = Arc::new(crate::support::ai_config_gate::SupportAiGateCache::new());
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gates.clone(),
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gates.clone(), hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     // Closed gate: held for AI, nothing sent.
@@ -397,13 +331,7 @@ fn human_keyword_on_fetched_message_moves_to_human() {
         .lock()
         .unwrap()
         .push(incoming("peer", "m1", "我要投诉", "2026-01-01T00:00:01Z"));
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gate_configured(&hub),
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gate_configured(&hub), hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     assert!(hub.sends.lock().unwrap().is_empty());
@@ -430,13 +358,7 @@ fn a5_fallback_sends_the_fallback_text_after_generation_failure() {
         .lock()
         .unwrap()
         .push(incoming("peer", "m1", "在吗", "2026-01-01T00:00:01Z"));
-    let auto = SupportAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gate_configured(&hub),
-        hub.clone(),
-        crate::support::SendGate::new(true),
-    );
+    let auto = SupportAuto::new("acct", store.clone(), gate_configured(&hub), hub.clone());
     auto.note_incoming(PendingIncoming::new("peer", "Alice", "m1", now_millis()));
     auto.wake();
     let sends = hub.sends.lock().unwrap();

@@ -236,6 +236,18 @@ pub(crate) fn inspect(c: &Connection, database: &str) -> Result<SchemaReport> {
     {
         caps.push("voice".into());
     }
+    if has("SnsTimeLine", &["tid", "user_name", "content"])
+        && has(
+            "SnsMainTimeLineBreakFlag",
+            &["tid_heigh_bit", "tid_low_bit", "break_flag"],
+        )
+        && has(
+            "SnsUserTimeLineBreakFlagV2",
+            &["tid_heigh_bit", "tid_low_bit", "break_flag", "user_name"],
+        )
+    {
+        caps.push("moments".into());
+    }
     if has("Name2Id", &["user_name"])
         && tables.iter().filter(|t| message_table(&t.name)).any(|t| {
             [

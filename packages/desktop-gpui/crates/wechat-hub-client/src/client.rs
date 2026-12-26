@@ -10,6 +10,7 @@ use crate::{
         ContactDiscovery, ContactLookupResponse, ContactPrivacySettings, ContactRequest,
         ContactRequestPage, FriendRequestList, FriendRequestPreflight, GroupDetail, GroupMember,
         GroupSummary, ListResponse, LoginAttempt, MediaJob, MediaLookupItem, Message,
+        MessageTranscript, MessageTranslation, MessageTranslationRemoval, Moment, MomentPage,
         OpenClawConfig, Operation, OwnedMediaSource, PurgedMediaCache, SendIntent, SendTextOptions,
         Thread, WechatEvent,
     },
@@ -46,6 +47,26 @@ impl std::fmt::Display for HubApiError {
 }
 
 impl std::error::Error for HubApiError {}
+
+/// True when the error chain wraps a transport failure from the HTTP client
+/// (connection refused, timeout, response decoding) rather than a structured
+/// hub API error. Callers can show a connection hint without exposing URLs.
+pub fn is_transport_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some())
+}
+
+/// Returns the HTTP status when a transport error came from a non-success
+/// response (for example `error_for_status`). Connection and decoding
+/// failures carry no status.
+pub fn transport_error_status(error: &anyhow::Error) -> Option<u16> {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .find_map(|error| error.status())
+        .map(|status| status.as_u16())
+}
 
 fn success_or_error(
     response: reqwest::blocking::Response,
@@ -157,7 +178,22 @@ impl HubClient {
         idempotency_key: Option<&str>,
         context: &str,
     ) -> Result<T> {
+        self.send_json_with_timeout(method, path, body, idempotency_key, context, None)
+    }
+
+    fn send_json_with_timeout<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        idempotency_key: Option<&str>,
+        context: &str,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
         let mut request = self.request_builder(method, path)?;
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(key) = idempotency_key {
             request = request.header("Idempotency-Key", key);
         }
@@ -223,6 +259,84 @@ impl HubClient {
         Ok(page.items)
     }
 
+    /// Asks WeChat to turn a voice note into text. A transcript already saved
+    /// with the message is returned without another request.
+    pub fn transcribe_message(&self, account: &str, message: &str) -> Result<MessageTranscript> {
+        let path = format!(
+            "accounts/{}/messages/{}/transcript",
+            seg(account),
+            seg(message)
+        );
+        // Transcription can wait up to a minute for WeChat, so allow it more
+        // than the client's usual request timeout.
+        self.send_json_with_timeout(
+            Method::POST,
+            &path,
+            None,
+            None,
+            "transcribe voice message",
+            Some(Duration::from_secs(75)),
+        )
+    }
+
+    /// Asks WeChat to translate a message into `to` and returns the saved
+    /// translation.
+    pub fn translate_message(
+        &self,
+        account: &str,
+        message: &str,
+        to: &str,
+    ) -> Result<MessageTranslation> {
+        let path = format!(
+            "accounts/{}/messages/{}/translation",
+            seg(account),
+            seg(message)
+        );
+        let body = serde_json::json!({ "to": to });
+        self.send_json(Method::POST, &path, Some(&body), None, "translate message")
+    }
+
+    /// Removes the translation saved with a message.
+    pub fn clear_message_translation(
+        &self,
+        account: &str,
+        message: &str,
+    ) -> Result<MessageTranslationRemoval> {
+        let path = format!(
+            "accounts/{}/messages/{}/translation",
+            seg(account),
+            seg(message)
+        );
+        self.send_json(
+            Method::DELETE,
+            &path,
+            None,
+            None,
+            "clear message translation",
+        )
+    }
+
+    /// Asks the hub to recall a message this account sent. The hub returns an
+    /// operation before WeChat confirms the recall; poll it with
+    /// [`HubClient::get_operation`].
+    pub fn recall_message(
+        &self,
+        account: &str,
+        message: &str,
+        server_id: &str,
+    ) -> Result<Operation> {
+        let path = format!("accounts/{}/messages/{}/recall", seg(account), seg(message));
+        let body = serde_json::json!({ "serverId": server_id });
+        let key = Self::idempotency();
+        self.send_json(
+            Method::POST,
+            &path,
+            Some(&body),
+            Some(&key),
+            "recall message",
+        )
+    }
+
     pub fn send_text(&self, account: &str, thread: &str, text: &str) -> Result<SendIntent> {
         self.send_text_with(account, thread, text, SendTextOptions::default())
     }
@@ -269,11 +383,11 @@ impl HubClient {
                 "qrRefresh": { "mode": "auto", "maxRefreshes": 3 },
                 "allowQr": true,
                 "forceQr": false,
-                "timeoutSeconds": 300,
+                "timeoutSeconds": 900,
                 "computerName": "Vane",
             }))
-            .send()?
-            .error_for_status()?;
+            .send()?;
+        let response = success_or_error(response, "start login")?;
         Ok(response.json()?)
     }
 
@@ -428,12 +542,15 @@ impl HubClient {
     }
 
     pub fn create_account(&self, alias: &str) -> Result<AccountSummary> {
-        let value: serde_json::Value = self.post_json(
-            "accounts",
-            &serde_json::json!({ "alias": alias }),
-            None,
-            "create account",
-        )?;
+        // The hub rejects an empty alias string; omit the field to let it
+        // generate an ID-only account instead.
+        let alias = alias.trim();
+        let body = if alias.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "alias": alias })
+        };
+        let value: serde_json::Value = self.post_json("accounts", &body, None, "create account")?;
         if let Some(item) = value.get("item").filter(|item| !item.is_null()) {
             return serde_json::from_value(item.clone()).context("invalid account response");
         }
@@ -763,6 +880,33 @@ impl HubClient {
         )
     }
 
+    pub fn get_avatar(&self, account: &str, username: &str) -> Result<Option<Vec<u8>>> {
+        const MAX_AVATAR_BYTES: u64 = 4 * 1024 * 1024;
+        let response = self
+            .get(&format!(
+                "accounts/{}/avatars/{}",
+                seg(account),
+                seg(username)
+            ))?
+            .send()
+            .context("get avatar")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = success_or_error(response, "get avatar")?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_AVATAR_BYTES)
+        {
+            bail!("avatar exceeds the 4 MiB limit");
+        }
+        let bytes = response.bytes().context("read avatar")?;
+        if bytes.len() as u64 > MAX_AVATAR_BYTES {
+            bail!("avatar exceeds the 4 MiB limit");
+        }
+        Ok(Some(bytes.to_vec()))
+    }
+
     pub fn get_operation(&self, account: &str, operation_id: &str) -> Result<Operation> {
         self.get_json(
             &format!("accounts/{}/operations/{}", seg(account), seg(operation_id)),
@@ -867,6 +1011,56 @@ impl HubClient {
             &format!("accounts/{}/contact-requests/{}", seg(account), seg(id)),
             "read contact request",
         )
+    }
+
+    /// Reads one page of stored Moments posts, newest first.
+    pub fn list_moments(
+        &self,
+        account: &str,
+        author: Option<&str>,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<MomentPage> {
+        let limit = limit.clamp(1, 100).to_string();
+        let path = format!(
+            "accounts/{}/moments{}",
+            seg(account),
+            query(&[
+                ("author", author.unwrap_or("")),
+                ("before", before.unwrap_or("")),
+                ("limit", limit.as_str()),
+            ])
+        );
+        self.get_json(&path, "list moments")
+    }
+
+    /// Reads one stored Moments post by its ID.
+    pub fn get_moment(&self, account: &str, id: &str) -> Result<Moment> {
+        self.get_json(
+            &format!("accounts/{}/moments/{}", seg(account), seg(id)),
+            "read moment",
+        )
+    }
+
+    /// Reads cached bytes for one photo or video of a Moments post.
+    /// `variant` is `thumb` or `full`.
+    pub fn moment_media_content(
+        &self,
+        account: &str,
+        id: &str,
+        index: usize,
+        variant: &str,
+    ) -> Result<Vec<u8>> {
+        let path = format!(
+            "accounts/{}/moments/{}/media/{}/content{}",
+            seg(account),
+            seg(id),
+            index,
+            query(&[("variant", variant)])
+        );
+        let response = self.get(&path)?.send().context("get moment media")?;
+        let response = success_or_error(response, "get moment media")?;
+        Ok(response.bytes().context("read moment media")?.to_vec())
     }
 
     pub fn accept_contact_request(
@@ -1276,6 +1470,166 @@ mod tests {
     }
 
     #[test]
+    fn message_result_paths_encode_identifiers_and_bodies() {
+        let (base, requests) = serve_raw(vec![
+            (
+                "200 OK",
+                "application/json",
+                br#"{"provider":"wechat","status":"done","text":"hello"}"#.to_vec(),
+            ),
+            (
+                "200 OK",
+                "application/json",
+                r#"{"provider":"wechat","text":"你好","to":"zh_CN"}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "200 OK",
+                "application/json",
+                br#"{"messageId":"m/id"}"#.to_vec(),
+            ),
+        ]);
+        let client = test_client(&base);
+        let transcript = client
+            .transcribe_message("a b", "m/id")
+            .expect("transcript");
+        assert_eq!(transcript.provider, "wechat");
+        assert_eq!(transcript.status, "done");
+        assert_eq!(transcript.text, "hello");
+        let translation = client
+            .translate_message("a b", "m/id", "zh_CN")
+            .expect("translation");
+        assert_eq!(translation.provider, "wechat");
+        assert_eq!(translation.text, "你好");
+        assert_eq!(translation.to, "zh_CN");
+        let removal = client
+            .clear_message_translation("a b", "m/id")
+            .expect("removal");
+        assert_eq!(removal.message_id, "m/id");
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].route,
+            "POST /v1/accounts/a%20b/messages/m%2Fid/transcript"
+        );
+        assert_eq!(
+            captured[1].route,
+            "POST /v1/accounts/a%20b/messages/m%2Fid/translation"
+        );
+        assert_eq!(
+            captured[2].route,
+            "DELETE /v1/accounts/a%20b/messages/m%2Fid/translation"
+        );
+        for request in captured.iter() {
+            assert!(
+                request
+                    .headers
+                    .to_lowercase()
+                    .contains("authorization: bearer ")
+            );
+        }
+        let body: serde_json::Value = serde_json::from_slice(&captured[1].body).expect("json body");
+        assert_eq!(body, serde_json::json!({ "to": "zh_CN" }));
+        assert!(captured[0].body.is_empty());
+        assert!(captured[2].body.is_empty());
+    }
+
+    #[test]
+    fn avatar_fetch_encodes_identifiers_and_returns_none_when_missing() {
+        let (base, requests) = serve_raw(vec![
+            ("200 OK", "image/png", vec![1, 2, 3]),
+            (
+                "404 Not Found",
+                "application/json",
+                br#"{"error":"not_found"}"#.to_vec(),
+            ),
+        ]);
+        let client = test_client(&base);
+        assert_eq!(
+            client
+                .get_avatar("a b", "wxid/avatar")
+                .expect("avatar bytes"),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(
+            client
+                .get_avatar("a b", "wxid/avatar")
+                .expect("missing avatar"),
+            None
+        );
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].route,
+            "GET /v1/accounts/a%20b/avatars/wxid%2Favatar"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .to_lowercase()
+                .contains("authorization: bearer ")
+        );
+        assert_eq!(captured[1].route, captured[0].route);
+    }
+
+    #[test]
+    fn create_account_omits_blank_alias() {
+        let (base, requests) = serve_raw(vec![
+            (
+                "201 Created",
+                "application/json",
+                br#"{"id":"account-1","authenticated":false}"#.to_vec(),
+            ),
+            (
+                "201 Created",
+                "application/json",
+                br#"{"id":"account-2","alias":"work","authenticated":false}"#.to_vec(),
+            ),
+        ]);
+        let client = test_client(&base);
+        let generated = client.create_account("  ").expect("create without alias");
+        assert_eq!(generated.id, "account-1");
+        let named = client.create_account(" work ").expect("create with alias");
+        assert_eq!(named.alias.as_deref(), Some("work"));
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured[0].route, "POST /v1/accounts");
+        let first: serde_json::Value =
+            serde_json::from_slice(&captured[0].body).expect("json body");
+        assert_eq!(first, serde_json::json!({}));
+        let second: serde_json::Value =
+            serde_json::from_slice(&captured[1].body).expect("json body");
+        assert_eq!(second, serde_json::json!({ "alias": "work" }));
+    }
+
+    #[test]
+    fn recall_message_posts_exact_server_id_with_idempotency_key() {
+        let (base, requests) = serve_raw(vec![(
+            "202 Accepted",
+            "application/json",
+            br#"{"id":"op-1","kind":"message_recall","state":"queued","result":{}}"#.to_vec(),
+        )]);
+        let operation = test_client(&base)
+            .recall_message("a b", "m/id", "9007199254740993")
+            .expect("recall operation");
+        assert_eq!(operation.id, "op-1");
+        assert_eq!(operation.kind, "message_recall");
+        assert_eq!(operation.state, "queued");
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].route,
+            "POST /v1/accounts/a%20b/messages/m%2Fid/recall"
+        );
+        let headers = captured[0].headers.to_lowercase();
+        let idempotency = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("idempotency-key:"))
+            .map(str::trim)
+            .unwrap_or_default();
+        assert!(!idempotency.is_empty());
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).expect("json body");
+        assert_eq!(body, serde_json::json!({ "serverId": "9007199254740993" }));
+    }
+
+    #[test]
     fn media_content_rejects_external_urls() {
         let client = HubClient::new("http://127.0.0.1:18765/", &"k".repeat(40)).expect("client");
         assert!(client.media_content("https://cdn.example/a").is_err());
@@ -1518,5 +1872,77 @@ mod tests {
             .expect("json fallback");
         assert_eq!(content, "Full reply");
         assert_eq!(deltas, vec!["Full reply"]);
+    }
+
+    #[test]
+    fn moments_query_encodes_author_cursor_and_reads_page() {
+        let (base, requests) = serve_raw(vec![(
+            "200 OK",
+            "application/json",
+            br#"{"items":[{"id":"101","author":"wxid_a","authorName":"Alice","createdAt":1700000000,"text":"Hello","kind":"images","media":[{"index":0,"kind":"image","width":1080,"height":1440,"full":true}],"likes":[],"comments":[]}],"next":"100"}"#.to_vec(),
+        )]);
+        let page = test_client(&base)
+            .list_moments("a b", Some("wxid/a"), Some("100"), 500)
+            .expect("moments");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].author_name.as_deref(), Some("Alice"));
+        assert_eq!(page.items[0].media[0].width, Some(1080));
+        assert_eq!(page.next.as_deref(), Some("100"));
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].route,
+            "GET /v1/accounts/a%20b/moments?author=wxid%2Fa&before=100&limit=100"
+        );
+        assert!(captured[0].headers.contains("authorization: Bearer"));
+    }
+
+    #[test]
+    fn moment_media_returns_bytes_and_keeps_structured_errors() {
+        let (base, requests) = serve_raw(vec![
+            ("200 OK", "image/jpeg", vec![0xff, 0xd8, 0xff, 1, 2, 3]),
+            (
+                "404 Not Found",
+                "application/json",
+                br#"{"error":{"code":"media_not_cached"}}"#.to_vec(),
+            ),
+        ]);
+        let client = test_client(&base);
+        let bytes = client
+            .moment_media_content("a b", "101/2", 3, "thumb")
+            .expect("media bytes");
+        assert_eq!(bytes, vec![0xff, 0xd8, 0xff, 1, 2, 3]);
+        let error = client
+            .moment_media_content("a b", "101", 3, "full")
+            .unwrap_err();
+        let api = error.downcast_ref::<HubApiError>().expect("hub error");
+        assert_eq!(api.status, 404);
+        assert_eq!(api.code.as_deref(), Some("media_not_cached"));
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].route,
+            "GET /v1/accounts/a%20b/moments/101%2F2/media/3/content?variant=thumb"
+        );
+        assert_eq!(
+            captured[1].route,
+            "GET /v1/accounts/a%20b/moments/101/media/3/content?variant=full"
+        );
+    }
+
+    #[test]
+    fn status_errors_expose_status_without_raw_endpoints() {
+        let (base, _requests) = serve_raw(vec![(
+            "409 Conflict",
+            "application/json",
+            br#"{"error":{"code":"operation_in_progress"}}"#.to_vec(),
+        )]);
+        let error = test_client(&base)
+            .get_login_attempt("account-13558291700070625418", "attempt-1")
+            .expect_err("status error");
+        assert!(error.downcast_ref::<HubApiError>().is_none());
+        assert!(is_transport_error(&error));
+        assert_eq!(transport_error_status(&error), Some(409));
+        let raw = format!("{error:#}");
+        assert!(raw.contains("http://127.0.0.1"));
+        assert!(raw.contains("account-13558291700070625418"));
     }
 }

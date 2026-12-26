@@ -6,7 +6,6 @@
 //! The GPUI app is a single desktop process, so the browser frontend's
 //! leader-election layer is not needed: this worker is the only executor.
 
-use super::SendGate;
 use super::ai_config_gate::SupportAiGateCache;
 use super::auto::{PendingIncoming, SupportAuto, SupportHub};
 use super::friend_auto::{FRIEND_AUTO_POLL_INTERVAL_MS, FriendAuto};
@@ -58,14 +57,12 @@ impl SupportAutomation {
     /// Starts the worker for one account plus the friend-request poll thread.
     ///
     /// `gates` is the same cache the UI reads and refreshes, so an AI settings
-    /// change is seen by the worker without a second HTTP read. `send_gate` is
-    /// the PoC send opt-in (`GPUI_POC_SEND`) applied to every automatic send.
+    /// change is seen by the worker without a second HTTP read.
     pub fn start(
         account: impl Into<String>,
         hub_trait: Arc<dyn SupportHub>,
         store: SupportStore,
         gates: Arc<SupportAiGateCache>,
-        send_gate: SendGate,
     ) -> Self {
         let account = account.into();
         // Prime the AI gate before any arrival asks; a failed read keeps the
@@ -78,22 +75,19 @@ impl SupportAutomation {
                 gates.refresh(&account, None);
             }
         }
-        let auto = SupportAuto::new_with_send_gate(
+        let auto = SupportAuto::new(
             account.clone(),
             store.clone(),
             gates.clone(),
             hub_trait.clone(),
-            send_gate.clone(),
         );
-        let groups = GroupAuto::new_with_send_gate(
+        let groups = GroupAuto::new(
             account.clone(),
             store.clone(),
             gates.clone(),
             hub_trait.clone(),
-            send_gate.clone(),
         );
-        let friends =
-            FriendAuto::new_with_send_gate(account.clone(), store.clone(), hub_trait, send_gate);
+        let friends = FriendAuto::new(account.clone(), store.clone(), hub_trait);
 
         let (sender, receiver) = smol::channel::unbounded::<SupportCommand>();
         let stop = Arc::new(AtomicBool::new(false));

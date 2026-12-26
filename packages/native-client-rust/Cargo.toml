@@ -31,6 +31,11 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 zeroize = "1"
 
+# Keep panic file/line info without full debug symbols so local checks and
+# tests link faster and target/ stays smaller.
+[profile.dev]
+debug = "line-tables-only"
+
 # Encrypted-profile fixtures retain production KDF parameters. Optimize their
 # cryptographic work while keeping the test profile's debug assertions/checks.
 [profile.test]

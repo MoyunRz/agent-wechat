@@ -694,7 +694,6 @@ pub struct GroupAuto {
     store: SupportStore,
     gates: Arc<SupportAiGateCache>,
     hub: Arc<dyn SupportHub>,
-    send_gate: super::SendGate,
     /// Idempotency keys already submitted by this instance (bounded per
     /// account lifetime instead of a process-wide static).
     attempted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -707,22 +706,11 @@ impl GroupAuto {
         gates: Arc<SupportAiGateCache>,
         hub: Arc<dyn SupportHub>,
     ) -> Self {
-        Self::new_with_send_gate(account, store, gates, hub, super::SendGate::from_env())
-    }
-
-    pub fn new_with_send_gate(
-        account: impl Into<String>,
-        store: SupportStore,
-        gates: Arc<SupportAiGateCache>,
-        hub: Arc<dyn SupportHub>,
-        send_gate: super::SendGate,
-    ) -> Self {
         Self {
             account: account.into(),
             store,
             gates,
             hub,
-            send_gate,
             attempted: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
@@ -1059,16 +1047,6 @@ impl GroupAuto {
             mentions,
             idempotency_key: Some(intent_key.clone()),
         };
-        if !self.send_gate.enabled() {
-            self.record_group_action(
-                group_id,
-                thread_name,
-                message_id,
-                "skipped",
-                "send_disabled",
-            );
-            return;
-        }
         let intent = match self.hub.send_text(group_id, &final_text, options) {
             Ok(intent) => intent,
             Err(_) => {

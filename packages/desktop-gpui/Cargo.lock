@@ -206,6 +206,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
+ "embed-resource",
  "fs2",
  "gpui-kit",
  "image",
@@ -213,6 +214,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol",
+ "sys-locale",
  "tempfile",
  "tray-icon",
  "wechat-hub-client",

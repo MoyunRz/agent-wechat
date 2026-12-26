@@ -37,7 +37,7 @@
   --bubble-out-shadow: 0 3px 12px color-mix(in srgb, var(--accent) 24%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.16);
   --surface-muted: rgba(255, 255, 255, 0.08);
   --surface-muted-strong: rgba(255, 255, 255, 0.14);
-  --bubble-font-size: 13.5px;
+  --bubble-font-size: 18px;
   --success: #34d399;
   --success-text: #86efac;
   --warning: #fbbf24;

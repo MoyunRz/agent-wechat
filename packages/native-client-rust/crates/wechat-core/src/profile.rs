@@ -367,6 +367,17 @@ pub(crate) fn normalized_message(
     if let Some((_, body)) = forwarded {
         text = Some(body);
     }
+    let voice_duration_ms = (msg.message_type == 34)
+        .then(|| {
+            crate::media::voice::parse_voice_xml(
+                msg.content.text.as_deref().unwrap_or_default(),
+                msg.peer.as_deref(),
+            )
+            .and_then(|meta| meta.voice_length_ms)
+            .filter(|duration| *duration > 0)
+        })
+        .flatten();
+    let saved_results = crate::message_results::saved_results(&msg)?;
     // System notices may carry a transport peer in the official row. That
     // peer is not the author of the notice. Recall normalization separately
     // restores an original author only when its own evidence establishes one.
@@ -378,6 +389,14 @@ pub(crate) fn normalized_message(
             .map(|out| if out { "outgoing" } else { "incoming" })
     };
     let mut value = json!({"id":message_id(&msg.id)?,"accountId":account,"threadId":thread,"peerId":thread,"serverId":msg.server_message_id,"senderId":sender,"direction":direction,"type":msg.message_type,"appMessageType":app_type,"quote":quote,"link":link,"body":text,"createdAt":created,"mentions":mentions(msg.source.text.as_deref(),own),"media":[],"version":generation,"projection":"official-profile"});
+    if let Some(object) = value.as_object_mut() {
+        if let Some(duration) = voice_duration_ms {
+            object.insert("voiceDurationMs".to_owned(), serde_json::json!(duration));
+        }
+        for (key, saved) in saved_results {
+            object.insert(key, saved);
+        }
+    }
     if let Some(location) = location {
         value["location"] = serde_json::to_value(location)?;
     }
@@ -463,6 +482,45 @@ mod tests {
                 && control["direction"].is_null()
         );
     }
+
+    #[test]
+    fn voice_messages_expose_their_saved_duration() {
+        use wechat_profile::{DecodeState, DecodedField, Message};
+        let field = |text| DecodedField {
+            text,
+            state: DecodeState::Utf8,
+            compression_flag: None,
+        };
+        let mut message = Message {
+            id: SourceMessageId {
+                database: "message/message_0.db".into(),
+                table: "Msg_example".into(),
+                local_id: "7".into(),
+            },
+            server_message_id: Some("7007".into()),
+            server_id_signed: Some("7007".into()),
+            peer: Some("peer".into()),
+            sender: Some("peer".into()),
+            outgoing: Some(false),
+            message_type: 34,
+            local_type: "34".into(),
+            create_time: 100,
+            sort_seq: None,
+            content: field(Some(
+                "<msg><voicemsg length='4096' voicelength='55000' voiceformat='4'/></msg>".into(),
+            )),
+            source: field(None),
+            raw_fields: Default::default(),
+        };
+        let value = normalized_message("example", message.clone(), Some("self"), "1").unwrap();
+        assert_eq!(value["voiceDurationMs"], 55_000);
+        assert!(value["body"].is_null());
+
+        message.content.text = Some("<msg><voicemsg length='4096'/></msg>".into());
+        let without_duration = normalized_message("example", message, Some("self"), "1").unwrap();
+        assert!(without_duration.get("voiceDurationMs").is_none());
+    }
+
     #[test]
     fn mentions_use_exact_direct_source_ids() {
         assert_eq!(

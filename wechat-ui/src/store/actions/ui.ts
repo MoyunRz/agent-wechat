@@ -12,7 +12,9 @@ import { getState, setMessages, setThreads, setUi } from '../state'
 import { loadThreads, selectThread } from './threads'
 
 export const UI_SETTINGS_KEY = 'vane.wechat.ui-settings'
-export const DEFAULT_BUBBLE_FONT_SIZE = 13.5
+export const DEFAULT_BUBBLE_FONT_SIZE = 18
+const BUBBLE_STYLE_VERSION = 1
+const LEGACY_DEFAULT_BUBBLE_FONT_SIZE = 13.5
 /** Default time an incoming toast stays on screen, adjustable in settings. */
 export const DEFAULT_TOAST_DURATION = 4200
 /** Maximum number of toast cards stacked at once. */
@@ -138,6 +140,7 @@ export function loadUiSettings(): StoredUiSettings {
     const parsed = JSON.parse(raw) as {
       themeId?: unknown
       bubbleFontSize?: unknown
+      bubbleStyleVersion?: unknown
       themeMode?: unknown
       bubbleInColor?: unknown
       bubbleOutColor?: unknown
@@ -150,13 +153,17 @@ export function loadUiSettings(): StoredUiSettings {
     const size = typeof parsed.bubbleFontSize === 'number' && Number.isFinite(parsed.bubbleFontSize)
       ? Math.min(18, Math.max(12, parsed.bubbleFontSize))
       : DEFAULT_BUBBLE_FONT_SIZE
+    const hasBubbleStyleVersion = Object.prototype.hasOwnProperty.call(parsed, 'bubbleStyleVersion')
+    const bubbleFontSize = !hasBubbleStyleVersion && size === LEGACY_DEFAULT_BUBBLE_FONT_SIZE
+      ? DEFAULT_BUBBLE_FONT_SIZE
+      : size
     const themeMode = parsed.themeMode === 'light' ? 'light' : 'dark'
     const toastDuration = typeof parsed.toastDurationMs === 'number' && Number.isFinite(parsed.toastDurationMs)
       ? Math.min(30_000, Math.max(2_000, parsed.toastDurationMs))
       : DEFAULT_TOAST_DURATION
     return {
       themeId,
-      bubbleFontSize: size,
+      bubbleFontSize,
       themeMode,
       bubbleInColor: normalizeHexColor(parsed.bubbleInColor),
       bubbleOutColor: normalizeHexColor(parsed.bubbleOutColor),
@@ -213,6 +220,7 @@ export function persistUiSettings(): void {
     window.localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify({
       themeId: ui.themeId,
       bubbleFontSize: ui.bubbleFontSize,
+      bubbleStyleVersion: BUBBLE_STYLE_VERSION,
       themeMode: ui.themeMode,
       bubbleInColor: ui.bubbleInColor,
       bubbleOutColor: ui.bubbleOutColor,

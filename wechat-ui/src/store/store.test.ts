@@ -284,6 +284,17 @@ describe('loadUiSettings', () => {
     expect(load(null)).toBe(DEFAULT_BUBBLE_FONT_SIZE)
   })
 
+  it('migrates the legacy default bubble size but preserves versioned values', () => {
+    window.localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify({ bubbleFontSize: 13.5 }))
+    expect(loadUiSettings().bubbleFontSize).toBe(DEFAULT_BUBBLE_FONT_SIZE)
+
+    window.localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify({
+      bubbleStyleVersion: 1,
+      bubbleFontSize: 13.5,
+    }))
+    expect(loadUiSettings().bubbleFontSize).toBe(13.5)
+  })
+
   it('clamps the toast duration to 2000..30000 ms', () => {
     const load = (value: unknown) => {
       window.localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify({ toastDurationMs: value }))
@@ -328,6 +339,7 @@ describe('ui settings store and persistence', () => {
       'bubbleFontSize',
       'bubbleInColor',
       'bubbleOutColor',
+      'bubbleStyleVersion',
       'themeId',
       'themeMode',
       'toastDurationMs',
@@ -426,6 +438,7 @@ describe('ui settings store and persistence', () => {
     expect(JSON.parse(window.localStorage.getItem(UI_SETTINGS_KEY) as string)).toEqual({
       themeId: 'green',
       bubbleFontSize: 14,
+      bubbleStyleVersion: 1,
       themeMode: 'light',
       bubbleInColor: '#111111',
       bubbleOutColor: '#222222',

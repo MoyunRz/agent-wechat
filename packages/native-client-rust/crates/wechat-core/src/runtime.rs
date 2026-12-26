@@ -16,10 +16,17 @@ mod groups;
 mod incoming_groups;
 #[path = "logout.rs"]
 mod logout;
+#[path = "message_results.rs"]
+pub(crate) mod message_results;
 #[path = "metadata.rs"]
 pub(crate) mod metadata;
+pub use message_results::*;
+#[path = "message_translations.rs"]
+mod message_translations;
 #[path = "outgoing_recall.rs"]
 mod outgoing_recall;
+#[path = "voice_transcripts.rs"]
+mod voice_transcripts;
 pub use wechat_protocol::GroupMutation;
 #[path = "sync_projection.rs"]
 mod sync_projection;
@@ -142,6 +149,7 @@ pub struct CoreShared {
     pub(crate) cursor_vault: Arc<Vault>,
     pub(crate) password_proofs: Mutex<BTreeMap<String, String>>,
     pub(crate) recall_sync_cache: Mutex<BTreeMap<String, crate::recall_evidence::RecallSyncCache>>,
+    pub(crate) silent_notes: Mutex<BTreeMap<String, std::collections::HashSet<String>>>,
     pub(crate) catalog_cache: Mutex<crate::pagination::CatalogRowsCache>,
     pub(crate) profile_readers:
         Mutex<BTreeMap<String, (std::time::Instant, wechat_profile::OwnedReaderCache)>>,
@@ -334,7 +342,9 @@ fn saved_trust_rejected(error: &anyhow::Error) -> bool {
         || ServiceRejected::find(error)
             == Some(&ServiceRejected::new(Service::SavedDeviceLogin, -2017))
 }
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .context("account worker stopped")?
@@ -448,6 +458,7 @@ impl Core {
                 cursor_vault: Arc::new(cursor_vault),
                 password_proofs: Mutex::new(BTreeMap::new()),
                 recall_sync_cache: Mutex::new(BTreeMap::new()),
+                silent_notes: Mutex::new(BTreeMap::new()),
                 catalog_cache: Mutex::new(crate::pagination::CatalogRowsCache::default()),
                 profile_readers: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
@@ -580,6 +591,9 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("profile reader unavailable"))?
             .remove(account);
+        if let Ok(mut notes) = self.silent_notes.lock() {
+            notes.remove(account);
+        }
         self.read_pools
             .lock()
             .map_err(|_| anyhow::anyhow!("read pool unavailable"))?
@@ -865,6 +879,9 @@ impl Core {
     }
     pub fn disconnect(&self, account: &str) -> Result<()> {
         self.stop_native_account(account);
+        if let Ok(mut notes) = self.silent_notes.lock() {
+            notes.remove(account);
+        }
         self.fence_call_authority(account);
         self.store.clear_runtime(account, "validated-generation")?;
         if let Ok(map) = self.cancels.lock() {

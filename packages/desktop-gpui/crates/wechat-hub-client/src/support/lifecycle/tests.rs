@@ -8,9 +8,7 @@ use crate::models::{
     GroupMember, GroupSummary, ListResponse, Message, MessageMentions, Operation, SendIntent,
     SendTextOptions, Thread,
 };
-use crate::support::SendGate;
 use crate::support::ai_config_gate::SupportAiGateCache;
-use crate::support::records::load_auto_records;
 use crate::support::rules::{
     SupportGroupRange, SupportGroupRule, SupportGroupScope, SupportRulesDocument,
     SupportThreadOverride, save_support_rules,
@@ -225,15 +223,9 @@ fn incoming_message(thread_id: &str, id: &str, body: &str) -> Message {
     }
 }
 
-fn start_worker(store: &SupportStore, hub: Arc<FakeHub>, gate_enabled: bool) -> SupportAutomation {
+fn start_worker(store: &SupportStore, hub: Arc<FakeHub>) -> SupportAutomation {
     let gates = Arc::new(SupportAiGateCache::new());
-    SupportAutomation::start(
-        "acct",
-        hub,
-        store.clone(),
-        gates,
-        SendGate::new(gate_enabled),
-    )
+    SupportAutomation::start("acct", hub, store.clone(), gates)
 }
 
 #[test]
@@ -248,7 +240,7 @@ fn worker_processes_incoming_direct_message_to_send() {
         .unwrap()
         .push(incoming_message("peer", "m1", "请帮忙"));
 
-    let worker = start_worker(&store, hub.clone(), true);
+    let worker = start_worker(&store, hub.clone());
     assert!(worker.send(SupportCommand::Incoming(PendingIncoming::new(
         "peer",
         "Alice",
@@ -272,37 +264,6 @@ fn worker_processes_incoming_direct_message_to_send() {
 }
 
 #[test]
-fn worker_respects_disabled_send_gate() {
-    let (store, _dir) = temp_store();
-    save_support_rules(&store, "acct", base_doc());
-    mark_support(&store, "peer");
-    let hub = Arc::new(FakeHub::with_ai("自动回复"));
-    *hub.send_state.lock().unwrap() = "accepted".into();
-    hub.messages
-        .lock()
-        .unwrap()
-        .push(incoming_message("peer", "m1", "请帮忙"));
-
-    let worker = start_worker(&store, hub.clone(), false);
-    worker.send(SupportCommand::Incoming(PendingIncoming::new(
-        "peer",
-        "Alice",
-        "m1",
-        now_millis(),
-    )));
-    // Give the worker time to process, then confirm no send happened.
-    std::thread::sleep(Duration::from_millis(250));
-    assert!(hub.sends.lock().unwrap().is_empty());
-    let records = load_auto_records(&store, "acct");
-    assert!(
-        records
-            .iter()
-            .any(|record| record.reason == "send_disabled")
-    );
-    worker.stop();
-}
-
-#[test]
 fn worker_processes_group_incoming_to_send_with_mention() {
     let (store, _dir) = temp_store();
     save_support_rules(&store, "acct", base_doc());
@@ -313,7 +274,7 @@ fn worker_processes_group_incoming_to_send_with_mention() {
         .unwrap()
         .push(incoming_message("room@chatroom", "g1", "@me 你好"));
 
-    let worker = start_worker(&store, hub.clone(), true);
+    let worker = start_worker(&store, hub.clone());
     worker.send(SupportCommand::GroupIncoming {
         group_id: "room@chatroom".into(),
         thread_name: "Room".into(),
@@ -342,7 +303,7 @@ fn worker_rules_changed_scans_friend_requests() {
     save_support_rules(&store, "acct", doc);
 
     let hub = Arc::new(FakeHub::default());
-    let worker = start_worker(&store, hub.clone(), true);
+    let worker = start_worker(&store, hub.clone());
     // The friend poll thread seeds an empty baseline on its first pass.
     std::thread::sleep(Duration::from_millis(150));
     hub.friend_requests.lock().unwrap().push(FriendRequestItem {
@@ -369,7 +330,7 @@ fn worker_stops_cleanly_and_processes_no_more_commands() {
         .lock()
         .unwrap()
         .push(incoming_message("peer", "m1", "请帮忙"));
-    let worker = start_worker(&store, hub.clone(), true);
+    let worker = start_worker(&store, hub.clone());
     worker.stop();
     // After stop, sends fail and no task is started.
     std::thread::sleep(Duration::from_millis(80));
@@ -395,7 +356,7 @@ fn worker_marks_thread_human_after_failure_without_retry() {
         .lock()
         .unwrap()
         .push(incoming_message("peer", "m1", "请帮忙"));
-    let worker = start_worker(&store, hub.clone(), true);
+    let worker = start_worker(&store, hub.clone());
     worker.send(SupportCommand::Incoming(PendingIncoming::new(
         "peer",
         "Alice",

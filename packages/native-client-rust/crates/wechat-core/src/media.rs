@@ -33,6 +33,8 @@ mod identity;
 mod storage;
 #[path = "media_video.rs"]
 mod video;
+#[path = "media_voice.rs"]
+pub(crate) mod voice;
 
 use crate::account_network::AccountNetworkPermit as MediaAccountPermit;
 
@@ -121,6 +123,8 @@ enum DownloadPlan {
         server_id: u64,
         length: u32,
         inline: Option<Vec<u8>>,
+        #[serde(default)]
+        voice_format: Option<u32>,
         as_wav: bool,
     },
     CachedOnly,
@@ -2197,15 +2201,20 @@ impl Core {
                 server_id,
                 length,
                 inline,
+                voice_format,
                 as_wav,
             } => {
                 let mut bytes = inline
-                    .filter(|v| v.len() == length as usize)
+                    .filter(|v| voice::is_usable_inline_voice(v, length, voice_format))
                     .unwrap_or_default();
                 if bytes.is_empty() {
                     let mut state = self.account_state(account)?;
                     let mut renewed = false;
+                    let mut chunks = 0usize;
+                    let mut empty_chunks = 0u8;
                     while bytes.len() < length as usize {
+                        ensure!(chunks < 512, "media_integrity_failed");
+                        chunks += 1;
                         progress(bytes.len() as u64, Some(length as u64))?;
                         let fence = permit
                             .as_ref()
@@ -2241,15 +2250,28 @@ impl Core {
                             Err(error) => return Err(error),
                         };
                         ensure!(chunk.offset_matches, "media_integrity_failed");
+                        if chunk.bytes.is_empty() {
+                            empty_chunks = empty_chunks.saturating_add(1);
+                            if empty_chunks >= 3 {
+                                break;
+                            }
+                            continue;
+                        }
+                        empty_chunks = 0;
                         bytes.extend(chunk.bytes);
+                        ensure!(bytes.len() <= 16 * 1024 * 1024, "unsupported_voice_size");
                     }
                     self.save_state(account, &state)?;
                 }
-                let pcm = wechat_protocol::silk::decode(&bytes)?;
+                let early_eof = bytes.len() < length as usize;
+                let bytes = voice::normalize_encoded_voice(bytes, voice_format);
+                voice::validate_encoded_voice(&bytes, voice_format, early_eof, false)?;
+                let detected = voice::detect_voice_format(&bytes, voice_format);
                 official_writeback = Some(self.project_received_voice(account, id, &asset, &bytes));
                 if as_wav {
+                    let wav = voice::decode_voice_to_wav(&bytes, voice_format, || Ok(()))?;
                     (
-                        OwnedPayload::Bytes(wechat_protocol::silk::wav(&pcm)?),
+                        OwnedPayload::Bytes(wav),
                         "audio/wav".into(),
                         Some(MediaVariant::Normal),
                         None,
@@ -2257,7 +2279,7 @@ impl Core {
                 } else {
                     (
                         OwnedPayload::Bytes(bytes),
-                        "audio/silk".into(),
+                        detected.content_type().into(),
                         Some(MediaVariant::Encoded),
                         None,
                     )
@@ -2381,6 +2403,11 @@ impl Core {
                         .server_message_id
                         .as_deref()
                         .context("media_message_missing")?;
+                    let voice_format = voice::parse_voice_xml(
+                        message.content.text.as_deref().unwrap_or_default(),
+                        message.peer.as_deref(),
+                    )
+                    .and_then(|meta| meta.voice_format);
                     let shards = reader
                         .schemas()
                         .iter()
@@ -2397,8 +2424,7 @@ impl Core {
                             .native_inline(account, &message)?
                             .context("media_encoded_voice_missing")?,
                     };
-                    let wav =
-                        wechat_protocol::silk::wav(&wechat_protocol::silk::decode(&encoded)?)?;
+                    let wav = voice::decode_voice_to_wav(&encoded, voice_format, || Ok(()))?;
                     ensure!(wav.as_slice() == bytes.as_slice(), "media_integrity_failed");
                     Ok(encoded)
                 })();
@@ -2930,8 +2956,9 @@ fn validate_media_bytes(kind: MediaKind, bytes: &[u8]) -> Result<(String, Option
         }
         MediaKind::File => Ok(("application/octet-stream".into(), None)),
         MediaKind::Voice => {
-            wechat_protocol::silk::decode(bytes)?;
-            Ok(("audio/silk".into(), None))
+            let format = voice::detect_voice_format(bytes, None);
+            voice::validate_encoded_voice(bytes, None, false, false)?;
+            Ok((format.content_type().into(), None))
         }
     }
 }
@@ -3336,6 +3363,8 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                 .as_ref()
                 .context("media_server_id_missing")?
                 .parse()?;
+            let voice_format =
+                number(n.attribute("voiceformat")).and_then(|v| u32::try_from(v).ok());
             for (variant, as_wav) in [(MediaVariant::Normal, true), (MediaVariant::Encoded, false)]
             {
                 out.push((
@@ -3345,6 +3374,7 @@ fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<Discover
                         server_id,
                         length,
                         inline: None,
+                        voice_format,
                         as_wav,
                     },
                     None,

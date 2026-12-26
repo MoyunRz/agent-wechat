@@ -2,7 +2,6 @@
 //! per-conversation search/details controls.
 
 use super::*;
-use gpui_kit::component::label::Label;
 use wechat_hub_client::client::HubApiError;
 use wechat_hub_client::models::{
     GroupDetail, GroupMember, GroupSummary, MentionOption, Message, TextMentions, Thread,
@@ -217,8 +216,10 @@ impl ChatView {
                         this.groups.members_error = None;
                     }
                     Err(error) => {
-                        this.groups.members_error =
-                            Some(format!("Could not read group members: {error:#}"));
+                        this.groups.members_error = Some(trf!(
+                            "Could not read group members: {}",
+                            user_error_detail(&error)
+                        ));
                     }
                 }
                 cx.notify();
@@ -263,8 +264,10 @@ impl ChatView {
                         this.groups.members_error = None;
                     }
                     Err(error) => {
-                        this.groups.members_error =
-                            Some(format!("Could not load more members: {error:#}"));
+                        this.groups.members_error = Some(trf!(
+                            "Could not load more members: {}",
+                            user_error_detail(&error)
+                        ));
                     }
                 }
                 cx.notify();
@@ -340,7 +343,7 @@ impl ChatView {
                     }
                     Err(error) => {
                         this.groups.members_error =
-                            Some(format!("Member search failed: {error:#}"));
+                            Some(trf!("Member search failed: {}", user_error_detail(&error)));
                     }
                 }
                 cx.notify();
@@ -445,10 +448,10 @@ impl ChatView {
         if self.can_mention_all(thread_id) {
             options.push(MentionOption {
                 id: "notify@all".into(),
-                label: "Everyone".into(),
+                label: i18n::t("Everyone"),
                 all: true,
             });
-            seen_labels.insert("Everyone".to_owned());
+            seen_labels.insert(i18n::t("Everyone"));
         }
         let push_member = |member: &GroupMember,
                            options: &mut Vec<MentionOption>,
@@ -483,25 +486,53 @@ impl ChatView {
     }
 
     pub(super) fn toggle_member_panel(&mut self, cx: &mut Context<Self>) {
-        self.groups.members_open = !self.groups.members_open;
+        let opening = !self.groups.members_open;
+        if opening {
+            self.reset_contact_detail();
+            self.groups.details_open = false;
+            self.groups.members_open = true;
+        } else {
+            self.groups.members_open = false;
+        }
         self.trace(serde_json::json!({
             "event": "thread.panel",
             "panel": "members",
             "open": self.groups.members_open,
         }));
-        if self.groups.members_open {
-            self.groups.details_open = false;
-            if let Some(thread_id) = self.state.selected_thread.clone()
-                && thread_id.ends_with("@chatroom")
-            {
-                self.ensure_group_context(&thread_id, cx);
-            }
+        if opening
+            && let Some(thread_id) = self.state.selected_thread.clone()
+            && thread_id.ends_with("@chatroom")
+        {
+            self.ensure_group_context(&thread_id, cx);
         }
         cx.notify();
     }
 
     pub(super) fn toggle_details_panel(&mut self, cx: &mut Context<Self>) {
-        self.groups.details_open = !self.groups.details_open;
+        let active = self.active_thread().cloned();
+        if let Some(thread) = active
+            .as_ref()
+            .filter(|thread| super::thread_supports_contact_profile(thread))
+        {
+            let contact_id = super::thread_profile_id(thread);
+            let showing_same_contact = self.groups.details_open
+                && self
+                    .contacts
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.contact_id == contact_id);
+            if showing_same_contact {
+                self.close_contact_detail(cx);
+            } else {
+                self.open_contact_side_panel(&contact_id, cx);
+            }
+            return;
+        }
+
+        let showing_contact = self.contacts.detail.is_some();
+        let next_open = showing_contact || !self.groups.details_open;
+        self.reset_contact_detail();
+        self.groups.details_open = next_open;
         self.trace(serde_json::json!({
             "event": "thread.panel",
             "panel": "details",
@@ -509,6 +540,9 @@ impl ChatView {
         }));
         if self.groups.details_open {
             self.groups.members_open = false;
+            if let Some(thread) = active.as_ref().filter(|thread| thread.kind == "group") {
+                self.ensure_group_context(&thread.id, cx);
+            }
         }
         cx.notify();
     }
@@ -521,7 +555,10 @@ impl ChatView {
             return;
         };
         if !self.member_mention_allowed(&thread_id) {
-            self.status("Mentions are unavailable for this conversation", cx);
+            self.status(
+                i18n::t("Mentions are unavailable for this conversation"),
+                cx,
+            );
             return;
         }
         self.groups.mention_picker_open = !self.groups.mention_picker_open;
@@ -588,7 +625,7 @@ impl ChatView {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         if server_id.is_none() {
-            self.status("Only saved messages can be quoted", cx);
+            self.status(i18n::t("Only saved messages can be quoted"), cx);
             return;
         }
         self.groups.reply_to = Some(message.clone());
@@ -612,18 +649,18 @@ impl ChatView {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("[Message type {}]", message.kind));
+            .unwrap_or_else(|| trf!("[Message type {}]", message.kind));
         let sender = if message.direction.as_deref() == Some("outgoing") {
-            "Me".to_owned()
+            i18n::t("Me")
         } else {
             message
                 .sender_id
                 .clone()
                 .filter(|sender| !sender.is_empty())
-                .unwrap_or_else(|| "Them".to_owned())
+                .unwrap_or_else(|| i18n::t("Them"))
         };
         let preview: String = body.chars().take(80).collect();
-        Some(format!("Replying to {sender}: {preview}"))
+        Some(trf!("Replying to {}: {}", sender, preview))
     }
 
     pub(super) fn quote_target(&self) -> Option<wechat_hub_client::models::QuoteTarget> {
@@ -932,11 +969,20 @@ impl ChatView {
                         if found {
                             this.highlight_message(&target, cx);
                         } else {
-                            this.status("Message is outside the loaded history window", cx);
+                            this.status(
+                                i18n::t("Message is outside the loaded history window"),
+                                cx,
+                            );
                         }
                     }
                     Err(error) => {
-                        this.status(format!("Could not load older messages: {error:#}"), cx);
+                        this.status(
+                            trf!(
+                                "Could not load older messages: {}",
+                                user_error_detail(&error)
+                            ),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -981,6 +1027,7 @@ impl ChatView {
 
     pub(super) fn render_thread_details_panel(
         &self,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colors = cx.theme().colors;
@@ -1004,23 +1051,24 @@ impl ChatView {
         let can_open_contact =
             kind == "direct" && !contact_id.starts_with("gh_") && !contact_id.ends_with("@openim");
         let is_group = kind == "group";
-        div()
-            .w(px(260.))
+        v_flex()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
             .min_h(px(0.))
             .overflow_y_scrollbar()
             .border_l_1()
             .border_color(colors.border)
+            .bg(theme::panel())
             .p_3()
-            .flex()
-            .flex_col()
             .gap_2()
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_lg().child(Label::new("Details")))
+                    .child(div().text_lg().child(Label::new(i18n::t("Details"))))
                     .child(
                         Button::new("details-close")
-                            .label("Close")
+                            .label(i18n::t("Close"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.groups.details_open = false;
                                 cx.notify();
@@ -1038,12 +1086,16 @@ impl ChatView {
                             div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
-                                .child(Label::new(format!("ID: {thread_id}"))),
+                                .child(Label::new(trf!("ID: {}", thread_id))),
                         )
                         .child(div().text_xs().text_color(colors.muted_foreground).child(
                             Label::new(format!(
                                 "{} · unread {}",
-                                if is_group { "Group" } else { "Direct" },
+                                if is_group {
+                                    i18n::t("Group")
+                                } else {
+                                    i18n::t("Direct")
+                                },
                                 unread
                             )),
                         )),
@@ -1055,46 +1107,51 @@ impl ChatView {
                         .gap_2()
                         .child(
                             Button::new("details-mark-read")
-                                .label("Mark as read")
+                                .label(i18n::t("Mark as read"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.mark_active_thread_read(cx)),
                                 ),
                         )
                         .child(
                             Button::new("details-refresh")
-                                .label("Refresh")
+                                .label(i18n::t("Refresh"))
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                         )
                         .when(can_open_contact, |this| {
                             let id = contact_id.clone();
                             this.child(
                                 Button::new("details-contact")
-                                    .label("Contact profile")
+                                    .label(i18n::t("Contact profile"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_active_view(RailView::Contacts, cx);
-                                        this.open_contact_detail(&id, cx);
+                                        this.open_contact_side_panel(&id, cx);
                                     })),
                             )
                         })
                         .when(is_group, |this| {
                             this.child(
                                 Button::new("details-members")
-                                    .label("Group members")
+                                    .label(i18n::t("Group members"))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_member_panel(cx)),
                                     ),
                             )
                         })
                         .when(self.groups.send_denied, |this| {
-                            this.child(div().text_xs().text_color(rgb(0xdc2626)).child(Label::new(
-                                "Sending is disabled after a permission refusal.",
-                            )))
+                            this.child(div().text_xs().text_color(theme::danger_text()).child(
+                                Label::new(i18n::t(
+                                    "Sending is disabled after a permission refusal.",
+                                )),
+                            ))
                         }),
                 )
             })
     }
 
-    pub(super) fn render_group_members_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_group_members_panel(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors;
         let Some(thread_id) = self.state.selected_thread.clone() else {
             return div().into_any_element();
@@ -1139,23 +1196,24 @@ impl ChatView {
             .collect();
         let detail = self.groups.details.get(&thread_id).cloned();
         let can_mention_all = self.can_mention_all(&thread_id);
-        div()
-            .w(px(340.))
+        v_flex()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
             .min_h(px(0.))
             .overflow_y_scrollbar()
             .border_l_1()
             .border_color(colors.border)
+            .bg(theme::panel())
             .p_3()
-            .flex()
-            .flex_col()
             .gap_2()
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_lg().child(Label::new("Group members")))
+                    .child(div().text_lg().child(Label::new(i18n::t("Group members"))))
                     .child(
                         Button::new("members-close")
-                            .label("Close")
+                            .label(i18n::t("Close"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.groups.members_open = false;
                                 cx.notify();
@@ -1173,8 +1231,8 @@ impl ChatView {
                         this.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xdc2626))
-                                .child(Label::new("You are no longer in this group.")),
+                                .text_color(theme::danger_text())
+                                .child(Label::new(i18n::t("You are no longer in this group."))),
                         )
                     } else {
                         this
@@ -1186,7 +1244,7 @@ impl ChatView {
                 this.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xdc2626))
+                        .text_color(theme::danger_text())
                         .child(Label::new(error)),
                 )
             })
@@ -1195,13 +1253,13 @@ impl ChatView {
                     div()
                         .text_sm()
                         .text_color(colors.muted_foreground)
-                        .child(Label::new("Loading members…")),
+                        .child(Label::new(i18n::t("Loading members…"))),
                 )
             })
             .when(allowed && can_mention_all && !search_active, |this| {
                 let option = MentionOption {
                     id: "notify@all".into(),
-                    label: "Everyone".into(),
+                    label: i18n::t("Everyone"),
                     all: true,
                 };
                 this.child(
@@ -1243,7 +1301,7 @@ impl ChatView {
                             .flex_col()
                             .min_w(px(0.))
                             .child(Label::new(if self_member {
-                                format!("{name} · You")
+                                trf!("{} · You", name)
                             } else {
                                 name.clone()
                             }))
@@ -1266,11 +1324,10 @@ impl ChatView {
                                             "member-profile-{}",
                                             member.id
                                         )))
-                                        .label("Profile")
+                                        .label(i18n::t("Profile"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
-                                                this.set_active_view(RailView::Contacts, cx);
-                                                this.open_contact_detail(&profile_id, cx);
+                                                this.open_contact_side_panel(&profile_id, cx);
                                             }),
                                         ),
                                     )
@@ -1296,7 +1353,11 @@ impl ChatView {
                 this.when_some(cursor, |this, _| {
                     this.child(
                         Button::new("members-more")
-                            .label(if loading { "Loading…" } else { "Load more" })
+                            .label(if loading {
+                                i18n::t("Loading…")
+                            } else {
+                                i18n::t("Load more")
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let room = thread_id.clone();
                                 this.load_more_group_members(&room, cx)
@@ -1330,10 +1391,14 @@ impl ChatView {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_sm().child(Label::new("Mention someone")))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(Label::new(i18n::t("Mention someone"))),
+                    )
                     .child(
                         Button::new("mention-close")
-                            .label("Close")
+                            .label(i18n::t("Close"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.groups.mention_picker_open = false;
                                 cx.notify();
@@ -1353,7 +1418,7 @@ impl ChatView {
                             div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
-                                .child(Label::new("No members match this search.")),
+                                .child(Label::new(i18n::t("No members match this search."))),
                         )
                     })
                     .children(
@@ -1401,15 +1466,17 @@ impl ChatView {
                     .child(
                         div()
                             .text_sm()
-                            .child(Label::new("Search this conversation")),
+                            .child(Label::new(i18n::t("Search this conversation"))),
                     )
-                    .child(Button::new("thread-search-close").label("Close").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            if this.groups.thread_search_open {
-                                this.toggle_thread_search(window, cx)
-                            }
-                        }),
-                    )),
+                    .child(
+                        Button::new("thread-search-close")
+                            .label(i18n::t("Close"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.groups.thread_search_open {
+                                    this.toggle_thread_search(window, cx)
+                                }
+                            })),
+                    ),
             )
             .child(Input::new(&self.thread_search_input))
             .when(searching, |this| {
@@ -1417,7 +1484,7 @@ impl ChatView {
                     div()
                         .text_xs()
                         .text_color(colors.muted_foreground)
-                        .child(Label::new("Searching…")),
+                        .child(Label::new(i18n::t("Searching…"))),
                 )
             })
             .when(!searching && done && results.is_empty(), |this| {
@@ -1425,7 +1492,7 @@ impl ChatView {
                     div()
                         .text_xs()
                         .text_color(colors.muted_foreground)
-                        .child(Label::new("No matching messages")),
+                        .child(Label::new(i18n::t("No matching messages"))),
                 )
             })
             .when(!results.is_empty(), |this| {
@@ -1438,13 +1505,13 @@ impl ChatView {
                         .gap_1()
                         .children(results.into_iter().map(|message| {
                             let sender = if message.direction.as_deref() == Some("outgoing") {
-                                "Me".to_owned()
+                                i18n::t("Me").to_owned()
                             } else {
                                 message
                                     .sender_id
                                     .clone()
                                     .filter(|sender| !sender.is_empty())
-                                    .unwrap_or_else(|| "Them".to_owned())
+                                    .unwrap_or_else(|| i18n::t("Them").to_owned())
                             };
                             let body: String = message
                                 .body

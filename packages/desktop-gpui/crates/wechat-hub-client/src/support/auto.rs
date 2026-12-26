@@ -376,7 +376,6 @@ pub struct SupportAuto {
     hub: Arc<dyn SupportHub>,
     state: Arc<Mutex<AutoState>>,
     executor: AutoExecutor,
-    send_gate: super::SendGate,
 }
 
 impl SupportAuto {
@@ -385,18 +384,6 @@ impl SupportAuto {
         store: SupportStore,
         gates: Arc<SupportAiGateCache>,
         hub: Arc<dyn SupportHub>,
-    ) -> Self {
-        Self::new_with_send_gate(account, store, gates, hub, super::SendGate::from_env())
-    }
-
-    /// Creates the engine with an explicit send gate (the PoC's
-    /// `GPUI_POC_SEND` check) so tests can exercise sends without the env var.
-    pub fn new_with_send_gate(
-        account: impl Into<String>,
-        store: SupportStore,
-        gates: Arc<SupportAiGateCache>,
-        hub: Arc<dyn SupportHub>,
-        send_gate: super::SendGate,
     ) -> Self {
         let account = account.into();
         let state = Arc::new(Mutex::new(AutoState::default()));
@@ -409,7 +396,6 @@ impl SupportAuto {
             hub: hub.clone(),
             state: state.clone(),
             executor: AutoExecutor::new(Arc::new(|_, _, _| 0), Arc::new(|_| {})),
-            send_gate: send_gate.clone(),
         };
         let executor = AutoExecutor::new(
             Arc::new(|timing, first, last| {
@@ -424,12 +410,7 @@ impl SupportAuto {
             hub,
             state,
             executor,
-            send_gate,
         }
-    }
-
-    pub fn send_gate(&self) -> &super::SendGate {
-        &self.send_gate
     }
 
     pub fn executor(&self) -> &AutoExecutor {
@@ -1161,20 +1142,6 @@ impl SupportAuto {
             mentions: None,
             idempotency_key: Some(idempotency_key),
         };
-        // The PoC send gate: never contact the hub unless explicitly enabled.
-        if !self.send_gate.enabled() {
-            self.takeover(incoming);
-            self.finish_pending(thread_id);
-            self.record_action(
-                &doc,
-                incoming,
-                "auto_reply",
-                "skipped",
-                "send_disabled",
-                Some(format!("send_disabled:{}", incoming.message_id)),
-            );
-            return;
-        }
         let intent = match self.hub.send_text(thread_id, &text, options) {
             Ok(intent) => intent,
             Err(_) => {

@@ -109,6 +109,12 @@ payloads! {
     "NativeSendIntent" => crate::contracts::NativeSendIntent,
     "NativeEvent" => crate::contracts::NativeEvent,
     "NativeMessage" => crate::contracts::NativeMessage,
+    "MessageTranscript" => wechat_core::MessageTranscript,
+    "MessageTranslation" => wechat_core::MessageTranslation,
+    "MessageTranslationRequest" => wechat_core::MessageTranslationRequest,
+    "MessageTranslationRemoval" => wechat_core::MessageTranslationRemoval,
+    "MessageResultProvider" => wechat_core::MessageResultProvider,
+    "TranscriptStatus" => wechat_core::TranscriptStatus,
     "NativeThread" => crate::contracts::NativeThread,
     "NativeContact" => crate::contracts::NativeContact,
     "NativeGroup" => crate::contracts::NativeGroup,
@@ -118,6 +124,10 @@ payloads! {
     "NativeGroupPage" => crate::contracts::NativePage<crate::contracts::NativeGroup>,
     "NativeGroupMemberPage" => crate::contracts::NativePage<crate::contracts::NativeGroupMember>,
     "NativeMessagePage" => crate::contracts::NativePage<crate::contracts::NativeMessage>,
+    "MomentsQuery" => crate::moments::MomentsQuery,
+    "MomentMediaQuery" => crate::moments::MomentMediaQuery,
+    "MomentPage" => wechat_core::MomentPage,
+    "Moment" => wechat_core::Moment,
 }
 
 /// The payload types an SDK declaration names. The SDK writes a page as
@@ -273,6 +283,7 @@ fn param_doc(path: &str, name: &str) -> String {
                 "login-attempts" => "Login attempt ID.",
                 "threads" => "Chat ID.",
                 "messages" => "Message ID.",
+                "moments" => "Moment post ID, a nonzero decimal uint64.",
                 "avatars" | "contacts" => "Contact ID.",
                 "sends" => "Send ID.",
                 "media" => "Media asset ID.",
@@ -283,6 +294,7 @@ fn param_doc(path: &str, name: &str) -> String {
                 other => panic!("describe the {{id}} parameter after /{other}/"),
             }
         }
+        "index" => "Zero-based media position from the post's media list.",
         other => panic!("describe the {{{other}}} path parameter"),
     };
     text.to_owned()
@@ -482,6 +494,7 @@ const TAGS: &[(&str, &str)] = &[
     ("groups", "Saved groups, their members and group changes."),
     ("media", "Uploads, media assets, downloads and jobs."),
     ("messages", "Saved messages, sending and recall."),
+    ("moments", "Stored Moments posts and their cached media."),
     ("system", "Daemon health, status and shutdown."),
     ("threads", "Chats, read state and chat settings."),
     (
@@ -649,6 +662,7 @@ fn http_interface_routes_are_registered_through_the_recording_helper() {
         ("groups.rs", include_str!("groups.rs")),
         ("actions.rs", include_str!("actions.rs")),
         ("calls.rs", include_str!("calls.rs")),
+        ("moments.rs", include_str!("moments.rs")),
     ];
     for (file, source) in sources {
         for (number, line) in source.lines().enumerate() {

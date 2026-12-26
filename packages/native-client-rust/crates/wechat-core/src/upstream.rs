@@ -363,6 +363,79 @@ pub trait Upstream: Send + Sync {
             }
         )
     }
+    fn check_voice_trans(
+        &self,
+        _state: &mut AccountState,
+        _input: &wechat_protocol::voice_trans::VoiceTransInput,
+    ) -> Result<wechat_protocol::voice_trans::CheckVoiceReply> {
+        bail!(
+            "{}",
+            if self.kind() == UpstreamKind::Simulator {
+                "unsupported_simulator_operation"
+            } else {
+                "account_runtime_required"
+            }
+        )
+    }
+    fn upload_voice_for_trans(
+        &self,
+        _state: &mut AccountState,
+        _input: &wechat_protocol::voice_trans::VoiceTransInput,
+        _start: u32,
+        _len: u32,
+    ) -> Result<wechat_protocol::voice_trans::UploadVoiceTransReply> {
+        bail!(
+            "{}",
+            if self.kind() == UpstreamKind::Simulator {
+                "unsupported_simulator_operation"
+            } else {
+                "account_runtime_required"
+            }
+        )
+    }
+    fn get_voice_trans_result(
+        &self,
+        _state: &mut AccountState,
+        _voice_id: &str,
+    ) -> Result<wechat_protocol::voice_trans::VoiceTransResult> {
+        bail!(
+            "{}",
+            if self.kind() == UpstreamKind::Simulator {
+                "unsupported_simulator_operation"
+            } else {
+                "account_runtime_required"
+            }
+        )
+    }
+    fn translate_texts(
+        &self,
+        _state: &mut AccountState,
+        _items: &[wechat_protocol::msg_translate::TranslateTextInput],
+        _target_lang: &str,
+    ) -> Result<wechat_protocol::msg_translate::TranslateReply> {
+        bail!(
+            "{}",
+            if self.kind() == UpstreamKind::Simulator {
+                "unsupported_simulator_operation"
+            } else {
+                "account_runtime_required"
+            }
+        )
+    }
+    fn detect_text_language(
+        &self,
+        _state: &mut AccountState,
+        _text: &str,
+    ) -> Result<wechat_protocol::msg_translate::TextLangDetectReply> {
+        bail!(
+            "{}",
+            if self.kind() == UpstreamKind::Simulator {
+                "unsupported_simulator_operation"
+            } else {
+                "account_runtime_required"
+            }
+        )
+    }
     fn download_app_attach(
         &self,
         _state: &mut AccountState,

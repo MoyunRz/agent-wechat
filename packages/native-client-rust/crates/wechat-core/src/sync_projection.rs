@@ -1299,10 +1299,10 @@ impl Core {
 }
 
 #[cfg(test)]
-mod encrypted_roundtrip {
+pub(crate) mod encrypted_roundtrip {
     use super::*;
     use wechat_protocol::protobuf as p;
-    pub(super) fn state() -> AccountState {
+    pub(crate) fn state() -> AccountState {
         AccountState {
             schema: 1,
             device: DeviceProfile {

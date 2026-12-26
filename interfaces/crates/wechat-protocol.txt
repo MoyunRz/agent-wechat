@@ -1,4 +1,4 @@
-# Public API of the wechat-protocol crate (default features, aarch64-apple-darwin). Generated from rustdoc JSON; do not edit.
+# Public API of the wechat-protocol crate (default features, x86_64-unknown-linux-gnu). Generated from rustdoc JSON; do not edit.
 # Run `pnpm interfaces` after changing the crate. Format: ITEM | SIGNATURE | DOC SUMMARY
 const wechat_protocol::MAX_CONTACT_REMARK_BYTES | usize | Longest personal remark accepted for submission, in UTF-8 bytes.
 const wechat_protocol::MAX_MESSAGE_BYTES | usize | MISSING DOC
@@ -18,6 +18,12 @@ const wechat_protocol::media::STICKER_HOSTS | &[&str] | Sticker bytes come from 
 const wechat_protocol::media::TP_MEDIA_HOSTS | &[&str] | Approved Enterprise WeChat (WeCom) media download hosts.
 const wechat_protocol::media_send::VOICE_UPLOAD_CHUNK_BYTES | usize | Encoded SILK bytes carried by one `uploadvoice` request. A short-link request travels in one MMTLS record of at most 65,519 plaintext bytes, including the route, packet header and envelope, so a 60-second note (about 126-131 KB from the bundled 16 kbit/s profile) cannot use one request. 32 KiB matches the `downloadvoice` range size and leaves room for that overhead.
 const wechat_protocol::mmtls::VERSION | u16 | MISSING DOC
+const wechat_protocol::msg_translate::GET_TRANS_TEXT_CGI | u16 | CGI number of `gettranstext`.
+const wechat_protocol::msg_translate::GET_TRANS_TEXT_PATH | &str | Path of `gettranstext`.
+const wechat_protocol::msg_translate::MAX_TRANSLATE_BATCH | usize | Maximum batch size accepted by [`encode_get_trans_text`].
+const wechat_protocol::msg_translate::MAX_TRANSLATE_TEXT_BYTES | usize | Maximum byte length of one text item passed to [`encode_get_trans_text`].
+const wechat_protocol::msg_translate::TEXT_LANG_DETECT_CGI | u16 | CGI number of `textlangdetect`.
+const wechat_protocol::msg_translate::TEXT_LANG_DETECT_PATH | &str | Path of `textlangdetect`.
 const wechat_protocol::quote_send::MAX_QUOTE_CONTENT_BYTES | usize | MISSING DOC
 const wechat_protocol::quote_send::MAX_QUOTE_XML_BYTES | usize | MISSING DOC
 const wechat_protocol::silk::BIT_RATE | u32 | Target bit rate of the single bundled encoder profile (`silk_bridge.c`). SILK's wideband range tops out here; the previous 16 kbit/s profile was audibly destructive for anything richer than speech, and the rate control is soft, so the actual stream lands well under this ceiling.
@@ -29,6 +35,13 @@ const wechat_protocol::silk::MAX_STREAM_BYTES | usize | Largest stream accepted 
 const wechat_protocol::silk::SAMPLE_RATE | u32 | MISSING DOC
 const wechat_protocol::verify_user::ACCEPT_OPCODE | u32 | Opcode accepting the contact request carried in field9.
 const wechat_protocol::verify_user::DECLINE_OPCODE | u32 | Opcode declining the contact request carried in field9. The signed service reply validates the chosen opcode during rollout.
+const wechat_protocol::voice_trans::CHECK_VOICE_TRANS_CGI | u16 | CGI number of `checkvoicetrans`.
+const wechat_protocol::voice_trans::CHECK_VOICE_TRANS_PATH | &str | Path of `checkvoicetrans`.
+const wechat_protocol::voice_trans::GET_VOICE_TRANS_RES_CGI | u16 | CGI number of `getvoicetransres`.
+const wechat_protocol::voice_trans::GET_VOICE_TRANS_RES_PATH | &str | Path of `getvoicetransres`.
+const wechat_protocol::voice_trans::MAX_VOICE_TRANS_CHUNK_BYTES | usize | Largest piece of audio sent in one [`encode_upload_voice_for_trans`] request. The service itself asks for pieces of 16 KiB.
+const wechat_protocol::voice_trans::UPLOAD_VOICE_FOR_TRANS_CGI | u16 | CGI number of `uploadvoicefortrans`.
+const wechat_protocol::voice_trans::UPLOAD_VOICE_FOR_TRANS_PATH | &str | Path of `uploadvoicefortrans`.
 enum wechat_protocol::AccountInterrupted | #[non_exhaustive] enum | Why the account owner ended a request or a notification wait. This says nothing about whether bytes were sent; check [`NativeRequestNotSubmitted`](crate::NativeRequestNotSubmitted) for that.
 enum wechat_protocol::AccountLifecycle | enum | MISSING DOC
 enum wechat_protocol::GroupMutation | enum | MISSING DOC
@@ -51,6 +64,7 @@ enum wechat_protocol::media::LargeFileDownloadError | enum | Strict rejection de
 enum wechat_protocol::media::MediaQuality | enum | MISSING DOC
 enum wechat_protocol::media_send::SendStatus | enum | MISSING DOC
 enum wechat_protocol::protobuf::Value | enum | MISSING DOC
+enum wechat_protocol::voice_trans::VoiceTransScene | #[non_exhaustive] enum | The kind of chat a voice note was sent in.
 field wechat_protocol::AcceptContactRequest::privacy | core::option::Option<wechat_protocol::client::contact_privacy::ContactPrivacySettings> | Optional privacy selections applied while accepting this request.
 field wechat_protocol::AcceptContactRequest::target | wechat_protocol::client::contact_requests::ContactRequestTarget | Exact resolved verification target and private ticket.
 field wechat_protocol::AccountIdentity::own_username | alloc::string::String | MISSING DOC
@@ -635,6 +649,17 @@ field wechat_protocol::mmtls::Ticket::lifetime | u32 | MISSING DOC
 field wechat_protocol::mmtls::Ticket::nonce | alloc::vec::Vec<u8> | MISSING DOC
 field wechat_protocol::mmtls::Ticket::opaque | alloc::vec::Vec<u8> | MISSING DOC
 field wechat_protocol::mmtls::Ticket::reserved | u32 | MISSING DOC
+field wechat_protocol::msg_translate::TextLangDetectReply::detected_lang | core::option::Option<alloc::string::String> | Detected language code, if returned by the server.
+field wechat_protocol::msg_translate::TranslateReply::items | alloc::vec::Vec<wechat_protocol::msg_translate::TranslatedText> | One entry per submitted text.
+field wechat_protocol::msg_translate::TranslateReply::target_lang | core::option::Option<alloc::string::String> | Language the texts were translated to, when the service names it.
+field wechat_protocol::msg_translate::TranslateTextInput::chat_room_id | core::option::Option<alloc::string::String> | Group the text was written in, if any.
+field wechat_protocol::msg_translate::TranslateTextInput::client_msg_id | u32 | Caller-chosen number the reply repeats in [`TranslatedText::client_msg_id`].
+field wechat_protocol::msg_translate::TranslateTextInput::text | alloc::string::String | Text to translate.
+field wechat_protocol::msg_translate::TranslatedText::client_msg_id | u32 | The number the request gave this text.
+field wechat_protocol::msg_translate::TranslatedText::credit | core::option::Option<alloc::string::String> | The credit the official client shows with the translation, such as "Translated by Weixin".
+field wechat_protocol::msg_translate::TranslatedText::ret | i32 | The service's result for this text: 0 when it was translated.
+field wechat_protocol::msg_translate::TranslatedText::source_lang | core::option::Option<alloc::string::String> | Language the text was translated from.
+field wechat_protocol::msg_translate::TranslatedText::text | alloc::string::String | The translation.
 field wechat_protocol::openim::OpenImContact::large_avatar_url | core::option::Option<alloc::string::String> | Server-advertised large-avatar source. Validate it before any download.
 field wechat_protocol::openim::OpenImContact::nickname | core::option::Option<alloc::string::String> | Contact's nickname, preserving absent and present-empty values.
 field wechat_protocol::openim::OpenImContact::remark | core::option::Option<alloc::string::String> | Saved remark supplied by the service, when present.
@@ -663,6 +688,24 @@ field wechat_protocol::verify_user::VerifyUserAcceptRequest::encrypt_username | 
 field wechat_protocol::verify_user::VerifyUserAcceptRequest::scene | u32 | Scene value supplied with the inbound contact request.
 field wechat_protocol::verify_user::VerifyUserAcceptRequest::ticket | alloc::string::String | Ticket supplied with the inbound contact request.
 field wechat_protocol::verify_user::VerifyUserAcceptRequest::username | alloc::string::String | Applicant username (wxid) supplied with the inbound contact request. The official fill code puts this string into the VerifyUser entry.
+field wechat_protocol::voice_trans::CheckVoiceReply::poll_interval_secs | u32 | Suggested polling interval in seconds, clamped to `1..=5`.
+field wechat_protocol::voice_trans::CheckVoiceReply::result | wechat_protocol::voice_trans::VoiceTransText | Text the service already has for this voice identifier.
+field wechat_protocol::voice_trans::CheckVoiceReply::upload | core::option::Option<wechat_protocol::voice_trans::VoiceTransUpload> | Set when the service asks for the audio (`status` 1). Without it, poll for the text.
+field wechat_protocol::voice_trans::UploadVoiceTransReply::next_len | core::option::Option<u32> | Length of the piece the service expects next. It is 0 when the service has every byte.
+field wechat_protocol::voice_trans::UploadVoiceTransReply::next_start_pos | core::option::Option<u32> | Offset the service expects next. It is 0 after the last piece, with a `next_len` of 0.
+field wechat_protocol::voice_trans::VoiceTransInput::audio | alloc::sync::Arc<[u8]> | The complete encoded note: WeChat SILK (`#!SILK_V3`) or AMR-NB (`#!AMR\n`). Shared, because every request for the note reads it.
+field wechat_protocol::voice_trans::VoiceTransInput::from_user | alloc::string::String | Sender username of the message.
+field wechat_protocol::voice_trans::VoiceTransInput::msg_id | u32 | Local message identifier (`MsgId`).
+field wechat_protocol::voice_trans::VoiceTransInput::new_msg_id | u64 | Server message identifier (`NewMsgId`).
+field wechat_protocol::voice_trans::VoiceTransInput::scene | wechat_protocol::voice_trans::VoiceTransScene | The kind of chat the note was sent in.
+field wechat_protocol::voice_trans::VoiceTransInput::to_user | alloc::string::String | Recipient username or room ID of the message.
+field wechat_protocol::voice_trans::VoiceTransInput::voice_id | alloc::string::String | Caller-chosen identifier of the transcription, the same in every request for this note.
+field wechat_protocol::voice_trans::VoiceTransResult::poll_interval_secs | u32 | Suggested polling interval in seconds, clamped to `1..=5`.
+field wechat_protocol::voice_trans::VoiceTransResult::result | wechat_protocol::voice_trans::VoiceTransText | The text so far.
+field wechat_protocol::voice_trans::VoiceTransText::finished | bool | Whether the text is final.
+field wechat_protocol::voice_trans::VoiceTransText::text | alloc::string::String | Text recognised so far. Empty for a note without speech.
+field wechat_protocol::voice_trans::VoiceTransUpload::chunk_len | u32 | Piece length the service asks for, at most [`MAX_VOICE_TRANS_CHUNK_BYTES`].
+field wechat_protocol::voice_trans::VoiceTransUpload::start | u32 | Byte offset the upload starts at.
 field wechat_protocol::wire::AddMessage::content | alloc::vec::Vec<u8> | MISSING DOC
 field wechat_protocol::wire::AddMessage::content_text | core::option::Option<alloc::string::String> | MISSING DOC
 field wechat_protocol::wire::AddMessage::created_at | u32 | MISSING DOC
@@ -767,11 +810,14 @@ fn wechat_protocol::AccountRequest::cdn_config | fn(&mut self) -> anyhow::Result
 fn wechat_protocol::AccountRequest::channels_media | fn(&mut self, post: &wechat_protocol::client::channels::ChannelsPost, ticket: &wechat_protocol::client::channels::ChannelsTicket, page: &wechat_protocol::client::channels::ChannelsPage) -> anyhow::Result<wechat_protocol::client::channels::ChannelsMedia> | MISSING DOC
 fn wechat_protocol::AccountRequest::channels_page | fn(&mut self, post: &wechat_protocol::client::channels::ChannelsPost) -> anyhow::Result<wechat_protocol::client::channels::ChannelsPage> | MISSING DOC
 fn wechat_protocol::AccountRequest::channels_ticket | fn(&mut self) -> anyhow::Result<wechat_protocol::client::channels::ChannelsTicket> | MISSING DOC
+fn wechat_protocol::AccountRequest::check_voice_trans | fn(&mut self, input: &wechat_protocol::voice_trans::VoiceTransInput) -> anyhow::Result<wechat_protocol::voice_trans::CheckVoiceReply> | MISSING DOC
 fn wechat_protocol::AccountRequest::contact_rpc_raw | fn(&mut self, request: &wechat_protocol::client::contact_requests::ContactRpc) -> anyhow::Result<alloc::vec::Vec<u8>> | Return protected authenticated contact reply bytes before interpretation.
 fn wechat_protocol::AccountRequest::contact_sync | fn(&mut self, cursor: &[u8], message_cursor: &[u8], continuation: bool) -> anyhow::Result<wechat_protocol::contact_sync::ContactSyncBatch> | MISSING DOC
+fn wechat_protocol::AccountRequest::detect_text_language | fn(&mut self, text: &str) -> anyhow::Result<wechat_protocol::msg_translate::TextLangDetectReply> | MISSING DOC
 fn wechat_protocol::AccountRequest::download_app_attach_chunk | fn(&mut self, request: &wechat_protocol::wire::AppAttachRequest) -> anyhow::Result<wechat_protocol::wire::AppAttachChunk> | Fetch one chunk of an oversized application-message attachment through CGI 221.
 fn wechat_protocol::AccountRequest::download_avatars | fn(&mut self, ids: &[alloc::string::String]) -> anyhow::Result<alloc::vec::Vec<wechat_protocol::wire::AvatarBytes>> | MISSING DOC
 fn wechat_protocol::AccountRequest::download_voice_chunk | fn(&mut self, server_id: u64, length: u32, offset: u32) -> anyhow::Result<wechat_protocol::wire::VoiceChunk> | MISSING DOC
+fn wechat_protocol::AccountRequest::get_voice_trans_result | fn(&mut self, voice_id: &str) -> anyhow::Result<wechat_protocol::voice_trans::VoiceTransResult> | MISSING DOC
 fn wechat_protocol::AccountRequest::group_detail_raw | fn(&mut self, group: &str) -> anyhow::Result<alloc::vec::Vec<u8>> | MISSING DOC
 fn wechat_protocol::AccountRequest::group_inventory | fn(&mut self, cursor: &[u8]) -> anyhow::Result<wechat_protocol::client::group_inventory::GroupMetadataPage> | MISSING DOC
 fn wechat_protocol::AccountRequest::group_mutation_raw | fn(&mut self, request: &wechat_protocol::client::group_mutation::GroupRpc) -> anyhow::Result<alloc::vec::Vec<u8>> | MISSING DOC
@@ -803,6 +849,8 @@ fn wechat_protocol::AccountRequest::send_video | fn(&mut self, destination: &str
 fn wechat_protocol::AccountRequest::send_voice | fn(&mut self, destination: &str, client_id: &str, created_at: u32, duration_ms: u32, encoded: &[u8]) -> anyhow::Result<wechat_protocol::media_send::MediaSendResult> | MISSING DOC
 fn wechat_protocol::AccountRequest::sync | fn(&mut self, cursor: &[u8]) -> anyhow::Result<wechat_protocol::wire::SyncBatch> | MISSING DOC
 fn wechat_protocol::AccountRequest::sync_scene | fn(&mut self, cursor: &[u8], scene: u32) -> anyhow::Result<wechat_protocol::wire::SyncBatch> | MISSING DOC
+fn wechat_protocol::AccountRequest::translate_texts | fn(&mut self, items: &[wechat_protocol::msg_translate::TranslateTextInput], target_lang: &str) -> anyhow::Result<wechat_protocol::msg_translate::TranslateReply> | MISSING DOC
+fn wechat_protocol::AccountRequest::upload_voice_for_trans | fn(&mut self, input: &wechat_protocol::voice_trans::VoiceTransInput, start: u32, len: u32) -> anyhow::Result<wechat_protocol::voice_trans::UploadVoiceTransReply> | MISSING DOC
 fn wechat_protocol::AccountRequest::verify_user_accept | fn(&mut self, request: &wechat_protocol::verify_user::VerifyUserAcceptRequest) -> anyhow::Result<wechat_protocol::verify_user::VerifyUserAcceptReply> | MISSING DOC
 fn wechat_protocol::AccountRequest::verify_user_decline | fn(&mut self, request: &wechat_protocol::verify_user::VerifyUserAcceptRequest) -> anyhow::Result<wechat_protocol::verify_user::VerifyUserAcceptReply> | MISSING DOC
 fn wechat_protocol::AccountState::from_baseline_json | fn(input: &[u8]) -> anyhow::Result<Self> | Import an operator-selected private baseline checkpoint. This only converts explicit standalone credentials; it never searches or reads official files. Return diagnostics contain field names, never supplied credential values.
@@ -1150,6 +1198,10 @@ fn wechat_protocol::mmtls::section | fn(b: &[u8]) -> alloc::vec::Vec<u8> | MISSI
 fn wechat_protocol::mmtls::short_exchange | fn(session: &wechat_protocol::mmtls::ShortSession, host: &str, path: &str, payload: &[u8], timeout: core::time::Duration) -> anyhow::Result<alloc::vec::Vec<u8>> | MISSING DOC
 fn wechat_protocol::mmtls::unpack_longlink | fn(input: &[u8]) -> anyhow::Result<wechat_protocol::mmtls::Longlink> | MISSING DOC
 fn wechat_protocol::mmtls::validate_host | fn(name: &str) -> anyhow::Result<()> | MISSING DOC
+fn wechat_protocol::msg_translate::decode_get_trans_text | fn(raw: &[u8]) -> anyhow::Result<wechat_protocol::msg_translate::TranslateReply> | Decode a `gettranstext` (CGI 631) batch translation reply.
+fn wechat_protocol::msg_translate::decode_text_lang_detect | fn(raw: &[u8]) -> anyhow::Result<wechat_protocol::msg_translate::TextLangDetectReply> | Decode a `textlangdetect` (CGI 15957) reply.
+fn wechat_protocol::msg_translate::encode_get_trans_text | fn(state: &wechat_protocol::client::AccountState, items: &[wechat_protocol::msg_translate::TranslateTextInput], target_lang: &str) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode a `gettranstext` (CGI 631) batch translation request.
+fn wechat_protocol::msg_translate::encode_text_lang_detect | fn(state: &wechat_protocol::client::AccountState, text: &str) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode a `textlangdetect` (CGI 15957) request.
 fn wechat_protocol::observed_created_group | fn(raw: &[u8]) -> core::option::Option<alloc::string::String> | Recover a valid create identity even when another success field is malformed. This is evidence for review, never permission to repeat the creation.
 fn wechat_protocol::openim::decode_response | fn(bytes: &[u8], requested_username: &str) -> anyhow::Result<wechat_protocol::openim::OpenImContact> | Decode an authenticated OpenIM response and require the exact requested contact identity.
 fn wechat_protocol::openim::request | fn(username: &str, room: core::option::Option<&str>, ticket: core::option::Option<&str>) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode an exact OpenIM lookup with optional ordinary/OpenIM group context and ticket.
@@ -1176,6 +1228,7 @@ fn wechat_protocol::remove_contact_request | fn(username: &str) -> anyhow::Resul
 fn wechat_protocol::send_contact_request_rpc | fn(state: &wechat_protocol::client::AccountState, input: &wechat_protocol::client::contact_requests::SendContactRequest) -> anyhow::Result<wechat_protocol::client::contact_requests::ContactRpc> | Prepare operation 2 using the discovery ticket; no automatic fallback or retry.
 fn wechat_protocol::silk::decode | fn(input: &[u8]) -> anyhow::Result<alloc::vec::Vec<i16>> | MISSING DOC
 fn wechat_protocol::silk::encode | fn(pcm: &[i16]) -> anyhow::Result<alloc::vec::Vec<u8>> | MISSING DOC
+fn wechat_protocol::silk::is_silk | fn(input: &[u8]) -> bool | True when `input` begins with a WeChat SILK v3 header, with or without WeChat's leading one-byte prefix.
 fn wechat_protocol::silk::validate_framing | fn(input: &[u8]) -> anyhow::Result<u32> | MISSING DOC
 fn wechat_protocol::silk::wav | fn(pcm: &[i16]) -> anyhow::Result<alloc::vec::Vec<u8>> | MISSING DOC
 fn wechat_protocol::trace::enabled | fn() -> bool | Whether chain tracing is enabled (`WX_PROTOCOL_TRACE=1`).
@@ -1186,6 +1239,13 @@ fn wechat_protocol::verify_user::VerifyUserAcceptReply::accepted | fn(&self) -> 
 fn wechat_protocol::verify_user::decode_response | fn(bytes: &[u8]) -> anyhow::Result<wechat_protocol::verify_user::VerifyUserAcceptReply> | Decode an authenticated verifyuser reply, preserving signed rejections.
 fn wechat_protocol::verify_user::encoded | fn(state: &wechat_protocol::client::AccountState, input: &wechat_protocol::verify_user::VerifyUserAcceptRequest, opcode: u32) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode one contact-request action (accept or decline) with the account's BaseRequest. The wire layout is identical; only the opcode differs.
 fn wechat_protocol::verify_user::request | fn(state: &wechat_protocol::client::AccountState, input: &wechat_protocol::verify_user::VerifyUserAcceptRequest) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode one contact-request acceptance with the account's BaseRequest.
+fn wechat_protocol::voice_trans::decode_check_voice_trans | fn(raw: &[u8]) -> anyhow::Result<wechat_protocol::voice_trans::CheckVoiceReply> | Decode a `checkvoicetrans` (CGI 546) reply.
+fn wechat_protocol::voice_trans::decode_get_voice_trans_res | fn(raw: &[u8]) -> anyhow::Result<wechat_protocol::voice_trans::VoiceTransResult> | Decode a `getvoicetransres` (CGI 548) polling reply.
+fn wechat_protocol::voice_trans::decode_upload_voice_for_trans | fn(raw: &[u8]) -> anyhow::Result<wechat_protocol::voice_trans::UploadVoiceTransReply> | Decode an `uploadvoicefortrans` (CGI 547) reply.
+fn wechat_protocol::voice_trans::encode_check_voice_trans | fn(state: &wechat_protocol::client::AccountState, input: &wechat_protocol::voice_trans::VoiceTransInput) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode a `checkvoicetrans` (CGI 546) request.
+fn wechat_protocol::voice_trans::encode_get_voice_trans_res | fn(state: &wechat_protocol::client::AccountState, voice_id: &str) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode a `getvoicetransres` (CGI 548) polling request.
+fn wechat_protocol::voice_trans::encode_upload_voice_for_trans | fn(state: &wechat_protocol::client::AccountState, input: &wechat_protocol::voice_trans::VoiceTransInput, start: u32, len: u32) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode an `uploadvoicefortrans` (CGI 547) request for `len` bytes of the note from `start`.
+fn wechat_protocol::voice_trans::supported_voice_trans_audio | fn(audio: &[u8]) -> bool | Whether the service takes `audio` as it is: WeChat SILK or AMR-NB.
 fn wechat_protocol::wire::app_attach_request | fn(state: &wechat_protocol::client::AccountState, request: &wechat_protocol::wire::AppAttachRequest) -> anyhow::Result<alloc::vec::Vec<u8>> | Encode a `DownloadAppAttachRequest` protobuf for CGI `221`.
 fn wechat_protocol::wire::apply_cursor | fn(prior: &[u8], incoming: &[u8], code: i32) -> anyhow::Result<alloc::vec::Vec<u8>> | MISSING DOC
 fn wechat_protocol::wire::auto_auth | fn(state: &wechat_protocol::client::AccountState, point: &[u8], computer_name: &str) -> anyhow::Result<alloc::vec::Vec<u8>> | MISSING DOC
@@ -1322,6 +1382,10 @@ impl core::clone::Clone for wechat_protocol::media_send::SendStatus | impl | -
 impl core::clone::Clone for wechat_protocol::mmtls::Record | impl | -
 impl core::clone::Clone for wechat_protocol::mmtls::ShortSession | impl | -
 impl core::clone::Clone for wechat_protocol::mmtls::Ticket | impl | -
+impl core::clone::Clone for wechat_protocol::msg_translate::TextLangDetectReply | impl | -
+impl core::clone::Clone for wechat_protocol::msg_translate::TranslateReply | impl | -
+impl core::clone::Clone for wechat_protocol::msg_translate::TranslateTextInput | impl | -
+impl core::clone::Clone for wechat_protocol::msg_translate::TranslatedText | impl | -
 impl core::clone::Clone for wechat_protocol::openim::OpenImContact | impl | -
 impl core::clone::Clone for wechat_protocol::openim::OpenImServiceError | impl | -
 impl core::clone::Clone for wechat_protocol::protobuf::Field | impl | -
@@ -1330,6 +1394,13 @@ impl core::clone::Clone for wechat_protocol::push::Notification | impl | -
 impl core::clone::Clone for wechat_protocol::quote_send::QuoteReference | impl | -
 impl core::clone::Clone for wechat_protocol::verify_user::VerifyUserAcceptReply | impl | -
 impl core::clone::Clone for wechat_protocol::verify_user::VerifyUserAcceptRequest | impl | -
+impl core::clone::Clone for wechat_protocol::voice_trans::CheckVoiceReply | impl | -
+impl core::clone::Clone for wechat_protocol::voice_trans::UploadVoiceTransReply | impl | -
+impl core::clone::Clone for wechat_protocol::voice_trans::VoiceTransInput | impl | -
+impl core::clone::Clone for wechat_protocol::voice_trans::VoiceTransResult | impl | -
+impl core::clone::Clone for wechat_protocol::voice_trans::VoiceTransScene | impl | -
+impl core::clone::Clone for wechat_protocol::voice_trans::VoiceTransText | impl | -
+impl core::clone::Clone for wechat_protocol::voice_trans::VoiceTransUpload | impl | -
 impl core::clone::Clone for wechat_protocol::wire::AddMessage | impl | -
 impl core::clone::Clone for wechat_protocol::wire::AppAttachChunk | impl | -
 impl core::clone::Clone for wechat_protocol::wire::AppAttachRequest | impl | -
@@ -1390,6 +1461,10 @@ impl core::cmp::Eq for wechat_protocol::media::MediaQuality | impl | -
 impl core::cmp::Eq for wechat_protocol::media::SourceEvidence | impl | -
 impl core::cmp::Eq for wechat_protocol::media::VideoRepresentationMismatch | impl | -
 impl core::cmp::Eq for wechat_protocol::media_send::SendStatus | impl | -
+impl core::cmp::Eq for wechat_protocol::msg_translate::TextLangDetectReply | impl | -
+impl core::cmp::Eq for wechat_protocol::msg_translate::TranslateReply | impl | -
+impl core::cmp::Eq for wechat_protocol::msg_translate::TranslateTextInput | impl | -
+impl core::cmp::Eq for wechat_protocol::msg_translate::TranslatedText | impl | -
 impl core::cmp::Eq for wechat_protocol::openim::OpenImContact | impl | -
 impl core::cmp::Eq for wechat_protocol::openim::OpenImServiceError | impl | -
 impl core::cmp::Eq for wechat_protocol::protobuf::Field | impl | -
@@ -1398,6 +1473,13 @@ impl core::cmp::Eq for wechat_protocol::push::Notification | impl | -
 impl core::cmp::Eq for wechat_protocol::quote_send::QuoteReference | impl | -
 impl core::cmp::Eq for wechat_protocol::verify_user::VerifyUserAcceptReply | impl | -
 impl core::cmp::Eq for wechat_protocol::verify_user::VerifyUserAcceptRequest | impl | -
+impl core::cmp::Eq for wechat_protocol::voice_trans::CheckVoiceReply | impl | -
+impl core::cmp::Eq for wechat_protocol::voice_trans::UploadVoiceTransReply | impl | -
+impl core::cmp::Eq for wechat_protocol::voice_trans::VoiceTransInput | impl | -
+impl core::cmp::Eq for wechat_protocol::voice_trans::VoiceTransResult | impl | -
+impl core::cmp::Eq for wechat_protocol::voice_trans::VoiceTransScene | impl | -
+impl core::cmp::Eq for wechat_protocol::voice_trans::VoiceTransText | impl | -
+impl core::cmp::Eq for wechat_protocol::voice_trans::VoiceTransUpload | impl | -
 impl core::cmp::Eq for wechat_protocol::wire::AppAttachChunk | impl | -
 impl core::cmp::Eq for wechat_protocol::wire::AppAttachRequest | impl | -
 impl core::cmp::PartialEq for wechat_protocol::AccountIdentity | impl | -
@@ -1446,6 +1528,10 @@ impl core::cmp::PartialEq for wechat_protocol::media::MediaQuality | impl | -
 impl core::cmp::PartialEq for wechat_protocol::media::SourceEvidence | impl | -
 impl core::cmp::PartialEq for wechat_protocol::media::VideoRepresentationMismatch | impl | -
 impl core::cmp::PartialEq for wechat_protocol::media_send::SendStatus | impl | -
+impl core::cmp::PartialEq for wechat_protocol::msg_translate::TextLangDetectReply | impl | -
+impl core::cmp::PartialEq for wechat_protocol::msg_translate::TranslateReply | impl | -
+impl core::cmp::PartialEq for wechat_protocol::msg_translate::TranslateTextInput | impl | -
+impl core::cmp::PartialEq for wechat_protocol::msg_translate::TranslatedText | impl | -
 impl core::cmp::PartialEq for wechat_protocol::openim::OpenImContact | impl | -
 impl core::cmp::PartialEq for wechat_protocol::openim::OpenImServiceError | impl | -
 impl core::cmp::PartialEq for wechat_protocol::protobuf::Field | impl | -
@@ -1454,6 +1540,13 @@ impl core::cmp::PartialEq for wechat_protocol::push::Notification | impl | -
 impl core::cmp::PartialEq for wechat_protocol::quote_send::QuoteReference | impl | -
 impl core::cmp::PartialEq for wechat_protocol::verify_user::VerifyUserAcceptReply | impl | -
 impl core::cmp::PartialEq for wechat_protocol::verify_user::VerifyUserAcceptRequest | impl | -
+impl core::cmp::PartialEq for wechat_protocol::voice_trans::CheckVoiceReply | impl | -
+impl core::cmp::PartialEq for wechat_protocol::voice_trans::UploadVoiceTransReply | impl | -
+impl core::cmp::PartialEq for wechat_protocol::voice_trans::VoiceTransInput | impl | -
+impl core::cmp::PartialEq for wechat_protocol::voice_trans::VoiceTransResult | impl | -
+impl core::cmp::PartialEq for wechat_protocol::voice_trans::VoiceTransScene | impl | -
+impl core::cmp::PartialEq for wechat_protocol::voice_trans::VoiceTransText | impl | -
+impl core::cmp::PartialEq for wechat_protocol::voice_trans::VoiceTransUpload | impl | -
 impl core::cmp::PartialEq for wechat_protocol::wire::AppAttachChunk | impl | -
 impl core::cmp::PartialEq for wechat_protocol::wire::AppAttachRequest | impl | -
 impl core::convert::From<wechat_protocol::calls::personal::HostOperation> for wechat_protocol::calls::host_policy::CallHostRoute | impl | -
@@ -1465,6 +1558,7 @@ impl core::default::Default for wechat_protocol::calls::signaling::CloudRequest 
 impl core::default::Default for wechat_protocol::calls::signaling::CommonRequest | impl | -
 impl core::default::Default for wechat_protocol::calls::signaling::CommonResponse | impl | -
 impl core::default::Default for wechat_protocol::media::ChannelsDownloadFacts | impl | -
+impl core::default::Default for wechat_protocol::voice_trans::VoiceTransText | impl | -
 impl core::error::Error for wechat_protocol::AccountInterrupted | impl | -
 impl core::error::Error for wechat_protocol::AccountPersistenceFailed | impl | -
 impl core::error::Error for wechat_protocol::NativeRequestNotSubmitted | impl | -
@@ -1543,12 +1637,23 @@ impl core::fmt::Debug for wechat_protocol::media::TpMediaDescriptor | impl | -
 impl core::fmt::Debug for wechat_protocol::media::VideoRepresentationMismatch | impl | -
 impl core::fmt::Debug for wechat_protocol::media_send::MediaSendResult | impl | -
 impl core::fmt::Debug for wechat_protocol::media_send::SendStatus | impl | -
+impl core::fmt::Debug for wechat_protocol::msg_translate::TextLangDetectReply | impl | -
+impl core::fmt::Debug for wechat_protocol::msg_translate::TranslateReply | impl | -
+impl core::fmt::Debug for wechat_protocol::msg_translate::TranslateTextInput | impl | -
+impl core::fmt::Debug for wechat_protocol::msg_translate::TranslatedText | impl | -
 impl core::fmt::Debug for wechat_protocol::openim::OpenImContact | impl | -
 impl core::fmt::Debug for wechat_protocol::openim::OpenImServiceError | impl | -
 impl core::fmt::Debug for wechat_protocol::push::Notification | impl | -
 impl core::fmt::Debug for wechat_protocol::quote_send::QuoteReference | impl | -
 impl core::fmt::Debug for wechat_protocol::verify_user::VerifyUserAcceptReply | impl | -
 impl core::fmt::Debug for wechat_protocol::verify_user::VerifyUserAcceptRequest | impl | -
+impl core::fmt::Debug for wechat_protocol::voice_trans::CheckVoiceReply | impl | -
+impl core::fmt::Debug for wechat_protocol::voice_trans::UploadVoiceTransReply | impl | -
+impl core::fmt::Debug for wechat_protocol::voice_trans::VoiceTransInput | impl | -
+impl core::fmt::Debug for wechat_protocol::voice_trans::VoiceTransResult | impl | -
+impl core::fmt::Debug for wechat_protocol::voice_trans::VoiceTransScene | impl | -
+impl core::fmt::Debug for wechat_protocol::voice_trans::VoiceTransText | impl | -
+impl core::fmt::Debug for wechat_protocol::voice_trans::VoiceTransUpload | impl | -
 impl core::fmt::Debug for wechat_protocol::wire::AppAttachChunk | impl | -
 impl core::fmt::Debug for wechat_protocol::wire::AppAttachRequest | impl | -
 impl core::fmt::Debug for wechat_protocol::wire::Heartbeat | impl | -
@@ -1596,6 +1701,8 @@ impl core::marker::Copy for wechat_protocol::media::SourceEvidence | impl | -
 impl core::marker::Copy for wechat_protocol::media::VideoRepresentationMismatch | impl | -
 impl core::marker::Copy for wechat_protocol::openim::OpenImServiceError | impl | -
 impl core::marker::Copy for wechat_protocol::push::Notification | impl | -
+impl core::marker::Copy for wechat_protocol::voice_trans::VoiceTransScene | impl | -
+impl core::marker::Copy for wechat_protocol::voice_trans::VoiceTransUpload | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::AccountIdentity | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::AccountInterrupted | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::AccountLifecycle | impl | -
@@ -1642,6 +1749,10 @@ impl core::marker::StructuralPartialEq for wechat_protocol::media::MediaQuality 
 impl core::marker::StructuralPartialEq for wechat_protocol::media::SourceEvidence | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::media::VideoRepresentationMismatch | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::media_send::SendStatus | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::msg_translate::TextLangDetectReply | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::msg_translate::TranslateReply | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::msg_translate::TranslateTextInput | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::msg_translate::TranslatedText | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::openim::OpenImContact | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::openim::OpenImServiceError | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::protobuf::Field | impl | -
@@ -1650,6 +1761,13 @@ impl core::marker::StructuralPartialEq for wechat_protocol::push::Notification |
 impl core::marker::StructuralPartialEq for wechat_protocol::quote_send::QuoteReference | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::verify_user::VerifyUserAcceptReply | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::verify_user::VerifyUserAcceptRequest | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::voice_trans::CheckVoiceReply | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::voice_trans::UploadVoiceTransReply | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::voice_trans::VoiceTransInput | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::voice_trans::VoiceTransResult | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::voice_trans::VoiceTransScene | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::voice_trans::VoiceTransText | impl | -
+impl core::marker::StructuralPartialEq for wechat_protocol::voice_trans::VoiceTransUpload | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::wire::AppAttachChunk | impl | -
 impl core::marker::StructuralPartialEq for wechat_protocol::wire::AppAttachRequest | impl | -
 impl core::ops::drop::Drop for wechat_protocol::AccountState | impl | -
@@ -1725,9 +1843,17 @@ impl serde_core::de::Deserialize<'de> for wechat_protocol::media_send::MediaSend
 impl serde_core::de::Deserialize<'de> for wechat_protocol::media_send::SendStatus | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::mmtls::ShortSession | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::mmtls::Ticket | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::msg_translate::TextLangDetectReply | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::msg_translate::TranslateReply | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::msg_translate::TranslatedText | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::openim::OpenImContact | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::quote_send::QuoteReference | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::verify_user::VerifyUserAcceptRequest | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::voice_trans::CheckVoiceReply | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::voice_trans::UploadVoiceTransReply | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::voice_trans::VoiceTransResult | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::voice_trans::VoiceTransText | impl<'de> | -
+impl serde_core::de::Deserialize<'de> for wechat_protocol::voice_trans::VoiceTransUpload | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::wire::AddMessage | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::wire::AppAttachChunk | impl<'de> | -
 impl serde_core::de::Deserialize<'de> for wechat_protocol::wire::AppAttachRequest | impl<'de> | -
@@ -1802,9 +1928,17 @@ impl serde_core::ser::Serialize for wechat_protocol::media_send::MediaSendResult
 impl serde_core::ser::Serialize for wechat_protocol::media_send::SendStatus | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::mmtls::ShortSession | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::mmtls::Ticket | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::msg_translate::TextLangDetectReply | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::msg_translate::TranslateReply | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::msg_translate::TranslatedText | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::openim::OpenImContact | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::quote_send::QuoteReference | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::verify_user::VerifyUserAcceptRequest | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::voice_trans::CheckVoiceReply | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::voice_trans::UploadVoiceTransReply | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::voice_trans::VoiceTransResult | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::voice_trans::VoiceTransText | impl | -
+impl serde_core::ser::Serialize for wechat_protocol::voice_trans::VoiceTransUpload | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::wire::AddMessage | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::wire::AppAttachChunk | impl | -
 impl serde_core::ser::Serialize for wechat_protocol::wire::AppAttachRequest | impl | -
@@ -1839,6 +1973,7 @@ mod wechat_protocol::file_upload | - | File-upload message reservation. This aut
 mod wechat_protocol::media | - | Bounded native CDN transport. This uses the observed HTTP carrier on port 443, not HTTPS. Media encryption and advertised size/digests are checked separately.
 mod wechat_protocol::media_send | - | Final media-message metadata. CDN upload and message submission are separate steps; persist source bytes, generated keys and intent before either step.
 mod wechat_protocol::mmtls | - | Fresh pinned MMTLS handshake and authenticated shortlink exchange.
+mod wechat_protocol::msg_translate | - | Message translation and language detection wire codecs: - `gettranstext` (CGI 631): batch text translation. - `textlangdetect` (CGI 15957, `/cgi-bin/spr-bin/textlangdetect`): language detection.
 mod wechat_protocol::openim | - | Read one exact OpenIM contact through the supported native contact operation.
 mod wechat_protocol::protobuf | - | Bounded numbered protobuf primitives. Unknown fields and full u64 values survive.
 mod wechat_protocol::push | - | Persistent authenticated incoming notifications. The outer longlink command is distinct from the encrypted business CGI: heartbeat 238/518, sync 121/138.
@@ -1846,6 +1981,7 @@ mod wechat_protocol::quote_send | - | Quoted app-message metadata. Callers resol
 mod wechat_protocol::silk | - | Bounded independent SILK SDK wrapper. Public source/license pins are under vendor/silk; no WeChat codec library is linked or loaded.
 mod wechat_protocol::trace | - | Protocol chain tracing for grey-scale debugging.
 mod wechat_protocol::verify_user | - | Accept one inbound contact request through the supported contact operation.
+mod wechat_protocol::voice_trans | - | Voice-to-text transcription wire codecs (`checkvoicetrans` CGI 546, `uploadvoicefortrans` CGI 547, and `getvoicetransres` CGI 548).
 mod wechat_protocol::wire | - | Typed numbered business messages for the supported native profile.
 struct wechat_protocol::AcceptContactRequest | struct { public fields } | Acceptance input, bound to the latest received request.
 struct wechat_protocol::AccountIdentity | struct { public fields } | MISSING DOC
@@ -1978,6 +2114,10 @@ struct wechat_protocol::mmtls::Record | struct { public fields } | MISSING DOC
 struct wechat_protocol::mmtls::Session | struct { private fields } | MISSING DOC
 struct wechat_protocol::mmtls::ShortSession | struct { public fields } | MISSING DOC
 struct wechat_protocol::mmtls::Ticket | struct { public fields } | MISSING DOC
+struct wechat_protocol::msg_translate::TextLangDetectReply | struct { public fields } | Decoded reply from `textlangdetect` (CGI 15957).
+struct wechat_protocol::msg_translate::TranslateReply | struct { public fields } | Decoded reply from `gettranstext` (CGI 631).
+struct wechat_protocol::msg_translate::TranslateTextInput | struct { public fields } | One text submitted in a `gettranstext` (CGI 631) batch.
+struct wechat_protocol::msg_translate::TranslatedText | struct { public fields } | One translated text returned by `gettranstext` (CGI 631).
 struct wechat_protocol::openim::OpenImContact | struct { public fields } | Supplied contact fields for one accepted OpenIM identity.
 struct wechat_protocol::openim::OpenImServiceError | struct { public fields } | A service rejection retaining the signed OpenIM response code.
 struct wechat_protocol::protobuf::Field | struct { public fields } | MISSING DOC
@@ -1985,6 +2125,12 @@ struct wechat_protocol::push::Notification | struct { public fields } | MISSING 
 struct wechat_protocol::quote_send::QuoteReference | struct { public fields } | A reference to the immediate selected message. App messages retain raw type 49 here; their application subtype belongs in their serialized content.
 struct wechat_protocol::verify_user::VerifyUserAcceptReply | struct { public fields } | The reply for one contact-request action, retaining the signed code.
 struct wechat_protocol::verify_user::VerifyUserAcceptRequest | struct { public fields } | One contact request to act on, exactly as received with that request.
+struct wechat_protocol::voice_trans::CheckVoiceReply | struct { public fields } | Decoded reply from `checkvoicetrans` (CGI 546).
+struct wechat_protocol::voice_trans::UploadVoiceTransReply | struct { public fields } | Decoded reply from `uploadvoicefortrans` (CGI 547).
+struct wechat_protocol::voice_trans::VoiceTransInput | struct { public fields } | One voice note submitted for transcription.
+struct wechat_protocol::voice_trans::VoiceTransResult | struct { public fields } | Decoded reply from `getvoicetransres` (CGI 548).
+struct wechat_protocol::voice_trans::VoiceTransText | struct { public fields } | Text the service returned for a voice note.
+struct wechat_protocol::voice_trans::VoiceTransUpload | struct { public fields } | The audio the service still wants, from a `checkvoicetrans` reply.
 struct wechat_protocol::wire::AddMessage | struct { public fields } | MISSING DOC
 struct wechat_protocol::wire::AppAttachChunk | struct { public fields } | One verified chunk returned by `/cgi-bin/micromsg-bin/downloadappattach`.
 struct wechat_protocol::wire::AppAttachRequest | struct { public fields } | Parameters for one `/cgi-bin/micromsg-bin/downloadappattach` chunk request.
@@ -2051,7 +2197,9 @@ variant wechat_protocol::Service::QrLogin | - | QR challenge creation.
 variant wechat_protocol::Service::Room | - | Group member roster.
 variant wechat_protocol::Service::SavedDeviceLogin | - | Confirmation push for a saved device.
 variant wechat_protocol::Service::Sync | - | Message sync.
+variant wechat_protocol::Service::Translation | - | Message translation and language detection (`gettranstext`, `textlangdetect`).
 variant wechat_protocol::Service::Voice | - | Voice chunk download.
+variant wechat_protocol::Service::VoiceTranscription | - | Voice-to-text transcription (`checkvoicetrans`, `uploadvoicefortrans`, `getvoicetransres`).
 variant wechat_protocol::calls::audio_packet::TransmitScope::IsolatedCompatibilityTest | { public fields } | MISSING DOC
 variant wechat_protocol::calls::audio_packet::TransmitScope::LegacyRelayAudio | { public fields } | MISSING DOC
 variant wechat_protocol::calls::audio_packet::TransmitScope::VerifiedGeneration | { public fields } | MISSING DOC
@@ -2117,3 +2265,5 @@ variant wechat_protocol::protobuf::Value::Bytes | (alloc::vec::Vec<u8>) | MISSIN
 variant wechat_protocol::protobuf::Value::Fixed32 | ([u8; 4]) | MISSING DOC
 variant wechat_protocol::protobuf::Value::Fixed64 | ([u8; 8]) | MISSING DOC
 variant wechat_protocol::protobuf::Value::Varint | (u64) | MISSING DOC
+variant wechat_protocol::voice_trans::VoiceTransScene::Direct | - | A chat with one person.
+variant wechat_protocol::voice_trans::VoiceTransScene::Group | - | A group.

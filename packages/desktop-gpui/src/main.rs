@@ -2,6 +2,7 @@
 //!
 //! This is a standalone experiment, not a shipped application. See README.md.
 
+mod assets;
 #[cfg(feature = "chat-slice")]
 mod chat_view;
 #[cfg(not(feature = "chat-slice"))]
@@ -18,6 +19,7 @@ mod chat_view {
         pub fn new(
             _hub: Option<Arc<HubClient>>,
             initial_status: String,
+            _tray: Option<crate::tray::Handle>,
             _window: &mut Window,
             _cx: &mut Context<Self>,
         ) -> Self {
@@ -37,9 +39,13 @@ mod chat_view {
     }
 }
 
+mod error_text;
+mod i18n;
 #[cfg(feature = "chat-slice")]
 mod media_ui;
+mod theme;
 mod tray;
+mod ui_settings;
 #[cfg(feature = "chat-slice")]
 mod video;
 #[cfg(feature = "chat-slice")]
@@ -59,7 +65,7 @@ fn connect_hub() -> (Option<Arc<HubClient>>, String) {
     };
     let config = match config::load(&path) {
         Ok(config) => config,
-        Err(error) => return (None, format!("Desktop settings unavailable: {error:#}")),
+        Err(_) => return (None, "Desktop settings unavailable".to_owned()),
     };
     let Some(connection) = config::active_connection(&config) else {
         return (None, "No active desktop connection".to_owned());
@@ -74,15 +80,12 @@ fn connect_hub() -> (Option<Arc<HubClient>>, String) {
         None => match config::read_key(&config.installation_id, &connection.id) {
             Ok(Some(token)) => token,
             Ok(None) => return (None, "Hub access key is not in the keyring".to_owned()),
-            Err(error) => return (None, format!("Keyring unavailable: {error:#}")),
+            Err(_) => return (None, "Keyring unavailable".to_owned()),
         },
     };
     match HubClient::new(&connection.endpoint, &token) {
-        Ok(client) => (
-            Some(Arc::new(client)),
-            format!("Hub {} configured", connection.endpoint),
-        ),
-        Err(error) => (None, format!("Invalid hub connection: {error:#}")),
+        Ok(client) => (Some(Arc::new(client)), "Hub connected".to_owned()),
+        Err(_) => (None, "Invalid hub connection".to_owned()),
     }
 }
 
@@ -104,6 +107,7 @@ fn single_instance_lock() -> Result<std::fs::File> {
 }
 
 fn main() {
+    i18n::init();
     let _lock = match single_instance_lock() {
         Ok(file) => file,
         Err(error) => {
@@ -114,7 +118,7 @@ fn main() {
 
     let (tray_tx, tray_rx) = smol::channel::unbounded::<tray::Command>();
     // A bare virtual X11 display has no status notifier host; opt out for headless checks.
-    let _tray = if std::env::var_os("GPUI_POC_NO_TRAY").is_none() {
+    let tray = if std::env::var_os("GPUI_POC_NO_TRAY").is_none() {
         match tray::install(tray_tx) {
             Ok(tray) => Some(tray),
             Err(error) => {
@@ -125,14 +129,17 @@ fn main() {
     } else {
         None
     };
+    let tray_for_view = tray.clone();
 
     let (hub, status) = connect_hub();
     let window_slot: Arc<Mutex<Option<AnyWindowHandle>>> = Arc::new(Mutex::new(None));
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::AppAssets)
         .run(move |cx| {
+            cx.set_app_identity("io.github.thisnick.agent-wechat", "Agent WeChat");
             gpui_kit::init(cx);
+            theme::install(cx);
 
             let notification_slot = window_slot.clone();
             cx.on_system_notification_response(move |response, cx| {
@@ -160,12 +167,21 @@ fn main() {
             })
             .detach();
 
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(800.)), cx)),
-                ..Default::default()
+            #[allow(unused_mut)]
+            let mut options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(820.)), cx)),
+                window_min_size: Some(size(px(900.), px(560.))),
+                ..gpui_kit::component::TitleBar::window_options()
             };
+            #[cfg(feature = "chat-slice")]
+            {
+                options.icon = Some(assets::window_icon());
+            }
+            let view_tray = tray_for_view.clone();
             let open = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| ChatView::new(hub.clone(), status.clone(), window, cx))
+                cx.new(|cx| {
+                    ChatView::new(hub.clone(), status.clone(), view_tray.clone(), window, cx)
+                })
             });
             let handle_slot = window_slot.clone();
             cx.spawn(async move |_| {

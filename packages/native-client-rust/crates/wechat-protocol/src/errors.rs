@@ -34,6 +34,11 @@ pub enum Service {
     GroupMetadata,
     /// Avatar lookup.
     Avatar,
+    /// Message translation and language detection (`gettranstext`, `textlangdetect`).
+    Translation,
+    /// Voice-to-text transcription (`checkvoicetrans`, `uploadvoicefortrans`,
+    /// `getvoicetransres`).
+    VoiceTranscription,
     /// Voice chunk download.
     Voice,
     /// Application attachment chunk download.
@@ -76,6 +81,8 @@ impl Service {
             Self::Room => "Room service",
             Self::GroupMetadata => "Group metadata service",
             Self::Avatar => "Avatar service",
+            Self::Translation => "Translation service",
+            Self::VoiceTranscription => "Voice transcription service",
             Self::Voice => "Voice service",
             Self::AppAttachment => "Application attachment service",
             Self::FileUploadReservation => "File upload reservation",
@@ -147,6 +154,8 @@ impl ServiceRejected {
                     | Service::Contact
                     | Service::ContactSync
                     | Service::AppAttachment
+                    | Service::Translation
+                    | Service::VoiceTranscription
                     | Service::SavedDeviceLogin
                     | Service::AccountAuthentication
                     | Service::AutomaticAuthentication
@@ -250,6 +259,8 @@ mod tests {
             Service::Contact,
             Service::ContactSync,
             Service::AppAttachment,
+            Service::Translation,
+            Service::VoiceTranscription,
             Service::SavedDeviceLogin,
             Service::AccountAuthentication,
             Service::AutomaticAuthentication,

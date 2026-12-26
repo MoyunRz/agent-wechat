@@ -48,6 +48,11 @@ pub struct NativeMessage {
     #[serde(default)]
     #[ts(optional)]
     pub app_message_type: Option<i32>,
+    /// Length of a voice message in milliseconds. Omitted for other messages and when the saved
+    /// voice metadata has no length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub voice_duration_ms: Option<u32>,
     /// The message this one replies to, when it is a quote reply. Null otherwise.
     #[serde(default)]
     #[ts(optional)]
@@ -61,6 +66,16 @@ pub struct NativeMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub location: Option<wechat_core::LocationCard>,
+    /// The text of a voice note once it was turned into text in WeChat or with
+    /// `POST /v1/accounts/{account}/messages/{id}/transcript`. Omitted for other messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transcript: Option<wechat_core::MessageTranscript>,
+    /// The message in another language once it was translated in WeChat or with
+    /// `POST /v1/accounts/{account}/messages/{id}/translation`. Omitted when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub translation: Option<wechat_core::MessageTranslation>,
     /// Recall details. Present only when the message was recalled, in which case `body` is
     /// `[Message recalled]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -815,6 +830,11 @@ pub fn typescript() -> String {
         wechat_core::LinkCard::decl(),
         wechat_core::LocationCoordinateSystem::decl(),
         wechat_core::LocationCard::decl(),
+        wechat_core::TranscriptStatus::decl(),
+        wechat_core::MessageTranscript::decl(),
+        wechat_core::MessageTranslationRequest::decl(),
+        wechat_core::MessageTranslation::decl(),
+        wechat_core::MessageTranslationRemoval::decl(),
         NativeRecallInfo::decl(),
         NativeMessage::decl(),
         wechat_core::PeerCategory::decl(),
@@ -895,6 +915,21 @@ pub fn typescript() -> String {
         NativeMediaBatch::decl(),
         wechat_core::media_types::MediaJob::decl(),
         wechat_store::OwnedMediaSource::decl(),
+        wechat_core::MomentKind::decl(),
+        wechat_core::MomentMediaKind::decl(),
+        wechat_core::MomentMediaItem::decl(),
+        wechat_core::MomentShareKind::decl(),
+        wechat_core::MomentShare::decl(),
+        wechat_core::MomentLocation::decl(),
+        wechat_core::MomentLike::decl(),
+        wechat_core::MomentReplyTo::decl(),
+        wechat_core::MomentSticker::decl(),
+        wechat_core::MomentComment::decl(),
+        wechat_core::Moment::decl(),
+        wechat_core::MomentPage::decl(),
+        crate::moments::MomentMediaVariant::decl(),
+        crate::moments::MomentsQuery::decl(),
+        crate::moments::MomentMediaQuery::decl(),
     ];
     let mut output=format!("// Generated from wechat-api/src/contracts.rs. Do not edit.\nexport const NATIVE_MAX_SOURCE_BYTES = {} as const;\nexport const NATIVE_MAX_ORDINARY_SOURCE_BYTES = {} as const;\nexport const NATIVE_MAX_VIDEO_SOURCE_BYTES = {} as const;\n",wechat_core::MAX_SOURCE_BYTES,wechat_core::MAX_ORDINARY_SOURCE_BYTES,wechat_core::MAX_VIDEO_SOURCE_BYTES);
     for declaration in declarations {
@@ -1031,6 +1066,68 @@ mod tests {
         assert!(generated.contains("replacementText?: string | null"));
         assert!(!generated.contains("originalSenderId"));
         assert!(!generated.contains("originalDirection"));
+    }
+    #[test]
+    fn message_results_are_optional_and_exported_in_typescript() {
+        let base = serde_json::json!({
+            "id": "m",
+            "accountId": "a",
+            "threadId": "t",
+            "serverId": null,
+            "senderId": null,
+            "type": 34,
+            "direction": "incoming",
+            "body": null,
+            "createdAt": null,
+            "mentions": {"state":"unknown","userIds":[],"self":null,"all":null,"source":null},
+            "version": "1",
+            "media": []
+        });
+        let without_results: NativeMessage = serde_json::from_value(base.clone()).unwrap();
+        assert!(without_results.transcript.is_none());
+        assert!(without_results.translation.is_none());
+        let mut with_results = base;
+        with_results["transcript"] =
+            serde_json::json!({"provider":"wechat","status":"done","text":"hello"});
+        with_results["translation"] =
+            serde_json::json!({"provider":"wechat","text":"你好","to":"zh_CN"});
+        let parsed: NativeMessage = serde_json::from_value(with_results).unwrap();
+        assert_eq!(parsed.transcript.unwrap().text, "hello");
+        assert_eq!(parsed.translation.unwrap().to, "zh_CN");
+        let generated = typescript();
+        assert!(generated.contains("export type TranscriptStatus ="));
+        assert!(generated.contains("export type MessageTranscript ="));
+        assert!(generated.contains("export type MessageTranslationRequest ="));
+        assert!(generated.contains("export type MessageTranslation ="));
+        assert!(generated.contains("export type MessageTranslationRemoval ="));
+        assert!(generated.contains("transcript?: MessageTranscript"));
+        assert!(generated.contains("translation?: MessageTranslation"));
+    }
+
+    #[test]
+    fn voice_duration_is_optional_and_exported_in_typescript() {
+        let base = serde_json::json!({
+            "id": "m",
+            "accountId": "a",
+            "threadId": "t",
+            "serverId": null,
+            "senderId": null,
+            "type": 34,
+            "direction": "incoming",
+            "body": null,
+            "createdAt": null,
+            "mentions": {"state":"unknown","userIds":[],"self":null,"all":null,"source":null},
+            "version": "1",
+            "media": []
+        });
+        let without_duration: NativeMessage = serde_json::from_value(base.clone()).unwrap();
+        assert!(without_duration.voice_duration_ms.is_none());
+
+        let mut with_duration = base;
+        with_duration["voiceDurationMs"] = serde_json::json!(55_000);
+        let parsed: NativeMessage = serde_json::from_value(with_duration).unwrap();
+        assert_eq!(parsed.voice_duration_ms, Some(55_000));
+        assert!(typescript().contains("voiceDurationMs?: number"));
     }
     #[test]
     fn deleted_members_preserve_position_without_fabricated_resources() {

@@ -1,7 +1,6 @@
 //! Global search across saved contacts, loaded groups and daemon messages.
 
 use super::*;
-use gpui_kit::component::label::Label;
 use wechat_hub_client::models::{Contact, Message, Thread};
 
 const GLOBAL_SEARCH_LIMIT: usize = 20;
@@ -51,7 +50,7 @@ pub(super) fn thread_name(thread: &Thread) -> String {
     if peer.ends_with("@openim") {
         let name = thread.display_name.as_deref().map(str::trim).unwrap_or("");
         if name.is_empty() || name == peer {
-            return "WeCom customer service".into();
+            return i18n::t("WeCom customer service");
         }
     }
     let name = thread.display_name.as_deref().map(str::trim).unwrap_or("");
@@ -60,7 +59,7 @@ pub(super) fn thread_name(thread: &Thread) -> String {
     } else if !thread.id.is_empty() {
         thread.id.clone()
     } else {
-        "Untitled chat".into()
+        i18n::t("Untitled chat")
     }
 }
 
@@ -124,12 +123,12 @@ impl ChatView {
             return;
         }
         let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
-            self.search.error = Some("Sign in to search".into());
+            self.search.error = Some(i18n::t("Sign in to search"));
             cx.notify();
             return;
         };
         if !self.state.is_signed_in() {
-            self.search.error = Some("Sign in to search".into());
+            self.search.error = Some(i18n::t("Sign in to search"));
             cx.notify();
             return;
         }
@@ -167,7 +166,8 @@ impl ChatView {
                     Err(error) => {
                         this.search.contacts.clear();
                         this.search.messages.clear();
-                        this.search.error = Some(format!("Search failed: {error:#}"));
+                        this.search.error =
+                            Some(trf!("Search failed: {}", user_error_detail(&error)));
                         this.trace(serde_json::json!({
                             "event": "search.global.error",
                             "error": format!("{error:#}"),
@@ -251,7 +251,6 @@ impl ChatView {
     }
 
     pub(super) fn render_global_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.theme().colors;
         let query = self
             .global_search_input
             .read(cx)
@@ -287,150 +286,260 @@ impl ChatView {
             .map(|thread| (thread.id.clone(), thread_name(thread)))
             .collect();
 
-        div()
-            .p_3()
-            .border_b_1()
-            .border_color(colors.border)
-            .flex()
-            .flex_col()
-            .gap_2()
+        let result_section = |heading: String, rows: Vec<AnyElement>| -> AnyElement {
+            v_flex()
+                .gap(px(2.))
+                .when(!rows.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .px(px(8.))
+                            .pt(px(8.))
+                            .pb(px(2.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::muted_soft())
+                            .child(heading),
+                    )
+                })
+                .children(rows)
+                .into_any_element()
+        };
+
+        let contact_rows: Vec<AnyElement> = contacts
+            .into_iter()
+            .map(|contact| {
+                let name = super::contacts_ui::contact_name(&contact);
+                let peer = super::contacts_ui::contact_peer(&contact);
+                let key = GlobalSearchHit::Contact(contact.clone()).id();
+                let label = if name == peer {
+                    name
+                } else {
+                    format!("{name} · {peer}")
+                };
+                SearchResultRow::new(
+                    SharedString::from(format!("global-contact-{key}")),
+                    label,
+                    IconName::ContactRound,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.activate_global_search_hit(GlobalSearchHit::Contact(contact.clone()), cx)
+                }))
+                .into_any_element()
+            })
+            .collect();
+
+        let group_rows: Vec<AnyElement> = groups
+            .into_iter()
+            .map(|thread| {
+                let label = thread_name(&thread);
+                let key = thread.id.clone();
+                SearchResultRow::new(
+                    SharedString::from(format!("global-thread-{key}")),
+                    label,
+                    IconName::Users,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.activate_global_search_hit(GlobalSearchHit::Thread(thread.clone()), cx)
+                }))
+                .into_any_element()
+            })
+            .collect();
+
+        let message_rows: Vec<AnyElement> = messages
+            .into_iter()
+            .map(|message| {
+                let label = thread_labels
+                    .get(&message.thread_id)
+                    .cloned()
+                    .unwrap_or_else(|| message.thread_id.clone());
+                let body = snippet(message.body.as_deref().unwrap_or(""));
+                let key = message.id.clone();
+                SearchResultRow::new(
+                    SharedString::from(format!("global-message-{key}")),
+                    format!("{label}: {body}"),
+                    IconName::MessageCircle,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.activate_global_search_hit(GlobalSearchHit::Message(message.clone()), cx)
+                }))
+                .into_any_element()
+            })
+            .collect();
+
+        let empty =
+            !query.is_empty() && !loading && contacts_empty && groups_empty && messages_empty;
+
+        let panel = v_flex()
+            .id("global-search-panel")
+            .occlude()
+            .w(px(600.))
+            .max_h(px(560.))
+            .rounded(px(16.))
+            .border_1()
+            .border_color(theme::border_strong())
+            .bg(theme::panel_elevated())
+            .overflow_hidden()
             .child(
                 h_flex()
-                    .justify_between()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(theme::border())
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_lg().child(Label::new("Global search")))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(Label::new(
-                                        "Search contacts, group chats and messages. Enter opens the first result.",
-                                    )),
-                            ),
+                        Icon::new(IconName::Search)
+                            .size(px(16.))
+                            .text_color(theme::muted_soft()),
                     )
                     .child(
-                        Button::new("global-search-close")
-                            .label("Close")
-                            .on_click(cx.listener(|this, _, _, cx| this.close_global_search(cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Input::new(&self.global_search_input).flex_1())
+                        Input::new(&self.global_search_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .flex_1(),
+                    )
                     .when(loading, |this| {
                         this.child(
                             div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(Label::new("Searching…")),
+                                .text_size(px(11.5))
+                                .text_color(theme::muted_soft())
+                                .child(i18n::t("Searching…")),
                         )
-                    }),
+                    })
+                    .child(
+                        Button::new("global-search-close")
+                            .icon(IconName::X)
+                            .ghost()
+                            .size(px(28.))
+                            .rounded(px(8.))
+                            .text_color(theme::muted())
+                            .on_click(cx.listener(|this, _, _, cx| this.close_global_search(cx))),
+                    ),
             )
             .when_some(error, |this, error| {
                 this.child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(0xdc2626))
-                        .child(Label::new(error)),
+                        .px(px(14.))
+                        .py(px(8.))
+                        .text_size(px(12.))
+                        .text_color(theme::danger_text())
+                        .child(error),
                 )
             })
             .child(
-                div()
-                    .max_h(px(220.))
+                v_flex()
+                    .id("global-search-results")
+                    .flex_1()
+                    .min_h(px(0.))
                     .overflow_y_scrollbar()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(!contacts.is_empty(), |this| {
+                    .p(px(6.))
+                    .when(query.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(Label::new(format!("Contacts · {}", contacts.len()))),
+                                .px(px(12.))
+                                .py(px(18.))
+                                .text_size(px(12.))
+                                .text_color(theme::muted())
+                                .child(i18n::t("Search contacts, group chats and messages. Enter opens the first result.")),
                         )
                     })
-                    .children(contacts.into_iter().map(|contact| {
-                        let name = super::contacts_ui::contact_name(&contact);
-                        let peer = super::contacts_ui::contact_peer(&contact);
-                        let key = GlobalSearchHit::Contact(contact.clone()).id();
-                        Button::new(SharedString::from(format!("global-contact-{key}")))
-                            .label(if name == peer {
-                                name
-                            } else {
-                                format!("{name} · {peer}")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.activate_global_search_hit(
-                                    GlobalSearchHit::Contact(contact.clone()),
-                                    cx,
-                                )
-                            }))
-                    }))
-                    .when(!groups.is_empty(), |this| {
+                    .when(empty, |this| {
                         this.child(
                             div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(Label::new(format!("Groups · {}", groups.len()))),
+                                .px(px(12.))
+                                .py(px(18.))
+                                .text_size(px(12.5))
+                                .text_color(theme::muted())
+                                .child(i18n::t("No matches. Press Enter to open a chat with this ID.")),
                         )
                     })
-                    .children(groups.into_iter().map(|thread| {
-                        let label = thread_name(&thread);
-                        let key = thread.id.clone();
-                        Button::new(SharedString::from(format!("global-thread-{key}")))
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.activate_global_search_hit(
-                                    GlobalSearchHit::Thread(thread.clone()),
-                                    cx,
-                                )
-                            }))
-                    }))
-                    .when(!messages.is_empty(), |this| {
+                    .child(result_section(trf!("Contacts · {}", contact_rows.len()), contact_rows))
+                    .child(result_section(trf!("Groups · {}", group_rows.len()), group_rows))
+                    .child(result_section(trf!("Messages · {}", message_rows.len()), message_rows))
+                    .when(loading && query.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(Label::new(format!("Messages · {}", messages.len()))),
+                                .px(px(12.))
+                                .py(px(18.))
+                                .text_size(px(12.))
+                                .text_color(theme::muted())
+                                .child(i18n::t("Searching contacts and messages…")),
                         )
-                    })
-                    .children(messages.into_iter().map(|message| {
-                        let label = thread_labels
-                            .get(&message.thread_id)
-                            .cloned()
-                            .unwrap_or_else(|| message.thread_id.clone());
-                        let body = snippet(message.body.as_deref().unwrap_or(""));
-                        let key = message.id.clone();
-                        Button::new(SharedString::from(format!("global-message-{key}")))
-                            .label(format!("{label}: {body}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.activate_global_search_hit(
-                                    GlobalSearchHit::Message(message.clone()),
-                                    cx,
-                                )
-                            }))
-                    }))
-                    .when(
-                        !query.is_empty()
-                            && !loading
-                            && contacts_empty
-                            && groups_empty
-                            && messages_empty,
-                        |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(colors.muted_foreground)
-                                    .child(Label::new(
-                                        "No matches. Press Enter to open a chat with this ID.",
-                                    )),
-                            )
-                        },
-                    ),
+                    }),
+            );
+
+        div()
+            .id("global-search-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(84.))
+            .bg(theme::with_alpha(0x000000, 0.45))
+            .on_click(cx.listener(|this, _, _, cx| this.close_global_search(cx)))
+            .child(
+                div()
+                    .id("global-search-dialog")
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(panel),
             )
+    }
+}
+
+type ClickListener = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// A compact search-result row: icon, label, hover highlight.
+struct SearchResultRow {
+    id: SharedString,
+    label: SharedString,
+    icon: IconName,
+    on_click: Option<ClickListener>,
+}
+
+impl SearchResultRow {
+    fn new(id: SharedString, label: impl Into<SharedString>, icon: IconName) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            icon,
+            on_click: None,
+        }
+    }
+
+    fn on_click(mut self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Box::new(listener));
+        self
+    }
+}
+
+impl IntoElement for SearchResultRow {
+    type Element = AnyElement;
+
+    fn into_element(self) -> Self::Element {
+        let mut row = h_flex()
+            .id(self.id)
+            .w_full()
+            .px(px(10.))
+            .py(px(7.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::panel_hover()))
+            .text_size(px(12.5))
+            .text_color(theme::text_soft())
+            .child(
+                Icon::new(self.icon)
+                    .size(px(14.))
+                    .text_color(theme::muted_soft()),
+            )
+            .child(div().flex_1().min_w(px(0.)).truncate().child(self.label));
+        if let Some(listener) = self.on_click {
+            row = row.on_click(move |event, window, cx| listener(event, window, cx));
+        }
+        row.into_any_element()
     }
 }

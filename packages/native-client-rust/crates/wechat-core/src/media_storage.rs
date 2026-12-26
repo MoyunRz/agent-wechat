@@ -78,6 +78,11 @@ impl Core {
                         .server_message_id
                         .as_deref()
                         .context("media_message_missing")?;
+                    let voice_format = super::voice::parse_voice_xml(
+                        message.content.text.as_deref().unwrap_or_default(),
+                        message.peer.as_deref(),
+                    )
+                    .and_then(|meta| meta.voice_format);
                     let shards = reader
                         .schemas()
                         .iter()
@@ -90,7 +95,7 @@ impl Core {
                     match asset.variant {
                         MediaVariant::Encoded => encoded,
                         MediaVariant::Normal => {
-                            wechat_protocol::silk::wav(&wechat_protocol::silk::decode(&encoded)?)?
+                            super::voice::decode_voice_to_wav(&encoded, voice_format, || Ok(()))?
                         }
                         _ => bail!("unsupported_media_variant"),
                     }

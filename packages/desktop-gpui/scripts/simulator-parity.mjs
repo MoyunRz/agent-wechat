@@ -318,7 +318,6 @@ async function main() {
       AGENT_WECHAT_DESKTOP_CONFIG: configPath,
       GPUI_POC_HUB_TOKEN: hubToken,
       GPUI_POC_QR: '1',
-      GPUI_POC_SEND: '1',
       GPUI_POC_VOICE: '1',
       GPUI_POC_TRACE: '1',
       GPUI_POC_NO_TRAY: '1',

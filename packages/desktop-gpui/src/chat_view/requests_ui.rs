@@ -2,7 +2,6 @@
 //! search, paging, history and verified accept/delete actions.
 
 use super::*;
-use gpui_kit::component::label::Label;
 use std::collections::HashMap;
 use wechat_hub_client::client::HubApiError;
 use wechat_hub_client::models::{ContactPrivacySettings, ContactRequest};
@@ -32,11 +31,11 @@ impl RequestFilter {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn label(self) -> String {
         match self {
-            Self::All => "All",
-            Self::Incoming => "Received",
-            Self::Outgoing => "Sent",
+            Self::All => i18n::t("All"),
+            Self::Incoming => i18n::t("Received"),
+            Self::Outgoing => i18n::t("Sent"),
         }
     }
 }
@@ -203,8 +202,10 @@ impl ChatView {
                         if !append {
                             this.requests.items.clear();
                         }
-                        this.requests.error =
-                            Some(format!("Could not read friend requests: {error:#}"));
+                        this.requests.error = Some(trf!(
+                            "Could not read friend requests: {}",
+                            user_error_detail(&error)
+                        ));
                         this.trace(serde_json::json!({
                             "event": "requests.list.error",
                             "error": format!("{error:#}"),
@@ -354,7 +355,7 @@ impl ChatView {
                         // The request may have reached WeChat. Re-read the
                         // inbox and open item; never retry blindly.
                         this.requests.action_error =
-                            Some("Outcome unknown. Refresh before trying again.".into());
+                            Some(i18n::t("Outcome unknown. Refresh before trying again."));
                         this.trace(serde_json::json!({
                             "event": "request.action.needs_review",
                             "id": id,
@@ -366,9 +367,10 @@ impl ChatView {
                     }
                     Ok(wait) => {
                         let message = if wait.terminal {
-                            "The request action did not succeed. Try again later.".to_owned()
+                            i18n::t("The request action did not succeed. Try again later.")
+                                .to_owned()
                         } else {
-                            format!(
+                            trf!(
                                 "Request action did not finish ({})",
                                 wait.detail.unwrap_or_else(|| "unknown".into())
                             )
@@ -385,9 +387,9 @@ impl ChatView {
                     Err(error) => {
                         let message = match error.downcast_ref::<HubApiError>() {
                             Some(api) if api.code.as_deref() == Some("stale_contact_request") => {
-                                "The request changed. Refresh and try again.".to_owned()
+                                i18n::t("The request changed. Refresh and try again.").to_owned()
                             }
-                            _ => format!("Request action failed: {error:#}"),
+                            _ => trf!("Request action failed: {}", user_error_detail(&error)),
                         };
                         this.requests.action_error = Some(message);
                         this.trace(serde_json::json!({
@@ -405,7 +407,6 @@ impl ChatView {
     }
 
     pub(super) fn render_requests(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.theme().colors;
         let search = self
             .requests_search_input
             .read(cx)
@@ -419,175 +420,283 @@ impl ChatView {
         let items = self.requests.items.clone();
         let cursor = self.requests.cursor.clone();
 
-        let tabs = h_flex().gap_1().children(
-            [
-                RequestFilter::All,
-                RequestFilter::Incoming,
-                RequestFilter::Outgoing,
-            ]
-            .into_iter()
-            .map(|filter| {
-                let active = self.requests.filter == filter;
-                Button::new(SharedString::from(format!(
-                    "requests-tab-{}",
-                    filter.as_str()
-                )))
-                .label(if active {
-                    format!("• {}", filter.label())
-                } else {
-                    filter.label().to_owned()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.set_requests_filter(filter, cx)))
-            }),
-        );
+        let tabs = h_flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(px(12.))
+            .bg(theme::panel_soft())
+            .children(
+                [
+                    RequestFilter::All,
+                    RequestFilter::Incoming,
+                    RequestFilter::Outgoing,
+                ]
+                .into_iter()
+                .map(|filter| {
+                    let active = self.requests.filter == filter;
+                    div()
+                        .id(SharedString::from(format!(
+                            "requests-tab-{}",
+                            filter.as_str()
+                        )))
+                        .flex_1()
+                        .h(px(30.))
+                        .rounded(px(9.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .when(active, |this| {
+                            this.bg(theme::accent()).text_color(theme::white())
+                        })
+                        .when(!active, |this| {
+                            this.text_color(theme::muted())
+                                .hover(|style| style.bg(theme::panel_hover()))
+                        })
+                        .child(filter.label())
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_requests_filter(filter, cx)),
+                        )
+                }),
+            );
 
         let list_panel = div()
-            .w(px(400.))
+            .w(px(284.))
+            .min_w(px(248.))
             .min_h(px(0.))
             .flex()
             .flex_col()
             .border_r_1()
-            .border_color(colors.border)
+            .border_color(theme::border())
+            .bg(theme::panel())
             .child(
-                div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                v_flex()
+                    .px(px(14.))
+                    .pt(px(16.))
+                    .pb(px(10.))
+                    .gap(px(10.))
                     .child(
                         h_flex()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
-                                div().text_lg().child(Label::new(if pending > 0 {
-                                    format!("Friend requests · {pending} pending")
-                                } else {
-                                    "Friend requests".into()
-                                })),
+                                h_flex()
+                                    .items_baseline()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(i18n::t("Requests")),
+                                    )
+                                    .when(pending > 0, |this| {
+                                        this.child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(theme::warning_alpha(0.14))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::warning_text())
+                                                .child(trf!("{} pending", pending)),
+                                        )
+                                    }),
                             )
                             .child(
                                 Button::new("requests-refresh")
-                                    .label(if loading { "Loading…" } else { "Refresh" })
+                                    .icon(IconName::RefreshCw)
+                                    .ghost()
+                                    .size(px(30.))
+                                    .rounded(px(9.))
+                                    .tooltip(if loading { i18n::t("Loading…") } else { i18n::t("Refresh requests") })
+                                    .text_color(theme::muted())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.load_contact_requests(false, cx)
                                     })),
                             ),
                     )
                     .child(tabs)
-                    .child(Input::new(&self.requests_search_input)),
-            )
-            .when_some(error, |this, error| {
-                this.child(
-                    h_flex()
-                        .px_3()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xdc2626))
-                                .child(Label::new(error)),
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .h(px(34.))
+                            .gap(px(8.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel_elevated())
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(15.))
+                                    .text_color(theme::muted_soft()),
+                            )
+                            .child(
+                                Input::new(&self.requests_search_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .flex_1(),
+                            ),
+                    )
+                    .when_some(error, |this, error| {
+                        this.child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::danger_text())
+                                        .child(error),
+                                )
+                                .child(
+                                    Button::new("requests-retry")
+                                        .label(i18n::t("Retry"))
+                                        .outline()
+                                        .xsmall()
+                                        .rounded(px(8.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.load_contact_requests(false, cx)
+                                        })),
+                                ),
                         )
-                        .child(
-                            Button::new("requests-retry")
-                                .label("Retry")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.load_contact_requests(false, cx)
-                                })),
-                        ),
-                )
-            })
+                    }),
+            )
             .child(
                 div()
+                    .id("requests-list")
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scrollbar()
-                    .p_2()
+                    .px(px(6.))
+                    .pb(px(12.))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(2.))
                     .when(loading && items.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child(Label::new("Loading friend requests…")),
+                                .p(px(10.))
+                                .text_size(px(12.))
+                                .text_color(theme::muted())
+                                .child(Label::new(i18n::t("Loading friend requests…"))),
                         )
                     })
                     .when(!loading && items.is_empty(), |this| {
                         this.child(
                             div()
-                                .p_2()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child(Label::new(if search.is_empty() {
-                                    "No friend requests yet. Received and sent requests appear here."
+                                .p(px(10.))
+                                .text_size(px(12.))
+                                .line_height(relative(1.6))
+                                .text_color(theme::muted())
+                                .child(if search.is_empty() {
+                                    i18n::t("No friend requests yet. Received and sent requests appear here.")
                                 } else {
-                                    "No matching friend requests."
-                                })),
+                                    i18n::t("No matching friend requests.")
+                                }),
                         )
                     })
                     .children(items.into_iter().map(|item| {
                         let item_for_open = item.clone();
-                        div()
+                        let name = super::contacts_ui::request_name(&item);
+                        let actionable = item.actionable;
+                        h_flex()
                             .id(SharedString::from(format!("request-{}", item.id)))
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(colors.border)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(8.))
+                            .gap(px(10.))
+                            .rounded(px(12.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::panel_hover()))
                             .child(
-                                h_flex()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(Label::new(super::contacts_ui::request_name(&item)))
+                                div()
+                                    .size(px(36.))
+                                    .flex_shrink_0()
+                                    .rounded(px(avatar_radius(36.)))
+                                    .bg(theme::avatar_gradient(&name))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme::white())
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(initials_of(&name)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(if item.actionable {
-                                                Hsla::from(rgb(0x15803d))
-                                            } else {
-                                                colors.muted_foreground
-                                            })
-                                            .child(Label::new(
-                                                super::contacts_ui::request_status(&item),
-                                            )),
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .min_w(px(0.))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme::muted())
+                                                    .child(if item.message.trim().is_empty() {
+                                                        i18n::t("Requested to add you").to_owned()
+                                                    } else {
+                                                        item.message.clone()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::muted_soft())
+                                                    .child(super::contacts_ui::format_request_time(
+                                                        item.updated_at,
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(Label::new(format!(
-                                        "{} · {} · {}",
-                                        if item.message.trim().is_empty() {
-                                            "Requested to add you"
-                                        } else {
-                                            item.message.as_str()
-                                        },
-                                        super::contacts_ui::request_direction_label(&item),
-                                        super::contacts_ui::format_request_time(item.updated_at),
-                                    ))),
+                                    .flex_shrink_0()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .when(actionable, |this| {
+                                        this.border_color(theme::accent_alpha(0.45))
+                                            .bg(theme::accent_soft())
+                                            .text_color(theme::text())
+                                    })
+                                    .when(!actionable, |this| {
+                                        this.border_color(theme::border())
+                                            .text_color(theme::muted())
+                                    })
+                                    .text_size(px(10.))
+                                    .child(super::contacts_ui::request_status(&item)),
                             )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "request-open-{}",
-                                    item.id
-                                )))
-                                .label("Open")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_request_detail(item_for_open.clone(), cx)
-                                })),
-                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_request_detail(item_for_open.clone(), cx)
+                            }))
                     }))
                     .when_some(cursor, |this, _cursor| {
                         this.child(
                             Button::new("requests-more")
                                 .label(if more_loading {
-                                    "Loading…"
+                                    i18n::t("Loading…")
                                 } else {
-                                    "Load more"
+                                    i18n::t("Load more")
                                 })
+                                .outline()
+                                .w_full()
+                                .justify_center()
+                                .rounded(px(10.))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.load_contact_requests(true, cx)
                                 })),
@@ -598,20 +707,46 @@ impl ChatView {
         let detail_panel: AnyElement = if let Some(detail) = self.requests.detail.clone() {
             self.render_request_detail(&detail, cx).into_any_element()
         } else {
-            div()
+            v_flex()
                 .flex_1()
-                .p_4()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().text_lg().child(Label::new("Friend requests")))
+                .min_w(px(0.))
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .gap(px(8.))
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(Label::new(
-                            "Open a request to review its history, choose relationship privacy, and accept or delete it.",
-                        )),
+                        .size(px(48.))
+                        .rounded(px(15.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::panel_soft())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::UserPlus)
+                                .size(px(22.))
+                                .text_color(theme::muted()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_soft())
+                        .child(i18n::t("Friend requests")),
+                )
+                .child(
+                    div()
+                        .max_w(px(360.))
+                        .text_center()
+                        .text_size(px(12.))
+                        .line_height(relative(1.6))
+                        .text_color(theme::muted())
+                        .child(
+                            i18n::t("Open a request to review its history, choose relationship privacy, and accept or delete it."),
+                        ),
                 )
                 .into_any_element()
         };
@@ -668,7 +803,7 @@ impl ChatView {
                     )
                     .child(
                         Button::new("request-detail-close")
-                            .label("Close")
+                            .label(i18n::t("Close"))
                             .on_click(cx.listener(|this, _, _, cx| this.close_request_detail(cx))),
                     ),
             )
@@ -685,7 +820,7 @@ impl ChatView {
                         div()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(Label::new("Direction")),
+                            .child(Label::new(i18n::t("Direction"))),
                     )
                     .child(Label::new(super::contacts_ui::request_direction_label(detail)))
                     .when(!detail.message.trim().is_empty(), |this| {
@@ -693,7 +828,7 @@ impl ChatView {
                             div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
-                                .child(Label::new("Message")),
+                                .child(Label::new(i18n::t("Message"))),
                         )
                         .child(Label::new(detail.message.clone()))
                     })
@@ -701,7 +836,7 @@ impl ChatView {
                         div()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(Label::new("Time")),
+                            .child(Label::new(i18n::t("Time"))),
                     )
                     .child(Label::new(super::contacts_ui::format_request_time(
                         detail.updated_at,
@@ -710,7 +845,7 @@ impl ChatView {
                         div()
                             .text_sm()
                             .text_color(if detail.actionable {
-                                Hsla::from(rgb(0x15803d))
+                                theme::success_text()
                             } else {
                                 colors.muted_foreground
                             })
@@ -731,7 +866,7 @@ impl ChatView {
                             .text_xs()
                             .text_color(colors.muted_foreground)
                             .child(Label::new(
-                                "Relationship privacy shared when accepting",
+                                i18n::t("Relationship privacy shared when accepting"),
                             )),
                     )
                     .child(
@@ -740,9 +875,9 @@ impl ChatView {
                             .child(
                                 Button::new("request-privacy-all")
                                     .label(if !chats_only_privacy {
-                                        "• All visible"
+                                        i18n::t("• All visible")
                                     } else {
-                                        "All visible"
+                                        i18n::t("All visible")
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if actionable {
@@ -753,9 +888,9 @@ impl ChatView {
                             .child(
                                 Button::new("request-privacy-chats")
                                     .label(if chats_only_privacy {
-                                        "• Chats only"
+                                        i18n::t("• Chats only")
                                     } else {
-                                        "Chats only"
+                                        i18n::t("Chats only")
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if actionable {
@@ -771,9 +906,9 @@ impl ChatView {
                                 .child(
                                     Button::new("request-privacy-hide-my")
                                         .label(if hide_my_posts_privacy {
-                                            "• Hide my Moments"
+                                            i18n::t("• Hide my Moments")
                                         } else {
-                                            "Hide my Moments"
+                                            i18n::t("Hide my Moments")
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if actionable && !chats_only_privacy {
@@ -787,9 +922,9 @@ impl ChatView {
                                 .child(
                                     Button::new("request-privacy-hide-theirs")
                                         .label(if hide_their_posts_privacy {
-                                            "• Hide their Moments"
+                                            i18n::t("• Hide their Moments")
                                         } else {
-                                            "Hide their Moments"
+                                            i18n::t("Hide their Moments")
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if actionable && !chats_only_privacy {
@@ -808,7 +943,7 @@ impl ChatView {
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
                                 .child(Label::new(
-                                    "Accept is available only for an actionable incoming request.",
+                                    i18n::t("Accept is available only for an actionable incoming request."),
                                 )),
                         )
                     }),
@@ -823,10 +958,7 @@ impl ChatView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_sm().child(Label::new(format!(
-                            "Request history · {}",
-                            history.len()
-                        ))))
+                        .child(div().text_sm().child(Label::new(trf!("Request history · {}", history.len()))))
                         .children(history.into_iter().enumerate().map(|(index, entry)| {
                             div()
                                 .id(SharedString::from(format!("request-history-{index}")))
@@ -854,7 +986,7 @@ impl ChatView {
                 this.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0xdc2626))
+                        .text_color(theme::danger_text())
                         .child(Label::new(error)),
                 )
             })
@@ -863,7 +995,7 @@ impl ChatView {
                     .gap_2()
                     .child(
                         Button::new("request-delete")
-                            .label(if busy { "Working…" } else { "Delete" })
+                            .label(if busy { i18n::t("Working…") } else { i18n::t("Delete") })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.requests.busy_id.is_none() {
                                     this.act_on_request(RequestAction::Delete, cx)
@@ -872,7 +1004,7 @@ impl ChatView {
                     )
                     .child(
                         Button::new("request-accept")
-                            .label(if busy { "Working…" } else { "Accept" })
+                            .label(if busy { i18n::t("Working…") } else { i18n::t("Accept") })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.requests.busy_id.is_none() && actionable {
                                     this.act_on_request(RequestAction::Accept, cx)
@@ -884,7 +1016,7 @@ impl ChatView {
                             .text_xs()
                             .text_color(colors.muted_foreground)
                             .child(Label::new(
-                                "Delete only removes the local request record; the other person is not notified.",
+                                i18n::t("Delete only removes the local request record; the other person is not notified."),
                             )),
                     ),
             )

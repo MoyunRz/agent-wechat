@@ -12,6 +12,9 @@ pub struct AccountSummary {
     pub saved_login: bool,
     #[serde(default)]
     pub own_username: Option<String>,
+    /// The signed-in person's WeChat nickname, loaded from their saved profile.
+    #[serde(default)]
+    pub own_nickname: Option<String>,
     #[serde(default)]
     pub connection: Option<String>,
     #[serde(default)]
@@ -63,6 +66,17 @@ pub struct Thread {
     pub read_state_version: String,
     #[serde(default)]
     pub last_message: Option<ThreadPreview>,
+    #[serde(default)]
+    pub avatar_members: Option<Vec<ThreadAvatarMember>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadAvatarMember {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -114,8 +128,17 @@ pub struct Message {
     pub kind: u32,
     #[serde(default)]
     pub app_message_type: Option<i32>,
+    /// Length of a voice message in milliseconds.
+    #[serde(default)]
+    pub voice_duration_ms: Option<u32>,
     #[serde(default)]
     pub quote: Option<QuoteReference>,
+    /// The text of a voice note, once WeChat transcribed it.
+    #[serde(default)]
+    pub transcript: Option<MessageTranscript>,
+    /// The message in another language, once WeChat translated it.
+    #[serde(default)]
+    pub translation: Option<MessageTranslation>,
     #[serde(default)]
     pub recall: Option<RecallInfo>,
     #[serde(default)]
@@ -126,6 +149,40 @@ pub struct Message {
     pub created_at: Option<String>,
     #[serde(default)]
     pub mentions: Option<MessageMentions>,
+}
+
+/// The text of a voice note, from WeChat's own transcription.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageTranscript {
+    #[serde(default)]
+    pub provider: String,
+    /// `done` when `text` is what the note says, `failed` when no speech was heard.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// A message's text in another language, from WeChat's own translation.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageTranslation {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub text: String,
+    /// Language of `text`, as WeChat names it.
+    #[serde(default)]
+    pub to: String,
+}
+
+/// Confirmation that a saved translation was removed.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageTranslationRemoval {
+    #[serde(default)]
+    pub message_id: String,
 }
 
 /// A separately hashed still preview of an image the hub already has.
@@ -545,6 +602,180 @@ pub struct ContactRequestPage {
     pub pending_incoming_count: u64,
     #[serde(default)]
     pub as_of_event_cursor: String,
+}
+
+/// One read-only Moments post from the account's stored profile.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Moment {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub media: Vec<MomentMediaItem>,
+    #[serde(default)]
+    pub share: Option<MomentShare>,
+    #[serde(default)]
+    pub location: Option<MomentLocation>,
+    #[serde(default)]
+    pub likes: Vec<MomentLike>,
+    #[serde(default)]
+    pub comments: Vec<MomentComment>,
+    #[serde(default)]
+    pub liked_by_me: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// One photo or video attached to a Moments post.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentMediaItem {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub duration_seconds: Option<f64>,
+    #[serde(default)]
+    pub full: bool,
+}
+
+/// A link, article, Channels post or other item shared by a Moments post.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentShare {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
+    pub low_audio_url: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub item_id: Option<String>,
+}
+
+/// Where a Moments post was made.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentLocation {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
+    #[serde(default)]
+    pub wechat_latitude: Option<f64>,
+    #[serde(default)]
+    pub wechat_longitude: Option<f64>,
+}
+
+/// One account that liked a Moments post.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentLike {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// A comment on a Moments post.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentComment {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub reply_to: Option<MomentReplyTo>,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub image_count: u32,
+    #[serde(default)]
+    pub stickers: Vec<MomentSticker>,
+}
+
+/// The earlier comment a reply answers.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentReplyTo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub user: String,
+}
+
+/// Sticker metadata in a Moments comment.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentSticker {
+    #[serde(default)]
+    pub md5: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// One page of stored Moments posts, newest first.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentPage {
+    #[serde(default)]
+    pub items: Vec<Moment>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+    #[serde(default)]
+    pub scan_complete: Option<bool>,
+    #[serde(default)]
+    pub saved_count: Option<u64>,
+    #[serde(default)]
+    pub partial: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1163,6 +1394,28 @@ mod tests {
 
         assert!(build_mentions("no tokens", &options).is_none());
         assert!(build_mentions("@unknown\u{2005}", &options).is_none());
+    }
+
+    #[test]
+    fn voice_messages_read_optional_duration() {
+        let without: Message = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "threadId": "t1",
+            "type": 34,
+            "direction": "incoming"
+        }))
+        .unwrap();
+        assert_eq!(without.voice_duration_ms, None);
+
+        let with: Message = serde_json::from_value(serde_json::json!({
+            "id": "m2",
+            "threadId": "t1",
+            "type": 34,
+            "direction": "incoming",
+            "voiceDurationMs": 16_000
+        }))
+        .unwrap();
+        assert_eq!(with.voice_duration_ms, Some(16_000));
     }
 
     #[test]

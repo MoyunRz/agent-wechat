@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="ring-a" x1="7" y1="3.3" x2="17" y2="3.3" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FF9F1A"/>
+      <stop offset="1" stop-color="#FF4D57"/>
+    </linearGradient>
+    <linearGradient id="ring-b" x1="17" y1="3.3" x2="22" y2="12" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FF4D57"/>
+      <stop offset="1" stop-color="#B06BFF"/>
+    </linearGradient>
+    <linearGradient id="ring-c" x1="22" y1="12" x2="17" y2="20.7" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B06BFF"/>
+      <stop offset="1" stop-color="#47B8FF"/>
+    </linearGradient>
+    <linearGradient id="ring-d" x1="17" y1="20.7" x2="7" y2="20.7" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#47B8FF"/>
+      <stop offset="1" stop-color="#17C98C"/>
+    </linearGradient>
+    <linearGradient id="ring-e" x1="7" y1="20.7" x2="2" y2="12" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#17C98C"/>
+      <stop offset="1" stop-color="#FFD60A"/>
+    </linearGradient>
+    <linearGradient id="ring-f" x1="2" y1="12" x2="7" y2="3.3" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFD60A"/>
+      <stop offset="1" stop-color="#FF9F1A"/>
+    </linearGradient>
+    <linearGradient id="blade-orange" x1="3.4" y1="8.4" x2="13" y2="8.4" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFB01F"/>
+      <stop offset="1" stop-color="#FF8A2B"/>
+    </linearGradient>
+    <linearGradient id="blade-yellow" x1="4.5" y1="16.4" x2="11.8" y2="9" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFD60A"/>
+      <stop offset="1" stop-color="#FFAE22"/>
+    </linearGradient>
+    <linearGradient id="blade-red" x1="11.4" y1="2.9" x2="14.6" y2="11.6" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FF4D57"/>
+      <stop offset="1" stop-color="#FF6B4A"/>
+    </linearGradient>
+    <linearGradient id="blade-purple" x1="19" y1="4.7" x2="14.8" y2="14" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B06BFF"/>
+      <stop offset="1" stop-color="#D26BFF"/>
+    </linearGradient>
+    <linearGradient id="blade-cyan" x1="14.8" y1="14.9" x2="21.1" y2="14.9" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2EC4F1"/>
+      <stop offset="1" stop-color="#47B8FF"/>
+    </linearGradient>
+    <linearGradient id="blade-green" x1="10.4" y1="11.1" x2="12.4" y2="20.8" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#18D39A"/>
+      <stop offset="1" stop-color="#17C98C"/>
+    </linearGradient>
+  </defs>
+  <g stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7 3.34A10 10 0 0 1 17 3.34" stroke="url(#ring-a)"/>
+    <path d="M17 3.34A10 10 0 0 1 22 12" stroke="url(#ring-b)"/>
+    <path d="M22 12A10 10 0 0 1 17 20.66" stroke="url(#ring-c)"/>
+    <path d="M17 20.66A10 10 0 0 1 7 20.66" stroke="url(#ring-d)"/>
+    <path d="M7 20.66A10 10 0 0 1 2 12" stroke="url(#ring-e)"/>
+    <path d="M2 12A10 10 0 0 1 7 3.34" stroke="url(#ring-f)"/>
+    <path d="M13 8.4H3.4" stroke="url(#blade-orange)"/>
+    <path d="M11.8 9 4.5 16.4" stroke="url(#blade-yellow)"/>
+    <path d="M11.4 2.9 14.6 11.6" stroke="url(#blade-red)"/>
+    <path d="M19 4.7 14.8 14" stroke="url(#blade-purple)"/>
+    <path d="M14.8 14.9H21.1" stroke="url(#blade-cyan)"/>
+    <path d="M10.4 11.1 12.4 20.8" stroke="url(#blade-green)"/>
+  </g>
+</svg>

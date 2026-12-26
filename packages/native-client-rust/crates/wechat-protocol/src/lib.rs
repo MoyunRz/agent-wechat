@@ -94,6 +94,7 @@ pub mod file_upload;
 pub mod media;
 pub mod media_send;
 pub mod mmtls;
+pub mod msg_translate;
 mod notice;
 pub mod openim;
 pub use openim::{OpenImContact, OpenImServiceError};
@@ -105,6 +106,7 @@ pub mod push;
 pub mod quote_send;
 pub mod silk;
 pub mod trace;
+pub mod voice_trans;
 pub mod wire;
 pub use client::*;
 

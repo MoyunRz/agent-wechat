@@ -1239,6 +1239,79 @@ impl NativeClient {
         )
     }
     #[doc(hidden)]
+    pub(crate) fn check_voice_trans_snapshot(
+        &self,
+        state: &mut AccountState,
+        input: &crate::voice_trans::VoiceTransInput,
+    ) -> Result<crate::voice_trans::CheckVoiceReply> {
+        let request = crate::voice_trans::encode_check_voice_trans(state, input)?;
+        crate::voice_trans::decode_check_voice_trans(&self.authenticated_rpc(
+            state,
+            crate::voice_trans::CHECK_VOICE_TRANS_CGI,
+            crate::voice_trans::CHECK_VOICE_TRANS_PATH,
+            &request,
+        )?)
+    }
+    #[doc(hidden)]
+    pub(crate) fn upload_voice_for_trans_snapshot(
+        &self,
+        state: &mut AccountState,
+        input: &crate::voice_trans::VoiceTransInput,
+        start: u32,
+        len: u32,
+    ) -> Result<crate::voice_trans::UploadVoiceTransReply> {
+        let request = crate::voice_trans::encode_upload_voice_for_trans(state, input, start, len)?;
+        crate::voice_trans::decode_upload_voice_for_trans(&self.authenticated_rpc(
+            state,
+            crate::voice_trans::UPLOAD_VOICE_FOR_TRANS_CGI,
+            crate::voice_trans::UPLOAD_VOICE_FOR_TRANS_PATH,
+            &request,
+        )?)
+    }
+    #[doc(hidden)]
+    pub(crate) fn get_voice_trans_result_snapshot(
+        &self,
+        state: &mut AccountState,
+        voice_id: &str,
+    ) -> Result<crate::voice_trans::VoiceTransResult> {
+        let request = crate::voice_trans::encode_get_voice_trans_res(state, voice_id)?;
+        crate::voice_trans::decode_get_voice_trans_res(&self.authenticated_rpc(
+            state,
+            crate::voice_trans::GET_VOICE_TRANS_RES_CGI,
+            crate::voice_trans::GET_VOICE_TRANS_RES_PATH,
+            &request,
+        )?)
+    }
+    #[doc(hidden)]
+    pub(crate) fn translate_texts_snapshot(
+        &self,
+        state: &mut AccountState,
+        items: &[crate::msg_translate::TranslateTextInput],
+        target_lang: &str,
+    ) -> Result<crate::msg_translate::TranslateReply> {
+        let request = crate::msg_translate::encode_get_trans_text(state, items, target_lang)?;
+        crate::msg_translate::decode_get_trans_text(&self.authenticated_rpc(
+            state,
+            crate::msg_translate::GET_TRANS_TEXT_CGI,
+            crate::msg_translate::GET_TRANS_TEXT_PATH,
+            &request,
+        )?)
+    }
+    #[doc(hidden)]
+    pub(crate) fn detect_text_language_snapshot(
+        &self,
+        state: &mut AccountState,
+        text: &str,
+    ) -> Result<crate::msg_translate::TextLangDetectReply> {
+        let request = crate::msg_translate::encode_text_lang_detect(state, text)?;
+        crate::msg_translate::decode_text_lang_detect(&self.authenticated_rpc(
+            state,
+            crate::msg_translate::TEXT_LANG_DETECT_CGI,
+            crate::msg_translate::TEXT_LANG_DETECT_PATH,
+            &request,
+        )?)
+    }
+    #[doc(hidden)]
     pub(crate) fn download_app_attach_chunk_snapshot(
         &self,
         state: &mut AccountState,

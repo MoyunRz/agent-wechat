@@ -1,0 +1,274 @@
+//! The Moments payloads the API returns.
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// A Moments post.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Moment {
+    /// Post ID, an unsigned 64-bit number written in decimal.
+    pub id: String,
+    /// Author's WeChat ID.
+    pub author: String,
+    /// Author's display name as stored with the post, when known.
+    pub author_name: Option<String>,
+    /// Creation time in Unix seconds.
+    pub created_at: i64,
+    /// Post text; empty when the post has none.
+    pub text: String,
+    /// What the post holds.
+    pub kind: MomentKind,
+    /// Photos or the video, in post order. Their content is at
+    /// `/moments/{id}/media/{index}/content`.
+    pub media: Vec<MomentMediaItem>,
+    /// What the post shares, for a post that shares something: a link, an
+    /// article or a Channels post.
+    pub share: Option<MomentShare>,
+    /// Where the post was made, when it names a place or city.
+    pub location: Option<MomentLocation>,
+    /// Likes, oldest first.
+    pub likes: Vec<MomentLike>,
+    /// Comments, oldest first; deleted comments are left out.
+    pub comments: Vec<MomentComment>,
+    /// Whether this account likes the post, read from the like list.
+    pub liked_by_me: bool,
+    /// Whether the post is pinned to the top of its author's album. This
+    /// read-only view always reports false.
+    pub pinned: bool,
+    /// Whether the post is known to be deleted. This read-only view always
+    /// reports false.
+    pub deleted: bool,
+}
+
+/// What a Moments post holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentKind {
+    /// Text only.
+    Text,
+    /// One to nine photos.
+    Images,
+    /// One video.
+    Video,
+    /// A shared web page.
+    Link,
+    /// A shared Official Account article.
+    Article,
+    /// A shared Channels post.
+    Channels,
+    /// A shared song.
+    Music,
+    /// A shared Ting audio item.
+    TingListen,
+    /// A shared Ting category or playlist.
+    TingCategory,
+    /// A shared Channels live stream.
+    ChannelsLive,
+    /// A shared Mini Program card.
+    MiniProgram,
+    /// A shared LiteApp card.
+    LiteApp,
+    /// A shared note from Favorites.
+    Note,
+    /// Another kind of post; its text, media and share card are shown when
+    /// present.
+    Other,
+}
+
+/// One photo or video of a post.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentMediaItem {
+    /// Position in the post, used in the content route.
+    pub index: u32,
+    /// Photo or video.
+    pub kind: MomentMediaKind,
+    /// Width in pixels, when advertised.
+    pub width: Option<u32>,
+    /// Height in pixels, when advertised.
+    pub height: Option<u32>,
+    /// Video length in seconds, when advertised.
+    pub duration_seconds: Option<f64>,
+    /// Whether the full photo or video is offered.
+    pub full: bool,
+}
+
+/// Whether a post's media item is a photo or a video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentMediaKind {
+    /// A photo.
+    Image,
+    /// A video.
+    Video,
+}
+
+/// What a post shares: a link, an article or a Channels post.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentShare {
+    /// What is shared.
+    pub kind: MomentShareKind,
+    /// Title, or a Channels post's text.
+    pub title: String,
+    /// The account or Channels author it comes from, when given.
+    pub source: Option<String>,
+    /// The page address, http or https. Null for Channels posts.
+    pub url: Option<String>,
+    /// A second line, such as the share card's description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub subtitle: Option<String>,
+    /// A song's album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub album: Option<String>,
+    /// A song's audio address, http or https.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub audio_url: Option<String>,
+    /// A song's low-bandwidth audio address, http or https.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub low_audio_url: Option<String>,
+    /// A cover image address given by the card itself, http or https.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cover_url: Option<String>,
+    /// The app: a song's app ID, a Mini Program's user name or a LiteApp's ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub app_id: Option<String>,
+    /// The shared item's ID, when one is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub item_id: Option<String>,
+}
+
+/// What a post shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentShareKind {
+    /// A web page.
+    Link,
+    /// An Official Account article.
+    Article,
+    /// A Channels post.
+    Channels,
+    /// A song.
+    Music,
+    /// A Ting audio item.
+    TingListen,
+    /// A Ting category or playlist.
+    TingCategory,
+    /// A Channels live stream.
+    ChannelsLive,
+    /// A Mini Program card.
+    MiniProgram,
+    /// A LiteApp card.
+    LiteApp,
+    /// A note from Favorites.
+    Note,
+}
+
+/// Where a post was made.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentLocation {
+    /// Place name.
+    pub name: Option<String>,
+    /// Place address.
+    pub address: Option<String>,
+    /// City.
+    pub city: Option<String>,
+    /// Latitude in degrees, as stored with the post. WeChat's own pins
+    /// commonly use GCJ-02 in mainland China.
+    pub latitude: Option<f64>,
+    /// Longitude in degrees, as stored with the post.
+    pub longitude: Option<f64>,
+    /// Latitude as the post stores it.
+    pub wechat_latitude: Option<f64>,
+    /// Longitude as the post stores it.
+    pub wechat_longitude: Option<f64>,
+}
+
+/// A like.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentLike {
+    /// Who liked the post.
+    pub user: String,
+    /// Their display name, when given.
+    pub name: Option<String>,
+    /// When, in Unix seconds.
+    pub at: i64,
+}
+
+/// A comment.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentComment {
+    /// Comment ID, written in decimal.
+    pub id: String,
+    /// Who commented.
+    pub user: String,
+    /// Their display name, when given.
+    pub name: Option<String>,
+    /// Comment text.
+    pub text: String,
+    /// The comment this one replies to.
+    pub reply_to: Option<MomentReplyTo>,
+    /// When, in Unix seconds.
+    pub at: i64,
+    /// Number of photos in the comment.
+    pub image_count: u32,
+    /// Stickers in the comment.
+    pub stickers: Vec<MomentSticker>,
+}
+
+/// The comment a reply answers.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentReplyTo {
+    /// Its comment ID, written in decimal.
+    pub id: String,
+    /// Its author.
+    pub user: String,
+}
+
+/// A sticker in a comment.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentSticker {
+    /// Sticker MD5.
+    pub md5: String,
+    /// Width, when given.
+    pub width: Option<u32>,
+    /// Height, when given.
+    pub height: Option<u32>,
+}
+
+/// A page of the feed or an album, newest first.
+#[derive(Clone, Debug, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentPage {
+    /// Posts, newest first.
+    pub items: Vec<Moment>,
+    /// The `before` value for the next page, or null at the end.
+    pub next: Option<String>,
+    /// The server's footer text for an album that ends on this page; null for
+    /// this local read.
+    pub notice: Option<String>,
+    /// Set on search responses; omitted by this local listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scan_complete: Option<bool>,
+    /// Set on search responses; omitted by this local listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub saved_count: Option<u64>,
+    /// Set on search responses; omitted by this local listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub partial: Option<bool>,
+}

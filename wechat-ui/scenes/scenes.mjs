@@ -520,6 +520,11 @@ export const scenes = [
       await expect(page.locator(".chat-header h2")).toHaveText("Mei Chen");
       await expect(page.getByText("I booked the place near the station")).toBeAttached();
       await expect(page.locator("img.image-content")).toHaveCount(1);
+      const avatarSize = await page.evaluate(() => window.innerWidth <= 768 ? "40px" : "52px");
+      const avatarRadius = avatarSize === "40px" ? "8px" : "10px";
+      await expect(page.locator(".message-row .message-avatar").first()).toHaveCSS("width", avatarSize);
+      await expect(page.locator(".message-row .message-avatar").first()).toHaveCSS("border-radius", avatarRadius);
+      await expect(page.locator(".message-row .bubble-text").first()).toHaveCSS("font-size", "18px");
       await expect(page.getByText("Media address unavailable", { exact: true })).toBeVisible();
       await expect(page.getByText("01:24", { exact: true })).toBeVisible();
     },

@@ -5,7 +5,6 @@ use crate::models::{
     AiConfig, FriendRequestList, FriendRequestPreflight, GroupDetail, GroupMember, GroupSummary,
     ListResponse, Message, MessageMentions, Operation, SendIntent, SendTextOptions, Thread,
 };
-use crate::support::SendGate;
 use crate::support::ai_config_gate::SupportAiGateCache;
 use crate::support::records::load_auto_records;
 use crate::support::rules::{
@@ -191,19 +190,9 @@ fn configured_gates(hub: &FakeGroupHub) -> Arc<SupportAiGateCache> {
     gates
 }
 
-fn group_auto_with_gate(
-    store: &SupportStore,
-    hub: Arc<FakeGroupHub>,
-    gate_enabled: bool,
-) -> GroupAuto {
+fn group_auto(store: &SupportStore, hub: Arc<FakeGroupHub>) -> GroupAuto {
     let gates = configured_gates(&hub);
-    GroupAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gates,
-        hub,
-        SendGate::new(gate_enabled),
-    )
+    GroupAuto::new("acct", store.clone(), gates, hub)
 }
 
 #[test]
@@ -216,7 +205,7 @@ fn mention_reply_mentions_asker_sends_and_records_ledger_and_watermark() {
         .lock()
         .unwrap()
         .push(incoming_group_message("g1", "@me 怎么处理"));
-    let auto = group_auto_with_gate(&store, hub.clone(), true);
+    let auto = group_auto(&store, hub.clone());
     auto.evaluate_incoming("room@chatroom", "Room", "g1", None);
 
     let sends = hub.sends.lock().unwrap();
@@ -257,29 +246,6 @@ fn mention_reply_mentions_asker_sends_and_records_ledger_and_watermark() {
 }
 
 #[test]
-fn send_gate_blocks_the_send_and_records_send_disabled() {
-    let (store, _dir) = temp_store();
-    save_support_rules(&store, "acct", stored_group_doc());
-    let hub = Arc::new(FakeGroupHub::with_ai("Reply"));
-    hub.messages
-        .lock()
-        .unwrap()
-        .push(incoming_group_message("g1", "@me 你好"));
-    let auto = group_auto_with_gate(&store, hub.clone(), false);
-    auto.evaluate_incoming("room@chatroom", "Room", "g1", None);
-
-    assert!(hub.sends.lock().unwrap().is_empty());
-    assert_eq!(hub.ai_calls.lock().unwrap().len(), 1);
-    let records = load_auto_records(&store, "acct");
-    assert!(records.iter().any(|record| record.kind == "group_reply"
-        && record.result == "skipped"
-        && record.reason == "send_disabled"));
-    // A blocked send writes no ledger entry.
-    let ledger = load_sent_ledger(&store, "acct", now_millis());
-    assert!(ledger.account_groups.is_empty());
-}
-
-#[test]
 fn duplicate_message_id_is_never_submitted_twice() {
     let (store, _dir) = temp_store();
     save_support_rules(&store, "acct", stored_group_doc());
@@ -289,7 +255,7 @@ fn duplicate_message_id_is_never_submitted_twice() {
         .lock()
         .unwrap()
         .push(incoming_group_message("g1", "@me 在吗"));
-    let auto = group_auto_with_gate(&store, hub.clone(), true);
+    let auto = group_auto(&store, hub.clone());
     auto.evaluate_incoming("room@chatroom", "Room", "g1", None);
     assert_eq!(hub.sends.lock().unwrap().len(), 1);
 
@@ -323,7 +289,7 @@ fn human_keyword_sets_a_hold_and_blocks_later_replies() {
         .lock()
         .unwrap()
         .push(incoming_group_message("g1", "@me 我要投诉"));
-    let auto = group_auto_with_gate(&store, hub.clone(), true);
+    let auto = group_auto(&store, hub.clone());
     auto.evaluate_incoming("room@chatroom", "Room", "g1", None);
 
     assert!(hub.sends.lock().unwrap().is_empty());
@@ -360,13 +326,7 @@ fn ai_not_configured_skips_generation_and_send() {
         .push(incoming_group_message("g1", "@me 你好"));
     let gates = Arc::new(SupportAiGateCache::new());
     // No config read: the gate stays closed (fail-closed).
-    let auto = GroupAuto::new_with_send_gate(
-        "acct",
-        store.clone(),
-        gates,
-        hub.clone(),
-        SendGate::new(true),
-    );
+    let auto = GroupAuto::new("acct", store.clone(), gates, hub.clone());
     auto.evaluate_incoming("room@chatroom", "Room", "g1", None);
     assert!(hub.sends.lock().unwrap().is_empty());
     assert!(hub.ai_calls.lock().unwrap().is_empty());
@@ -389,7 +349,7 @@ fn c2_group_override_off_blocks_while_c1_on() {
         .lock()
         .unwrap()
         .push(incoming_group_message("g1", "@me hi"));
-    let auto = group_auto_with_gate(&store, hub.clone(), true);
+    let auto = group_auto(&store, hub.clone());
     auto.evaluate_incoming("room@chatroom", "Room", "g1", None);
     assert!(hub.sends.lock().unwrap().is_empty());
     assert!(hub.ai_calls.lock().unwrap().is_empty());
@@ -407,7 +367,7 @@ fn group_prompt_override_is_used_in_the_ai_request() {
         .lock()
         .unwrap()
         .push(incoming_group_message("g1", "@me hi"));
-    let auto = group_auto_with_gate(&store, hub.clone(), true);
+    let auto = group_auto(&store, hub.clone());
     auto.evaluate_incoming("room@chatroom", "Room", "g1", None);
     let calls = hub.ai_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);

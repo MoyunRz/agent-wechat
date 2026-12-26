@@ -465,7 +465,7 @@ pub struct GroupProjection {
     pub members: Vec<String>,
     pub complete_roster: bool,
 }
-fn proto_var(data: &[u8], at: &mut usize) -> Result<u64> {
+pub(crate) fn proto_var(data: &[u8], at: &mut usize) -> Result<u64> {
     let mut n = 0;
     for i in 0..10 {
         let b = *data.get(*at).ok_or(ProfileError::InvalidMetadata)?;
@@ -1155,14 +1155,16 @@ pub fn apply_native_group_edit(
     tx.commit()?;
     Ok(())
 }
-struct ProtoChunk<'a> {
-    field: u64,
-    wire: u8,
-    raw: &'a [u8],
-    value: &'a [u8],
+pub(crate) const MAX_PROTO_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct ProtoChunk<'a> {
+    pub(crate) field: u64,
+    pub(crate) wire: u8,
+    pub(crate) raw: &'a [u8],
+    pub(crate) value: &'a [u8],
 }
-fn proto_chunks(data: &[u8]) -> Result<Vec<ProtoChunk<'_>>> {
-    if data.len() > 1024 * 1024 {
+pub(crate) fn proto_chunks(data: &[u8]) -> Result<Vec<ProtoChunk<'_>>> {
+    if data.len() > MAX_PROTO_BYTES {
         return Err(ProfileError::ResourceLimit);
     }
     let mut at = 0;

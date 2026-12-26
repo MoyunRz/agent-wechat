@@ -9,8 +9,8 @@
 
 .message-row {
   display: flex;
-  align-items: flex-end;
-  gap: 9px;
+  align-items: flex-start;
+  gap: 14px;
   padding: 2px 0;
 }
 
@@ -23,7 +23,8 @@
 }
 
 .message-avatar {
-  margin-bottom: 2px;
+  margin: 0;
+  border-radius: 10px;
 }
 
 .message-stack {
@@ -72,15 +73,15 @@
 
 .bubble {
   position: relative;
-  padding: 8px 12px 6px;
-  border-radius: 17px 17px 17px 6px;
+  padding: 9px 16px 6px;
+  border-radius: 12px 12px 12px 6px;
   background: var(--bubble-in-bg);
   color: var(--bubble-in-text, var(--text));
   box-shadow: var(--bubble-shadow);
 }
 
 .bubble.own {
-  border-radius: 17px 17px 6px 17px;
+  border-radius: 12px 12px 6px 12px;
   background: var(--bubble-out);
   color: var(--bubble-out-text, #fff);
   box-shadow: var(--bubble-out-shadow);
@@ -88,7 +89,7 @@
 
 .bubble.grouped-bubble,
 .bubble.own.grouped-bubble {
-  border-radius: 17px;
+  border-radius: 12px;
 }
 
 .image-line {
@@ -175,8 +176,8 @@
 
 .bubble-text {
   margin: 0;
-  font-size: var(--bubble-font-size, 13.5px);
-  line-height: 1.55;
+  font-size: var(--bubble-font-size, 18px);
+  line-height: 1.4;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -689,6 +690,16 @@
 
 /* Mobile: wider bubbles, images do not touch the edge. */
 @media (max-width: 768px) {
+  .message-row {
+    gap: 10px;
+  }
+
+  .message-avatar {
+    width: 40px !important;
+    height: 40px !important;
+    border-radius: 8px;
+  }
+
   .bubble {
     max-width: min(82%, 620px);
   }

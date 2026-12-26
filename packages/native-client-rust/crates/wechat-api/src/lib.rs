@@ -12,8 +12,11 @@ mod http_interface_tests;
 #[cfg(test)]
 mod http_route_table;
 mod media;
+mod message_translations;
+mod moments;
 #[cfg(test)]
 mod schema_listing;
+mod voice_transcripts;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
@@ -290,6 +293,40 @@ impl From<anyhow::Error> for ApiError {
                 StatusCode::BAD_REQUEST,
                 "official_profile_path_must_be_absolute",
             );
+        }
+        // Message transcripts and translations name their own failures, possibly
+        // as a cause under a wider one. Match the exact code only.
+        let has_cause = |code: &str| error.chain().any(|cause| cause.to_string() == code);
+        for (code, status) in [
+            ("invalid_translation_language", StatusCode::BAD_REQUEST),
+            ("invalid_translate_text", StatusCode::BAD_REQUEST),
+            ("invalid_translate_batch", StatusCode::BAD_REQUEST),
+            ("invalid_target_lang", StatusCode::BAD_REQUEST),
+            ("invalid_detect_text", StatusCode::BAD_REQUEST),
+            ("unsupported_voice_trans_audio", StatusCode::BAD_REQUEST),
+            ("invalid_voice_id", StatusCode::BAD_REQUEST),
+            ("invalid_voice_chunk", StatusCode::BAD_REQUEST),
+            ("translation_text_required", StatusCode::BAD_REQUEST),
+            ("translation_text_too_long", StatusCode::BAD_REQUEST),
+            ("voice_message_required", StatusCode::BAD_REQUEST),
+            ("message_not_found", StatusCode::NOT_FOUND),
+            ("moment_not_found", StatusCode::NOT_FOUND),
+            ("voice_transcript_required", StatusCode::CONFLICT),
+            ("translation_not_needed", StatusCode::CONFLICT),
+            ("voice_audio_unavailable", StatusCode::CONFLICT),
+            ("translation_failed", StatusCode::BAD_GATEWAY),
+            ("voice_transcription_failed", StatusCode::BAD_GATEWAY),
+            ("invalid_translated_text", StatusCode::BAD_GATEWAY),
+            ("repeated_translated_text", StatusCode::BAD_GATEWAY),
+            ("voice_transcription_timeout", StatusCode::GATEWAY_TIMEOUT),
+            ("voice_cancelled", StatusCode::GONE),
+            ("service_stopping", StatusCode::SERVICE_UNAVAILABLE),
+            ("session_superseded", StatusCode::SERVICE_UNAVAILABLE),
+            ("profile_busy", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            if has_cause(code) {
+                return Self(status, code);
+            }
         }
         for (needle, status, code) in [
             (
@@ -1377,6 +1414,9 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .merge(actions::routes())
         .merge(groups::routes())
         .merge(contact_requests::routes())
+        .merge(message_translations::routes())
+        .merge(moments::routes())
+        .merge(voice_transcripts::routes())
         .merge(call_routes())
         .with_state(app.clone());
     // Resolve aliases before route matching so scope checks and vault AAD always
