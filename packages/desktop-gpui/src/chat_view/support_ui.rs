@@ -5,6 +5,7 @@
 
 use super::*;
 use gpui_kit::base::Disableable as _;
+use gpui_kit::component::theme::ThemeColor;
 use std::collections::HashMap;
 use wechat_hub_client::support::{
     ai_config_gate::SupportAiGateCache,
@@ -207,6 +208,7 @@ fn record_type_label(kind: &str) -> String {
         "friend_request" => i18n::t("Friend request"),
         "group_reply" => i18n::t("Group reply"),
         "lead_analysis" => i18n::t("Lead analysis"),
+        "" => "—".into(),
         other => other.to_owned(),
     }
 }
@@ -221,18 +223,29 @@ fn record_result_label(result: &str) -> String {
     }
 }
 
+fn record_result_tone(result: &str) -> SupportTone {
+    match result {
+        "success" => SupportTone::Success,
+        "failed" => SupportTone::Danger,
+        "paused" => SupportTone::Warning,
+        _ => SupportTone::Neutral,
+    }
+}
+
 fn record_action_label(action: &str) -> String {
     match action {
         "pause_skip" => i18n::t("Paused"),
         "auto_reply" => i18n::t("Auto reply"),
         "auto_send" => i18n::t("Auto send"),
         "friend_accept" => i18n::t("Accept request"),
+        "" => "—".into(),
         other => other.to_owned(),
     }
 }
 
 fn record_reason_label(reason: &str) -> String {
     match reason {
+        "" => "—".into(),
         "master_paused" => i18n::t("Master switch paused"),
         "ai_not_configured" => i18n::t("AI is not configured"),
         "not_text" => i18n::t("Non-text message needs a human"),
@@ -424,6 +437,7 @@ pub(super) struct SupportState {
     pub chat_messages: Vec<wechat_hub_client::Message>,
     pub chat_loading: bool,
     pub chat_error: Option<String>,
+    pub chat_scroll: ScrollHandle,
     pub send_bubbles: HashMap<String, SupportSendBubble>,
     pub stream_thread: Option<String>,
     pub streaming_stop: Option<Arc<AtomicBool>>,
@@ -493,6 +507,7 @@ impl SupportState {
             chat_messages: Vec::new(),
             chat_loading: false,
             chat_error: None,
+            chat_scroll: ScrollHandle::new(),
             send_bubbles: HashMap::new(),
             stream_thread: None,
             streaming_stop: None,
@@ -1014,6 +1029,7 @@ impl ChatView {
         self.support.draft_sync_pending = true;
         self.support.prompt_override_sync_pending = true;
         self.support.send_bubbles.remove(&thread_id);
+        self.support.chat_scroll.scroll_to_bottom();
         self.support_load_chat(thread_id, cx);
         if self.support.rules_open {
             self.support_load_lead_for_selected();
@@ -1050,6 +1066,10 @@ impl ChatView {
                 match result {
                     Ok(page) => {
                         let mut items = page.items;
+                        // The hub lists newest first; reverse before a stable
+                        // sort so messages that share a timestamp stay in the
+                        // order they were sent.
+                        items.reverse();
                         items.sort_by(|left, right| {
                             left.created_at
                                 .as_deref()
@@ -1057,6 +1077,7 @@ impl ChatView {
                                 .cmp(right.created_at.as_deref().unwrap_or(""))
                         });
                         this.support.chat_messages = items;
+                        this.support.chat_scroll.scroll_to_bottom();
                     }
                     Err(error) => {
                         this.support.chat_error = Some(user_error_detail(&error));
@@ -1219,8 +1240,17 @@ impl ChatView {
         if model.is_empty() {
             return;
         }
-        if let Some(stop) = self.support.streaming_stop.take() {
-            stop.store(true, Ordering::Relaxed);
+        if let Some(previous_thread) = self.support.stream_thread.take() {
+            if let Some(stop) = self.support.streaming_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(previous) = self.support.support.threads.get(&previous_thread).cloned()
+                && previous.draft_state == SupportDraftState::Streaming
+            {
+                let stopped = draft_stopped(&previous, None);
+                self.support_save_thread_record(&previous_thread, stopped);
+                self.support.draft_sync_pending = true;
+            }
         }
         self.support.generation_seq = self.support.generation_seq.wrapping_add(1);
         let generation = self.support.generation_seq;
@@ -1500,8 +1530,9 @@ impl ChatView {
         .detach();
     }
 
-    pub(super) fn support_request_unmark(&mut self) {
+    pub(super) fn support_request_unmark(&mut self, cx: &mut Context<Self>) {
         self.support.dialog = Some(SupportConfirm::Unmark);
+        cx.notify();
     }
 
     pub(super) fn support_confirm_unmark(&mut self) {
@@ -1621,6 +1652,7 @@ impl ChatView {
         let dirty = self.support_rules_dirty();
         if dirty {
             self.support.dialog = Some(SupportConfirm::DiscardRules);
+            cx.notify();
             return;
         }
         self.support.rules_open = false;
@@ -1707,8 +1739,9 @@ impl ChatView {
             || (draft.a5 == SupportFailoverAction::Fallback && draft.a6.trim().is_empty())
     }
 
-    pub(super) fn support_request_reset_rules(&mut self) {
+    pub(super) fn support_request_reset_rules(&mut self, cx: &mut Context<Self>) {
         self.support.dialog = Some(SupportConfirm::ResetRules);
+        cx.notify();
     }
 
     pub(super) fn support_confirm_reset_rules(&mut self, cx: &mut Context<Self>) {
@@ -1748,9 +1781,10 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn support_request_clear_records(&mut self) {
+    pub(super) fn support_request_clear_records(&mut self, cx: &mut Context<Self>) {
         if !self.support.records.is_empty() {
             self.support.dialog = Some(SupportConfirm::ClearRecords);
+            cx.notify();
         }
     }
 
@@ -1902,6 +1936,14 @@ impl ChatView {
     }
 
     pub(super) fn support_read_group_detail(&mut self, group_id: String, cx: &mut Context<Self>) {
+        if self
+            .support
+            .group_details
+            .get(&group_id)
+            .is_some_and(|state| state.status == "loading")
+        {
+            return;
+        }
         let (Some(hub), Some(account)) = (self.hub.clone(), self.state.account.clone()) else {
             return;
         };
@@ -1915,10 +1957,14 @@ impl ChatView {
         );
         cx.spawn(async move |this, cx| {
             let id = group_id.clone();
+            let account_bg = account.clone();
             let result = cx
-                .background_spawn(async move { hub.get_group(&account, &id) })
+                .background_spawn(async move { hub.get_group(&account_bg, &id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.support.account != account {
+                    return;
+                }
                 let state = match result {
                     Ok(detail) => {
                         let state = GroupReadState {
@@ -1999,6 +2045,7 @@ impl ChatView {
         &mut self,
         hub: &Option<Arc<HubClient>>,
         account: Option<&str>,
+        cx: &mut Context<Self>,
     ) {
         let (Some(hub), Some(account)) = (hub.clone(), account) else {
             return;
@@ -2026,12 +2073,54 @@ impl ChatView {
         let hub_trait: Arc<dyn wechat_hub_client::support::auto::SupportHub> = Arc::new(
             wechat_hub_client::support::auto::HubSupport::new(account.to_owned(), hub),
         );
-        self.support.automation = Some(SupportAutomation::start(
+        let (change_tx, change_rx) = smol::channel::unbounded::<()>();
+        let change_hook: wechat_hub_client::support::auto::SupportChangeHook =
+            Arc::new(move || {
+                let _ = change_tx.try_send(());
+            });
+        self.support.automation = Some(SupportAutomation::start_with_hook(
             account,
             hub_trait,
             self.support.store.clone(),
             self.support.gates.clone(),
+            Some(change_hook),
         ));
+        let account_bg = account.to_owned();
+        cx.spawn(async move |this, cx| {
+            while change_rx.recv().await.is_ok() {
+                let _ = this.update(cx, |this, cx| {
+                    this.support_sync_from_store(&account_bg, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Re-reads the account documents the background worker writes and
+    /// redraws when they differ from the workbench copy.
+    fn support_sync_from_store(&mut self, account: &str, cx: &mut Context<Self>) {
+        if account.is_empty() || self.support.account != account {
+            return;
+        }
+        let support = load_support(&self.support.store, account);
+        let records = load_auto_records(&self.support.store, account);
+        let group_auto = load_group_auto_runtime(&self.support.store, account, Some(now_millis()));
+        let mut changed = false;
+        if support != self.support.support {
+            self.support.support = support;
+            changed = true;
+        }
+        if records != self.support.records {
+            self.support.records = records;
+            changed = true;
+        }
+        if group_auto != self.support.group_auto {
+            self.support.group_auto = group_auto;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     // ---- helpers used by render ------------------------------------------
@@ -2159,7 +2248,12 @@ impl ChatView {
     pub(super) fn support_open_ai_settings(&mut self, cx: &mut Context<Self>) {
         self.support.config_open = false;
         self.support.rules_open = false;
+        self.support.records_open = false;
         self.support.ai_help_open = false;
+        self.support.dialog = None;
+        self.support.rules_confirm = None;
+        self.support.pending_remove_groups = None;
+        self.support.draft_rules = None;
         self.open_ai_settings(cx);
     }
 
@@ -2211,6 +2305,18 @@ impl ChatView {
         range: SupportGroupRange,
         cx: &mut Context<Self>,
     ) {
+        let Some(previous) = self.support.draft_rules.as_ref().and_then(|rules| {
+            rules
+                .c2
+                .iter()
+                .find(|row| row.id == group_id)
+                .map(|row| row.range)
+        }) else {
+            return;
+        };
+        if previous == range {
+            return;
+        }
         if range == SupportGroupRange::MentionsSelfOrAll {
             let ack_key = mention_all_ack_key(Some(&group_id));
             if !self.support_acknowledged(&ack_key) {
@@ -2222,8 +2328,8 @@ impl ChatView {
                 self.support.rules_confirm = Some(PendingAsk {
                     kind: SupportConfirmKind::MentionAll,
                     ack_key,
-                    apply: PendingApply::GroupRange(group_id, range),
-                    revert: None,
+                    apply: PendingApply::GroupRange(group_id.clone(), range),
+                    revert: Some(PendingApply::GroupRange(group_id, previous)),
                 });
                 cx.notify();
                 return;
@@ -2466,6 +2572,40 @@ fn support_card_heading(icon: IconName, title: impl Into<SharedString>) -> Div {
         )
 }
 
+fn support_rules_section(title: String, intro: String, colors: ThemeColor) -> Div {
+    v_flex()
+        .gap_2()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .child(div().text_sm().child(Label::new(title)))
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(Label::new(intro)),
+        )
+}
+
+/// Labelled button for the support workbench.
+///
+/// `gpui-component`'s [`Button::label`] puts the text in a shrinkable box with
+/// `text_ellipsis()`. On fractional display scaling pixel snapping can leave
+/// that box a device pixel narrower than the shaped text, so GPUI drops the
+/// last character and draws an ellipsis over it ("跟进中" renders as "跟进…").
+/// Rendering the label as a non-shrinking child keeps compact CJK labels whole
+/// while the button still sizes itself to its text.
+fn support_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    let label: SharedString = label.into();
+    Button::new(id).accessibility_label(label.clone()).child(
+        div()
+            .flex_none()
+            .whitespace_nowrap()
+            .child(StyledText::new(label)),
+    )
+}
+
 fn support_empty_content(
     icon: IconName,
     title: String,
@@ -2569,8 +2709,7 @@ impl ChatView {
         let master_on = self.support.rules.master_enabled;
 
         let header_button = |id: &'static str, label: &'static str, icon: IconName| {
-            let button = Button::new(id)
-                .label(i18n::t(label))
+            let button = support_button(id, i18n::t(label))
                 .icon(icon)
                 .outline()
                 .rounded(px(10.0))
@@ -2697,8 +2836,7 @@ impl ChatView {
                 None,
             ));
         } else if self.support.ai_config_status == AiConfigStatus::Ready && !configured {
-            let setup = Button::new("support-setup-ai")
-                .label(i18n::t("Set up"))
+            let setup = support_button("support-setup-ai", i18n::t("Set up"))
                 .outline()
                 .xsmall()
                 .rounded(px(8.0))
@@ -2849,14 +2987,16 @@ impl ChatView {
                                         "Open a direct chat and choose Mark as support to add it.",
                                     )),
                                     Some(
-                                        Button::new("support-empty-go-chats")
-                                            .label(i18n::t("Choose a chat"))
-                                            .outline()
-                                            .rounded(px(10.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_active_view(RailView::Chats, cx)
-                                            }))
-                                            .into_any_element(),
+                                        support_button(
+                                            "support-empty-go-chats",
+                                            i18n::t("Choose a chat"),
+                                        )
+                                        .outline()
+                                        .rounded(px(10.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_active_view(RailView::Chats, cx)
+                                        }))
+                                        .into_any_element(),
                                     ),
                                 )),
                         )
@@ -2952,8 +3092,7 @@ impl ChatView {
                     .when(total_filtered > self.support.page_size, |this| {
                         this.child(
                             h_flex().w_full().justify_center().pt(px(4.0)).child(
-                                Button::new("support-load-more")
-                                    .label(i18n::t("Load more"))
+                                support_button("support-load-more", i18n::t("Load more"))
                                     .outline()
                                     .rounded(px(10.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2968,7 +3107,7 @@ impl ChatView {
         let chat_pane = self.render_support_chat(selected.as_ref(), layout, cx);
         let draft_pane =
             self.render_support_draft(selected.as_ref(), configured, send_denied, layout, cx);
-        let overlay = self.support_overlay(cx);
+        let overlays = self.support_overlays(cx);
 
         let content = if layout.single_pane {
             let active_pane = self.support.compact_pane;
@@ -3100,7 +3239,7 @@ impl ChatView {
                     .pb(px(layout.padding))
                     .child(content),
             )
-            .when_some(overlay, |this, overlay| this.child(overlay))
+            .children(overlays)
     }
 
     fn render_support_chat(
@@ -3163,17 +3302,16 @@ impl ChatView {
                 .flex_shrink_0()
                 .text_color(theme::danger_text())
                 .tooltip(i18n::t("Remove mark"))
-                .on_click(cx.listener(|this, _, _, _cx| this.support_request_unmark()))
+                .on_click(cx.listener(|this, _, _, cx| this.support_request_unmark(cx)))
         } else {
-            Button::new("support-unmark")
-                .label(i18n::t("Remove mark"))
+            support_button("support-unmark", i18n::t("Remove mark"))
                 .icon(IconName::Headset)
                 .outline()
                 .rounded(px(9.0))
                 .flex_shrink_0()
                 .text_color(theme::danger_text())
                 .border_color(theme::border())
-                .on_click(cx.listener(|this, _, _, _cx| this.support_request_unmark()))
+                .on_click(cx.listener(|this, _, _, cx| this.support_request_unmark(cx)))
         };
         let override_chip =
             |target: SupportThreadOverride, id: &'static str, label: &'static str| {
@@ -3202,17 +3340,25 @@ impl ChatView {
                         this.support_change_thread_override(&action_thread, target, cx)
                     }))
             };
+        let return_allowed = can_return_to_ai(Some(&row.record));
+        let return_blocked = match row.record.draft_state {
+            SupportDraftState::Sending => i18n::t("Sending is in progress."),
+            SupportDraftState::NeedsReview => {
+                i18n::t("Send result unconfirmed; confirm it before returning to AI.")
+            }
+            _ => i18n::t("There is an unsent draft; send or clear it before returning to AI."),
+        };
         let mode_button = if mode == SupportMode::Human {
-            Button::new("support-return-ai")
-                .label(i18n::t("Return to AI"))
+            support_button("support-return-ai", i18n::t("Return to AI"))
                 .outline()
                 .rounded(px(9.0))
                 .h(px(30.0))
                 .px(px(10.0))
+                .disabled(!return_allowed)
+                .tooltip(return_blocked)
                 .on_click(cx.listener(|this, _, _, cx| this.support_toggle_mode(cx)))
         } else {
-            Button::new("support-takeover")
-                .label(i18n::t("Take over"))
+            support_button("support-takeover", i18n::t("Take over"))
                 .primary()
                 .rounded(px(9.0))
                 .h(px(30.0))
@@ -3298,17 +3444,17 @@ impl ChatView {
                             .child(override_chip(
                                 SupportThreadOverride::Follow,
                                 "support-override-follow",
-                                "Follow",
+                                "Follow account default",
                             ))
                             .child(override_chip(
                                 SupportThreadOverride::On,
                                 "support-override-on",
-                                "On",
+                                "Force on",
                             ))
                             .child(override_chip(
                                 SupportThreadOverride::Off,
                                 "support-override-off",
-                                "Off",
+                                "Force off",
                             )),
                     )
                     .child(mode_button),
@@ -3318,14 +3464,16 @@ impl ChatView {
         let messages = self.support.chat_messages.clone();
         let loading = self.support.chat_loading;
         let error = self.support.chat_error.clone();
+        let chat_scroll = self.support.chat_scroll.clone();
         let empty = !loading && error.is_none() && messages.is_empty() && bubble.is_none();
         let mut body = v_flex()
             .id("support-chat-body")
+            .track_scroll(&chat_scroll)
             .w_full()
-            .flex_1()
+            .h_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .overflow_y_scrollbar()
+            .overflow_y_scroll()
             .bg(theme::chat_backdrop())
             .px(px(16.0))
             .py(px(14.0))
@@ -3479,7 +3627,16 @@ impl ChatView {
             .flex_1()
             .min_w(px(0.0))
             .child(header)
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(body)
+                    .vertical_scrollbar(&chat_scroll),
+            )
             .into_any_element()
     }
 
@@ -3533,6 +3690,24 @@ impl ChatView {
         let streaming = self.support.stream_thread.as_deref() == Some(thread_id.as_str());
         let generate_allowed = can_generate(Some(&record), configured);
         let send_allowed = can_send(Some(&record), send_denied);
+        let generate_hint = if generate_allowed {
+            i18n::t("Generate draft")
+        } else if !configured {
+            i18n::t("Configure the AI service first.")
+        } else {
+            i18n::t("This chat cannot generate a draft right now.")
+        };
+        let send_hint = if send_allowed {
+            i18n::t("Send")
+        } else if send_denied {
+            i18n::t("All sending is disabled in the workbench")
+        } else if record.draft.trim().is_empty() {
+            i18n::t("Generate or enter a draft before sending.")
+        } else if record.draft_state == SupportDraftState::Sending {
+            i18n::t("Sending is in progress.")
+        } else {
+            i18n::t("This chat cannot send right now.")
+        };
         let has_draft = !record.draft.trim().is_empty();
         let editable = !matches!(
             record.draft_state,
@@ -3588,8 +3763,7 @@ impl ChatView {
         }
 
         let left_action: AnyElement = if record.draft_state == SupportDraftState::NeedsReview {
-            Button::new("support-view-chat")
-                .label(i18n::t("View chat"))
+            support_button("support-view-chat", i18n::t("View chat"))
                 .outline()
                 .rounded(px(10.0))
                 .on_click(cx.listener({
@@ -3602,8 +3776,7 @@ impl ChatView {
                 }))
                 .into_any_element()
         } else if streaming {
-            Button::new("support-stop")
-                .label(i18n::t("Stop"))
+            support_button("support-stop", i18n::t("Stop"))
                 .outline()
                 .rounded(px(10.0))
                 .text_color(theme::danger_text())
@@ -3611,42 +3784,48 @@ impl ChatView {
                 .on_click(cx.listener(|this, _, _, cx| this.support_stop_generation(cx)))
                 .into_any_element()
         } else {
-            Button::new("support-generate")
-                .label(if record.draft_state == SupportDraftState::Failed {
+            support_button(
+                "support-generate",
+                if record.draft_state == SupportDraftState::Failed {
                     i18n::t("Retry")
                 } else if has_draft {
                     i18n::t("Regenerate")
                 } else {
                     i18n::t("Generate draft")
-                })
-                .icon(IconName::Sparkles)
-                .outline()
-                .rounded(px(10.0))
-                .disabled(!generate_allowed)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if generate_allowed {
-                        this.support_generate_draft(cx)
-                    }
-                }))
-                .into_any_element()
+                },
+            )
+            .icon(IconName::Sparkles)
+            .outline()
+            .rounded(px(10.0))
+            .disabled(!generate_allowed)
+            .tooltip(generate_hint)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if generate_allowed {
+                    this.support_generate_draft(cx)
+                }
+            }))
+            .into_any_element()
         };
         let send_action = (record.draft_state != SupportDraftState::NeedsReview).then(|| {
-            Button::new("support-send")
-                .label(if record.draft_state == SupportDraftState::Sending {
+            support_button(
+                "support-send",
+                if record.draft_state == SupportDraftState::Sending {
                     i18n::t("Sending…")
                 } else {
                     i18n::t("Send")
-                })
-                .icon(IconName::Send)
-                .primary()
-                .rounded(px(999.0))
-                .disabled(!send_allowed)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if send_allowed {
-                        this.support_send_draft(cx)
-                    }
-                }))
-                .into_any_element()
+                },
+            )
+            .icon(IconName::Send)
+            .primary()
+            .rounded(px(999.0))
+            .disabled(!send_allowed)
+            .tooltip(send_hint)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if send_allowed {
+                    this.support_send_draft(cx)
+                }
+            }))
+            .into_any_element()
         });
         let mut actions = h_flex()
             .w_full()
@@ -3679,7 +3858,7 @@ impl ChatView {
             );
 
         let prompt_preview = if account_prompt.is_empty() {
-            DEFAULT_SUPPORT_PROMPT.to_owned()
+            i18n::t(DEFAULT_SUPPORT_PROMPT)
         } else {
             account_prompt
         };
@@ -3849,51 +4028,77 @@ fn target_label(filter: SupportFilter) -> &'static str {
 // ---- overlays: config, rules, records, confirms, group picker -------------
 
 impl ChatView {
-    fn support_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Drawers and panels stack in this order; confirmations opened from a
+    /// drawer must stay visible above it.
+    fn support_overlays(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut layers: Vec<AnyElement> = Vec::new();
         if self.support.rules_open {
-            return Some(self.render_support_rules(cx));
+            layers.push(self.render_support_rules(cx));
         }
         if self.support.records_open {
-            return Some(self.render_support_records(cx));
+            layers.push(self.render_support_records(cx));
         }
         if self.support.config_open {
-            return Some(self.render_support_config(cx));
+            layers.push(self.render_support_config(cx));
         }
         if self.support.ai_help_open {
-            return Some(self.render_support_ai_help(cx));
+            layers.push(self.render_support_ai_help(cx));
         }
         if let Some(dialog) = self.support.dialog {
-            return Some(self.render_support_dialog(dialog, cx));
+            layers.push(self.render_support_dialog(dialog, cx));
         }
         if let Some(ask) = self.support.rules_confirm.clone() {
-            return Some(self.render_support_ask(ask, cx));
+            layers.push(self.render_support_ask(ask, cx));
         }
         if let Some(group_ids) = self.support.pending_remove_groups.clone() {
-            return Some(self.render_support_remove_groups(group_ids, cx));
+            layers.push(self.render_support_remove_groups(group_ids, cx));
         }
-        None
+        layers
     }
 
     fn overlay_frame(
         &self,
+        id: &'static str,
         title: impl Into<SharedString>,
         width: f32,
         body: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.overlay_frame_with_footer(id, title, width, body, None, cx)
+    }
+
+    fn overlay_frame_with_footer(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        width: f32,
+        body: AnyElement,
+        footer: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors;
         let title: SharedString = title.into();
+        let backdrop_id: SharedString = format!("{id}-backdrop").into();
+        let panel_id: SharedString = format!("{id}-panel").into();
+        let close_id: SharedString = format!("{id}-close").into();
+        let body_id: SharedString = format!("{id}-body").into();
         div()
+            .id(backdrop_id)
+            .occlude()
             .absolute()
             .size_full()
             .bg(theme::with_alpha(0x000000, 0.52))
             .flex()
             .justify_center()
             .items_center()
+            .on_click(cx.listener(|this, _, _, cx| this.support_close_overlay(cx)))
             .child(
                 v_flex()
-                    .id("support-overlay-panel")
+                    .id(panel_id)
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .w(px(width))
+                    .max_w_full()
                     .max_h(px(760.))
                     .min_h(px(0.))
                     .bg(colors.background)
@@ -3908,50 +4113,56 @@ impl ChatView {
                             .border_b_1()
                             .border_color(colors.border)
                             .child(div().text_lg().child(Label::new(title)))
-                            .child(
-                                Button::new("support-overlay-close")
-                                    .label(i18n::t("Close"))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.support_close_overlay(cx)
-                                        }),
-                                    ),
-                            ),
+                            .child(support_button(close_id, i18n::t("Close")).on_click(
+                                cx.listener(|this, _, _, cx| this.support_close_overlay(cx)),
+                            )),
                     )
                     .child(
                         v_flex()
-                            .id("support-overlay-body")
+                            .id(body_id)
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_y_scrollbar()
                             .p_3()
                             .gap_2()
                             .child(body),
-                    ),
+                    )
+                    .when_some(footer, |this, footer| {
+                        this.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .w_full()
+                                .p_3()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(colors.border)
+                                .child(footer),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
     fn support_close_overlay(&mut self, cx: &mut Context<Self>) {
-        if self.support.rules_open {
-            self.support_close_rules(cx);
-        } else if self.support.records_open {
-            self.support.records_open = false;
+        if self.support.pending_remove_groups.is_some() {
+            self.support.pending_remove_groups = None;
             cx.notify();
-        } else if self.support.config_open {
-            self.support_close_config();
+        } else if self.support.rules_confirm.is_some() {
+            self.support_cancel_ask(cx);
+        } else if self.support.dialog.is_some() {
+            self.support_cancel_dialog();
             cx.notify();
         } else if self.support.ai_help_open {
             self.support_close_ai_help();
             cx.notify();
-        } else if self.support.dialog.is_some() {
-            self.support_cancel_dialog();
+        } else if self.support.config_open {
+            self.support_close_config();
             cx.notify();
-        } else if self.support.rules_confirm.is_some() {
-            self.support_cancel_ask(cx);
-        } else if self.support.pending_remove_groups.is_some() {
-            self.support.pending_remove_groups = None;
+        } else if self.support.records_open {
+            self.support.records_open = false;
             cx.notify();
+        } else if self.support.rules_open {
+            self.support_close_rules(cx);
         }
     }
 
@@ -3975,13 +4186,12 @@ impl ChatView {
                     )),
             )
             .child(
-                Button::new("support-config-ai")
-                    .label(i18n::t("Open AI settings"))
+                support_button("support-config-ai", i18n::t("Open AI settings"))
                     .on_click(cx.listener(|this, _, _, cx| this.support_open_ai_settings(cx))),
             )
             .child(notice)
             .into_any_element();
-        self.overlay_frame(i18n::t("Support prompt"), 540., body, cx)
+        self.overlay_frame("support-config", i18n::t("Support prompt"), 540., body, cx)
     }
 
     fn render_support_ai_help(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -3999,12 +4209,17 @@ impl ChatView {
                 )),
             )
             .child(
-                Button::new("support-ai-help-open")
-                    .label(i18n::t("Open AI settings"))
+                support_button("support-ai-help-open", i18n::t("Open AI settings"))
                     .on_click(cx.listener(|this, _, _, cx| this.support_open_ai_settings(cx))),
             )
             .into_any_element();
-        self.overlay_frame(i18n::t("Unified AI settings"), 480., body, cx)
+        self.overlay_frame(
+            "support-ai-help",
+            i18n::t("Unified AI settings"),
+            480.,
+            body,
+            cx,
+        )
     }
 
     fn render_support_dialog(
@@ -4054,17 +4269,16 @@ impl ChatView {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("support-dialog-cancel")
-                            .label(i18n::t("Cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        support_button("support-dialog-cancel", i18n::t("Cancel")).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.support_cancel_dialog();
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("support-dialog-confirm")
-                            .label(confirm_label)
-                            .on_click(cx.listener(move |this, _, _, cx| match dialog {
+                        support_button("support-dialog-confirm", confirm_label).on_click(
+                            cx.listener(move |this, _, _, cx| match dialog {
                                 SupportConfirm::Unmark => {
                                     this.support_confirm_unmark();
                                     cx.notify();
@@ -4076,11 +4290,12 @@ impl ChatView {
                                 SupportConfirm::ClearRecords => {
                                     this.support_confirm_clear_records(cx)
                                 }
-                            })),
+                            }),
+                        ),
                     ),
             )
             .into_any_element();
-        self.overlay_frame(title, 460., body, cx)
+        self.overlay_frame("support-dialog", title, 460., body, cx)
     }
 
     fn render_support_ask(&mut self, ask: PendingAsk, cx: &mut Context<Self>) -> AnyElement {
@@ -4092,20 +4307,18 @@ impl ChatView {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("support-ask-cancel")
-                            .label(i18n::t("Cancel"))
+                        support_button("support-ask-cancel", i18n::t("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| this.support_cancel_ask(cx))),
                     )
                     .child(
-                        Button::new("support-ask-accept")
-                            .label(i18n::t("I understand, enable"))
+                        support_button("support-ask-accept", i18n::t("I understand, enable"))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.support_accept_ask(false, cx)),
                             ),
                     ),
             )
             .into_any_element();
-        self.overlay_frame(ask.kind.title(), 460., body, cx)
+        self.overlay_frame("support-ask", ask.kind.title(), 460., body, cx)
     }
 
     fn render_support_remove_groups(
@@ -4132,16 +4345,14 @@ impl ChatView {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("support-remove-groups-cancel")
-                            .label(i18n::t("Cancel"))
+                        support_button("support-remove-groups-cancel", i18n::t("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.support.pending_remove_groups = None;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        Button::new("support-remove-groups-confirm")
-                            .label(i18n::t("Remove"))
+                        support_button("support-remove-groups-confirm", i18n::t("Remove"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 for id in &group_ids {
                                     this.support_remove_group(id);
@@ -4152,82 +4363,172 @@ impl ChatView {
                     ),
             )
             .into_any_element();
-        self.overlay_frame(i18n::t("Remove support groups"), 440., body, cx)
+        self.overlay_frame(
+            "support-remove-groups",
+            i18n::t("Remove support groups"),
+            440.,
+            body,
+            cx,
+        )
     }
 
     fn render_support_records(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let records = self.support.records.clone();
-        let body =
-            v_flex()
+        let has_records = !records.is_empty();
+
+        const TIME_W: f32 = 62.0;
+        const TYPE_W: f32 = 78.0;
+        const ACTION_W: f32 = 78.0;
+        const RESULT_W: f32 = 74.0;
+
+        let head_cell = |width: Option<f32>, label: &'static str| {
+            let cell = div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.muted_foreground)
+                .child(Label::new(i18n::t(label)));
+            match width {
+                Some(width) => cell.w(px(width)).flex_shrink_0(),
+                None => cell.flex_1().min_w(px(0.0)),
+            }
+        };
+
+        let mut body = v_flex().gap_2().child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
                 .gap_2()
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .child(div().text_xs().text_color(colors.muted_foreground).child(
-                            Label::new(trf!(
-                                "Latest {} records · time, type, object, action, result and reason",
-                                AUTO_RECORD_LIMIT
-                            )),
-                        ))
-                        .child(
-                            Button::new("support-records-clear")
-                                .label(i18n::t("Clear records"))
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.support_request_clear_records()
-                                })),
-                        ),
-                )
-                .when(records.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child(Label::new(i18n::t("No automatic records yet."))),
-                    )
-                })
-                .children(records.into_iter().map(|record| {
-                    let object = if record.object_name.trim().is_empty() {
-                        record.object_id.clone().unwrap_or_else(|| "—".into())
-                    } else {
-                        record.object_name.clone()
-                    };
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(colors.border)
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .gap_2()
-                                .child(Label::new(format!(
-                                    "{} · {}",
-                                    format_record_time(record.at),
-                                    record_type_label(&record.kind)
-                                )))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .child(Label::new(record_result_label(&record.result))),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(colors.muted_foreground).child(
-                            Label::new(format!(
-                                "{} · {} · {} · {}",
-                                object,
-                                record_action_label(&record.action),
-                                record_reason_label(&record.reason),
-                                record.dedupe_key.as_deref().unwrap_or("—"),
-                            )),
-                        ))
-                }))
-                .into_any_element();
-        self.overlay_frame(i18n::t("Automatic records"), 720., body, cx)
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(Label::new(trf!(
+                            "Latest {} records · time, type, object, action, result and reason",
+                            AUTO_RECORD_LIMIT
+                        ))),
+                )
+                .child(
+                    support_button("support-records-clear", i18n::t("Clear records"))
+                        .disabled(!has_records)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.support_request_clear_records(cx)),
+                        ),
+                ),
+        );
+
+        if !has_records {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(Label::new(i18n::t("No automatic records yet."))),
+            );
+            return self.overlay_frame(
+                "support-records",
+                i18n::t("Automatic records"),
+                720.,
+                body.into_any_element(),
+                cx,
+            );
+        }
+
+        let header = h_flex()
+            .w_full()
+            .gap(px(8.0))
+            .px(px(9.0))
+            .py(px(6.0))
+            .bg(theme::panel_soft())
+            .border_b_1()
+            .border_color(colors.border)
+            .child(head_cell(Some(TIME_W), "Time"))
+            .child(head_cell(Some(TYPE_W), "Type"))
+            .child(head_cell(None, "Object"))
+            .child(head_cell(Some(ACTION_W), "Action"))
+            .child(head_cell(Some(RESULT_W), "Result"))
+            .child(head_cell(None, "Reason"));
+
+        let total = records.len();
+        let rows = records.into_iter().enumerate().map(move |(index, record)| {
+            let object = if record.object_name.trim().is_empty() {
+                record.object_id.clone().unwrap_or_else(|| "—".into())
+            } else {
+                record.object_name.clone()
+            };
+            h_flex()
+                .id(SharedString::from(format!("support-record-{index}")))
+                .w_full()
+                .items_start()
+                .gap(px(8.0))
+                .px(px(9.0))
+                .py(px(7.0))
+                .when(index + 1 < total, |this| {
+                    this.border_b_1().border_color(colors.border)
+                })
+                .child(
+                    div()
+                        .w(px(TIME_W))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(Label::new(format_record_time(record.at))),
+                )
+                .child(
+                    div()
+                        .w(px(TYPE_W))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme::text_soft())
+                        .child(Label::new(record_type_label(&record.kind))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(theme::text_soft())
+                        .child(Label::new(object)),
+                )
+                .child(
+                    div()
+                        .w(px(ACTION_W))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme::text_soft())
+                        .child(Label::new(record_action_label(&record.action))),
+                )
+                .child(div().w(px(RESULT_W)).flex_shrink_0().child(support_badge(
+                    record_result_label(&record.result),
+                    record_result_tone(&record.result),
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(Label::new(record_reason_label(&record.reason))),
+                )
+        });
+
+        body = body.child(
+            v_flex()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(colors.border)
+                .overflow_hidden()
+                .child(header)
+                .children(rows),
+        );
+        self.overlay_frame(
+            "support-records",
+            i18n::t("Automatic records"),
+            720.,
+            body.into_any_element(),
+            cx,
+        )
     }
 
     fn render_support_rules(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -4239,7 +4540,7 @@ impl ChatView {
                     "Could not read the local automatic rules.",
                 )))
                 .into_any_element();
-            return self.overlay_frame(i18n::t("Automatic rules"), 820., body, cx);
+            return self.overlay_frame("support-rules", i18n::t("Automatic rules"), 820., body, cx);
         };
         let configured = self.support_configured();
         let master_on = self.support.rules.master_enabled;
@@ -4268,8 +4569,7 @@ impl ChatView {
                             ),
                     )
                     .child(
-                        Button::new("support-master-toggle")
-                            .label(if master_on { i18n::t("Pause takeover") } else { i18n::t("Enable takeover") })
+                        support_button("support-master-toggle", if master_on { i18n::t("Pause takeover") } else { i18n::t("Enable takeover") })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = !this.support.rules.master_enabled;
                                 this.support_ask_master(next, cx);
@@ -4301,33 +4601,87 @@ impl ChatView {
                 )
             });
 
-        // Section A: direct-chat automatic replies.
-        let section = |title: String, intro: String| {
-            v_flex()
-                .gap_2()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(colors.border)
-                .child(div().text_sm().child(Label::new(title)))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(Label::new(intro)),
-                )
-        };
+        body = body.child(self.render_support_rules_section_a(&draft, configured, cx));
+        body = body.child(self.render_support_rules_section_b(&draft, cx));
+        body = body.child(self.render_support_rules_section_c(&draft, configured, cx));
+        body = body.child(self.render_support_rules_section_d(&draft, configured, cx));
 
-        let a_section = section(
+        // Lead card for the selected conversation (D1–D7).
+        let lead_section = self.render_support_lead_section(&draft, cx);
+        body = body.child(lead_section);
+
+        // Footer actions stay pinned below the scrolling rule sections.
+        let dirty = self.support_rules_dirty();
+        let footer = h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        support_button("support-rules-reset", i18n::t("Restore defaults"))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.support_request_reset_rules(cx)),
+                            ),
+                    )
+                    .child(
+                        support_button("support-rules-records", i18n::t("Records"))
+                            .on_click(cx.listener(|this, _, _, cx| this.support_open_records(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        support_button(
+                            "support-rules-save",
+                            if self.support_save_blocked() {
+                                i18n::t("Fill required messages first")
+                            } else if dirty {
+                                i18n::t("Save rules")
+                            } else {
+                                i18n::t("Saved")
+                            },
+                        )
+                        .disabled(!dirty || self.support_save_blocked())
+                        .on_click(cx.listener(|this, _, _, cx| this.support_save_rules(cx))),
+                    )
+                    .child(
+                        support_button("support-rules-footer-close", i18n::t("Close"))
+                            .on_click(cx.listener(|this, _, _, cx| this.support_close_rules(cx))),
+                    ),
+            )
+            .into_any_element();
+
+        self.overlay_frame_with_footer(
+            "support-rules",
+            i18n::t("Automatic rules"),
+            860.,
+            body.into_any_element(),
+            Some(footer),
+            cx,
+        )
+    }
+
+    fn render_support_rules_section_a(
+        &mut self,
+        draft: &SupportRules,
+        configured: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        support_rules_section(
             i18n::t("Automatic replies · Direct chats"),
             i18n::t("Handles only new text messages that arrive after it was turned on, in support-marked AI-mode direct chats; images and voice stay with a human."),
+            colors,
         )
         .child(
             h_flex()
                 .gap_2()
                 .child(
-                    Button::new("support-a1-toggle")
-                        .label(if draft.a1 {
+                    support_button("support-a1-toggle", if draft.a1 {
                             i18n::t("• Automatic reply on")
                         } else {
                             i18n::t("Automatic reply off")
@@ -4373,11 +4727,10 @@ impl ChatView {
                     .into_iter()
                     .map(|(timing, label)| {
                         let active = draft.a2 == timing;
-                        Button::new(SharedString::from(format!(
+                        support_button(SharedString::from(format!(
                             "support-a2-{}",
                             timing_label(timing)
-                        )))
-                        .label(if active {
+                        )), if active {
                             trf!("• {}", label)
                         } else {
                             label.to_owned()
@@ -4394,8 +4747,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-a3-toggle")
-                        .label(if draft.a3.enabled {
+                    support_button("support-a3-toggle", if draft.a3.enabled {
                             i18n::t("• First-contact welcome on")
                         } else {
                             i18n::t("First-contact welcome off")
@@ -4427,8 +4779,7 @@ impl ChatView {
                         .iter()
                         .enumerate()
                         .map(|(index, preset)| {
-                            Button::new(SharedString::from(format!("support-a3-preset-{index}")))
-                                .label(trf!("Preset {}", index + 1))
+                            support_button(SharedString::from(format!("support-a3-preset-{index}")), trf!("Preset {}", index + 1))
                                 .on_click(cx.listener({
                                     let preset = (*preset).to_owned();
                                     move |this, _, _, cx| {
@@ -4444,8 +4795,7 @@ impl ChatView {
                         }),
                 )
                 .child(
-                    Button::new("support-a3-custom")
-                        .label(i18n::t("Custom message"))
+                    support_button("support-a3-custom", i18n::t("Custom message"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.support_change_rule_template(
                                 RulesTextTarget::A3,
@@ -4473,8 +4823,7 @@ impl ChatView {
                 )
                 .children(draft.a4.iter().map(|word| {
                     let word_for_click = word.clone();
-                    Button::new(SharedString::from(format!("support-a4-{word}")))
-                        .label(format!("{word} ×"))
+                    support_button(SharedString::from(format!("support-a4-{word}")), format!("{word} ×"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let target = word_for_click.clone();
                             this.support_patch_rules(|rules| {
@@ -4499,8 +4848,7 @@ impl ChatView {
                 )
                 .when(draft.a4.is_empty(), |this| {
                     this.child(
-                        Button::new("support-a4-restore")
-                            .label(i18n::t("Restore built-in keywords"))
+                        support_button("support-a4-restore", i18n::t("Restore built-in keywords"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let builtins: Vec<String> =
                                     SUPPORT_TRANSFER_KEYWORDS
@@ -4529,11 +4877,10 @@ impl ChatView {
                     .into_iter()
                     .map(|(action, label)| {
                         let active = draft.a5 == action;
-                        Button::new(SharedString::from(format!(
+                        support_button(SharedString::from(format!(
                             "support-a5-{}",
                             failover_label(action)
-                        )))
-                        .label(if active {
+                        )), if active {
                             trf!("• {}", label)
                         } else {
                             label.to_owned()
@@ -4556,8 +4903,7 @@ impl ChatView {
                         .child(Label::new(i18n::t("Fallback message"))),
                 )
                 .child(
-                    Button::new("support-a6-custom")
-                        .label(i18n::t("Custom fallback"))
+                    support_button("support-a6-custom", i18n::t("Custom fallback"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.support_focus_rules_text(RulesTextTarget::A6, cx);
                         })),
@@ -4571,8 +4917,7 @@ impl ChatView {
                         .iter()
                         .enumerate()
                         .map(|(index, preset)| {
-                            Button::new(SharedString::from(format!("support-a6-preset-{index}")))
-                                .label(trf!("Preset {}", index + 1))
+                            support_button(SharedString::from(format!("support-a6-preset-{index}")), trf!("Preset {}", index + 1))
                                 .on_click(cx.listener({
                                     let preset = (*preset).to_owned();
                                     move |this, _, _, cx| {
@@ -4593,8 +4938,7 @@ impl ChatView {
                     [(200u32, "200"), (500, "500"), (1000, "1000")]
                         .into_iter()
                         .map(|(limit, label)| {
-                            Button::new(SharedString::from(format!("support-a7-{limit}")))
-                                .label(if draft.a7 == Some(limit) {
+                            support_button(SharedString::from(format!("support-a7-{limit}")), if draft.a7 == Some(limit) {
                                     trf!("• {}", label)
                                 } else {
                                     label.to_owned()
@@ -4606,8 +4950,7 @@ impl ChatView {
                         }),
                 )
                 .child(
-                    Button::new("support-a7-unlimited")
-                        .label(if draft.a7.is_none() {
+                    support_button("support-a7-unlimited", if draft.a7.is_none() {
                             i18n::t("• Unlimited")
                         } else {
                             i18n::t("Unlimited")
@@ -4623,8 +4966,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-a8-toggle")
-                        .label(if draft.a8.enabled {
+                    support_button("support-a8-toggle", if draft.a8.enabled {
                             i18n::t("• Reply only during work hours")
                         } else {
                             i18n::t("Reply only during work hours")
@@ -4641,8 +4983,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-a9-toggle")
-                        .label(if draft.a9.enabled {
+                    support_button("support-a9-toggle", if draft.a9.enabled {
                             i18n::t("• Quiet hours on")
                         } else {
                             i18n::t("Quiet hours off")
@@ -4670,8 +5011,7 @@ impl ChatView {
                         .child(Label::new(i18n::t("Per-chat limit (last 60 min)"))),
                 )
                 .children([5u32, 10, 20].into_iter().map(|limit| {
-                    Button::new(SharedString::from(format!("support-a10-{limit}")))
-                        .label(if draft.a10 == Some(limit) {
+                    support_button(SharedString::from(format!("support-a10-{limit}")), if draft.a10 == Some(limit) {
                             trf!("• {}", limit)
                         } else {
                             limit.to_string()
@@ -4682,8 +5022,7 @@ impl ChatView {
                         }))
                 }))
                 .child(
-                    Button::new("support-a10-unlimited")
-                        .label(if draft.a10.is_none() {
+                    support_button("support-a10-unlimited", if draft.a10.is_none() {
                             i18n::t("• Unlimited")
                         } else {
                             i18n::t("Unlimited")
@@ -4705,8 +5044,7 @@ impl ChatView {
                         .child(Label::new(i18n::t("Per-customer limit (last 24 h)"))),
                 )
                 .children([10u32, 30, 50].into_iter().map(|limit| {
-                    Button::new(SharedString::from(format!("support-a11-{limit}")))
-                        .label(if draft.a11 == Some(limit) {
+                    support_button(SharedString::from(format!("support-a11-{limit}")), if draft.a11 == Some(limit) {
                             trf!("• {}", limit)
                         } else {
                             limit.to_string()
@@ -4717,8 +5055,7 @@ impl ChatView {
                         }))
                 }))
                 .child(
-                    Button::new("support-a11-unlimited")
-                        .label(if draft.a11.is_none() {
+                    support_button("support-a11-unlimited", if draft.a11.is_none() {
                             i18n::t("• Unlimited")
                         } else {
                             i18n::t("Unlimited")
@@ -4734,8 +5071,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-a12-toggle")
-                        .label(if draft.a12.enabled {
+                    support_button("support-a12-toggle", if draft.a12.enabled {
                             i18n::t("• Pause after a human speaks")
                         } else {
                             i18n::t("Pause after a human speaks")
@@ -4761,11 +5097,10 @@ impl ChatView {
                     .into_iter()
                     .map(|(pause, label)| {
                         let active = draft.a12.pause == pause;
-                        Button::new(SharedString::from(format!(
+                        support_button(SharedString::from(format!(
                             "support-a12-{}",
                             pause_label(&pause)
-                        )))
-                        .label(if active {
+                        )), if active {
                             trf!("• {}", label)
                         } else {
                             label.to_owned()
@@ -4776,14 +5111,20 @@ impl ChatView {
                         }))
                     }),
                 ),
-        );
+        )
+        .into_any_element()
+    }
 
-        body = body.child(a_section);
-
-        // Section B: friend requests.
-        let b_section = section(
+    fn render_support_rules_section_b(
+        &mut self,
+        draft: &SupportRules,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        support_rules_section(
             i18n::t("Friend requests · Auto-accept"),
             i18n::t("Only requests that arrive after it is on are handled; the rest stay on the request page for a human, never auto-declined or deleted."),
+            colors,
         )
         .child(
             div()
@@ -4798,8 +5139,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-b1-toggle")
-                        .label(if draft.b1 {
+                    support_button("support-b1-toggle", if draft.b1 {
                             i18n::t("• Auto-accept friend requests on")
                         } else {
                             i18n::t("Auto-accept friend requests off")
@@ -4835,8 +5175,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-b2-toggle")
-                        .label(if draft.b2 {
+                    support_button("support-b2-toggle", if draft.b2 {
                             i18n::t("• All sources (source detection pending)")
                         } else {
                             i18n::t("All sources (source detection pending)")
@@ -4908,8 +5247,7 @@ impl ChatView {
                     ["推广", "贷款", "兼职", "刷单", "博彩"]
                         .into_iter()
                         .map(|word| {
-                            Button::new(SharedString::from(format!("support-b4-{word}")))
-                                .label(format!("+ {word}"))
+                            support_button(SharedString::from(format!("support-b4-{word}")), format!("+ {word}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let word = word.to_owned();
                                     this.support_patch_rules(|rules| {
@@ -4935,8 +5273,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-b5-toggle")
-                        .label(if draft.b5.enabled {
+                    support_button("support-b5-toggle", if draft.b5.enabled {
                             i18n::t("• Welcome after accepting on")
                         } else {
                             i18n::t("Welcome after accepting off")
@@ -4961,8 +5298,7 @@ impl ChatView {
                         .iter()
                         .enumerate()
                         .map(|(index, preset)| {
-                            Button::new(SharedString::from(format!("support-b5-preset-{index}")))
-                                .label(trf!("Preset {}", index + 1))
+                            support_button(SharedString::from(format!("support-b5-preset-{index}")), trf!("Preset {}", index + 1))
                                 .on_click(cx.listener({
                                     let preset = (*preset).to_owned();
                                     move |this, _, _, cx| {
@@ -4978,8 +5314,7 @@ impl ChatView {
                         }),
                 )
                 .child(
-                    Button::new("support-b5-custom")
-                        .label(i18n::t("Custom message"))
+                    support_button("support-b5-custom", i18n::t("Custom message"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.support_change_rule_template(
                                 RulesTextTarget::B5,
@@ -5000,8 +5335,7 @@ impl ChatView {
                 .gap_1()
                 .flex_wrap()
                 .children([3u32, 5, 10, 20].into_iter().map(|limit| {
-                    Button::new(SharedString::from(format!("support-b6-{limit}")))
-                        .label(if draft.b6 == limit {
+                    support_button(SharedString::from(format!("support-b6-{limit}")), if draft.b6 == limit {
                             trf!("• B6 {}/h", limit)
                         } else {
                             trf!("B6 {}/h", limit)
@@ -5012,8 +5346,7 @@ impl ChatView {
                         }))
                 }))
                 .children([10u32, 20].into_iter().map(|limit| {
-                    Button::new(SharedString::from(format!("support-b7-{limit}")))
-                        .label(if draft.b7 == limit {
+                    support_button(SharedString::from(format!("support-b7-{limit}")), if draft.b7 == limit {
                             trf!("• B7 {}/day", limit)
                         } else {
                             trf!("B7 {}/day", limit)
@@ -5031,11 +5364,10 @@ impl ChatView {
                     .into_iter()
                     .map(|(action, label)| {
                         let active = draft.b8 == action;
-                        Button::new(SharedString::from(format!(
+                        support_button(SharedString::from(format!(
                             "support-b8-{}",
                             friend_limit_label(action)
-                        )))
-                        .label(if active {
+                        )), if active {
                             trf!("• {}", label)
                         } else {
                             label.to_owned()
@@ -5046,22 +5378,28 @@ impl ChatView {
                         }))
                     }),
                 ),
-        );
+        )
+        .into_any_element()
+    }
 
-        body = body.child(b_section);
-
-        // Section C: group replies.
-        let c_section = section(
+    fn render_support_rules_section_c(
+        &mut self,
+        draft: &SupportRules,
+        configured: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        support_rules_section(
             i18n::t("Groups · @ automatic replies"),
             i18n::t("Replies only to @-mentioned text messages in support groups; group prompts reuse the support prompt's conversation override, adding no third tier."),
+            colors,
         )
         .child(
             h_flex()
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-c1-toggle")
-                        .label(if draft.c1 {
+                    support_button("support-c1-toggle", if draft.c1 {
                             i18n::t("• Group @ replies on")
                         } else {
                             i18n::t("Group @ replies off")
@@ -5085,8 +5423,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-c3-self")
-                        .label(if draft.c3 == SupportGroupScope::MentionsSelf {
+                    support_button("support-c3-self", if draft.c3 == SupportGroupScope::MentionsSelf {
                             i18n::t("• @ me only")
                         } else {
                             i18n::t("@ me only")
@@ -5099,13 +5436,23 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-c3-all")
-                        .label(if draft.c3 == SupportGroupScope::MentionsSelfOrAll {
+                    support_button("support-c3-all", if draft.c3 == SupportGroupScope::MentionsSelfOrAll {
                             i18n::t("• @ me or @ everyone")
                         } else {
                             i18n::t("@ me or @ everyone")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(previous) = this
+                                .support
+                                .draft_rules
+                                .as_ref()
+                                .map(|rules| rules.c3)
+                            else {
+                                return;
+                            };
+                            if previous == SupportGroupScope::MentionsSelfOrAll {
+                                return;
+                            }
                             this.support_patch_rules(|rules| {
                                 rules.c3 = SupportGroupScope::MentionsSelfOrAll
                             });
@@ -5118,9 +5465,7 @@ impl ChatView {
                                     apply: PendingApply::GroupScope(
                                         SupportGroupScope::MentionsSelfOrAll,
                                     ),
-                                    revert: Some(PendingApply::GroupScope(
-                                        SupportGroupScope::MentionsSelf,
-                                    )),
+                                    revert: Some(PendingApply::GroupScope(previous)),
                                 });
                                 cx.notify();
                             }
@@ -5132,8 +5477,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-c4-toggle")
-                        .label(if draft.c4 {
+                    support_button("support-c4-toggle", if draft.c4 {
                             i18n::t("• @ the asker when replying")
                         } else {
                             i18n::t("@ the asker when replying")
@@ -5150,8 +5494,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-c6-toggle")
-                        .label(if draft.c6.enabled {
+                    support_button("support-c6-toggle", if draft.c6.enabled {
                             i18n::t("• Same-asker dedup on")
                         } else {
                             i18n::t("Same-asker dedup off")
@@ -5168,8 +5511,7 @@ impl ChatView {
                         })),
                 )
                 .children([10u32, 30].into_iter().map(|window| {
-                    Button::new(SharedString::from(format!("support-c6-{window}")))
-                        .label(if draft.c6.window == window {
+                    support_button(SharedString::from(format!("support-c6-{window}")), if draft.c6.window == window {
                             trf!("• {} min", window)
                         } else {
                             trf!("{} min", window)
@@ -5185,8 +5527,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-c7-toggle")
-                        .label(if draft.c7.enabled {
+                    support_button("support-c7-toggle", if draft.c7.enabled {
                             i18n::t("• Pause after a human speaks in a group")
                         } else {
                             i18n::t("Pause after a human speaks in a group")
@@ -5212,11 +5553,10 @@ impl ChatView {
                     .into_iter()
                     .map(|(pause, label)| {
                         let active = draft.c7.pause == pause;
-                        Button::new(SharedString::from(format!(
+                        support_button(SharedString::from(format!(
                             "support-c7-{}",
                             pause_label(&pause)
-                        )))
-                        .label(if active {
+                        )), if active {
                             trf!("• {}", label)
                         } else {
                             label.to_owned()
@@ -5233,8 +5573,7 @@ impl ChatView {
                 .gap_1()
                 .flex_wrap()
                 .children([3u32, 6, 10, 20].into_iter().map(|limit| {
-                    Button::new(SharedString::from(format!("support-c8-{limit}")))
-                        .label(if draft.c8 == limit {
+                    support_button(SharedString::from(format!("support-c8-{limit}")), if draft.c8 == limit {
                             trf!("• C8 {}/h", limit)
                         } else {
                             trf!("C8 {}/h", limit)
@@ -5245,8 +5584,7 @@ impl ChatView {
                         }))
                 }))
                 .children([10u32, 20, 50].into_iter().map(|limit| {
-                    Button::new(SharedString::from(format!("support-c9-{limit}")))
-                        .label(if draft.c9 == limit {
+                    support_button(SharedString::from(format!("support-c9-{limit}")), if draft.c9 == limit {
                             trf!("• C9 {}/h", limit)
                         } else {
                             trf!("C9 {}/h", limit)
@@ -5262,8 +5600,7 @@ impl ChatView {
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-groups-toggle")
-                        .label(if self.support.group_list_open {
+                    support_button("support-groups-toggle", if self.support.group_list_open {
                             i18n::t("Hide group list")
                         } else {
                             i18n::t("Add support groups")
@@ -5309,11 +5646,10 @@ impl ChatView {
                                             .gap_1()
                                             .when(unavailable.is_none(), |this| {
                                                 this.child(
-                                                    Button::new(SharedString::from(format!(
+                                                    support_button(SharedString::from(format!(
                                                         "support-group-on-{}",
                                                         row.id
-                                                    )))
-                                                    .label(if row.mode == SupportThreadOverride::On {
+                                                    )), if row.mode == SupportThreadOverride::On {
                                                         i18n::t("• Force on")
                                                     } else {
                                                         i18n::t("Force on")
@@ -5337,11 +5673,10 @@ impl ChatView {
                                             })
                                             .when(unavailable.is_none(), |this| {
                                                 this.child(
-                                                    Button::new(SharedString::from(format!(
+                                                    support_button(SharedString::from(format!(
                                                         "support-group-off-{}",
                                                         row.id
-                                                    )))
-                                                    .label(if row.mode == SupportThreadOverride::Off {
+                                                    )), if row.mode == SupportThreadOverride::Off {
                                                         i18n::t("• Force off")
                                                     } else {
                                                         i18n::t("Force off")
@@ -5364,11 +5699,10 @@ impl ChatView {
                                                 )
                                             })
                                             .child(
-                                                Button::new(SharedString::from(format!(
+                                                support_button(SharedString::from(format!(
                                                     "support-group-remove-{}",
                                                     row.id
-                                                )))
-                                                .label(i18n::t("Remove"))
+                                                )), i18n::t("Remove"))
                                                 .on_click(cx.listener({
                                                     let row_id = row_id.clone();
                                                     move |this, _, _, cx| {
@@ -5399,12 +5733,11 @@ impl ChatView {
                                     .map(|(range, label)| {
                                         let active = row.range == range;
                                         let row_id = row_id.clone();
-                                        Button::new(SharedString::from(format!(
+                                        support_button(SharedString::from(format!(
                                             "support-group-range-{}-{}",
                                             row.id,
                                             range_label(range)
-                                        )))
-                                        .label(if active {
+                                        )), if active {
                                             trf!("• {}", label)
                                         } else {
                                             label.to_owned()
@@ -5419,11 +5752,10 @@ impl ChatView {
                                     })),
                             )
                             .child(
-                                Button::new(SharedString::from(format!(
+                                support_button(SharedString::from(format!(
                                     "support-group-prompt-{}",
                                     row.id
-                                )))
-                                .label(if row.prompt.trim().is_empty() {
+                                )), if row.prompt.trim().is_empty() {
                                     i18n::t("Edit group prompt")
                                 } else {
                                     i18n::t("Group prompt set")
@@ -5454,22 +5786,28 @@ impl ChatView {
                             })
                     })),
             )
-        });
+        })
+        .into_any_element()
+    }
 
-        body = body.child(c_section);
-
-        // Section D: lead analysis.
-        let d_section = section(
+    fn render_support_rules_section_d(
+        &mut self,
+        draft: &SupportRules,
+        configured: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        support_rules_section(
             i18n::t("Lead analysis · Conversation profile"),
             i18n::t("One lead card per support chat, using only that chat's recent messages; leads change no chat state and send nothing."),
+            colors,
         )
         .child(
             h_flex()
                 .gap_2()
                 .flex_wrap()
                 .child(
-                    Button::new("support-d8-toggle")
-                        .label(if draft.d8 {
+                    support_button("support-d8-toggle", if draft.d8 {
                             i18n::t("• Automatic lead analysis on")
                         } else {
                             i18n::t("Automatic lead analysis off")
@@ -5494,8 +5832,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-d9-first")
-                        .label(if draft.d9.first {
+                    support_button("support-d9-first", if draft.d9.first {
                             i18n::t("• After the first exchange")
                         } else {
                             i18n::t("After the first exchange")
@@ -5508,8 +5845,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-d9-every")
-                        .label(if draft.d9.every {
+                    support_button("support-d9-every", if draft.d9.every {
                             i18n::t("• Every 10 customer messages")
                         } else {
                             i18n::t("Every 10 customer messages")
@@ -5522,8 +5858,7 @@ impl ChatView {
                         })),
                 )
                 .child(
-                    Button::new("support-d9-manual")
-                        .label(if draft.d9.manual {
+                    support_button("support-d9-manual", if draft.d9.manual {
                             i18n::t("• Manual only")
                         } else {
                             i18n::t("Manual only")
@@ -5540,69 +5875,8 @@ impl ChatView {
                             cx.notify();
                         })),
                 ),
-        );
-        body = body.child(d_section);
-
-        // Lead card for the selected conversation (D1–D7).
-        let lead_section = self.render_support_lead_section(&draft, cx);
-        body = body.child(lead_section);
-
-        // Footer actions.
-        let dirty = self.support_rules_dirty();
-        body = body.child(
-            h_flex()
-                .gap_2()
-                .justify_between()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new("support-rules-reset")
-                                .label(i18n::t("Restore defaults"))
-                                .on_click(
-                                    cx.listener(|this, _, _, _| this.support_request_reset_rules()),
-                                ),
-                        )
-                        .child(
-                            Button::new("support-rules-records")
-                                .label(i18n::t("Records"))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.support_open_records(cx)),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("support-rules-save")
-                                .label(if self.support_save_blocked() {
-                                    i18n::t("Fill required messages first")
-                                } else if dirty {
-                                    i18n::t("Save rules")
-                                } else {
-                                    i18n::t("Saved")
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.support_save_rules(cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("support-rules-close")
-                                .label(i18n::t("Close"))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.support_close_rules(cx)),
-                                ),
-                        ),
-                ),
-        );
-
-        self.overlay_frame(
-            i18n::t("Automatic rules"),
-            860.,
-            body.into_any_element(),
-            cx,
         )
+        .into_any_element()
     }
 
     fn render_support_group_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -5663,24 +5937,46 @@ impl ChatView {
                 .unwrap_or_else(|| room_id.clone());
             let is_saved = saved.contains(&room_id);
             let detail = self.support.group_details.get(&room_id).cloned();
-            let mut row = h_flex()
-                .justify_between()
+            let loading = detail
+                .as_ref()
+                .is_some_and(|state| state.status == "loading");
+            let mut row = v_flex()
+                .id(SharedString::from(format!(
+                    "support-group-item-{room_id}"
+                )))
                 .gap_2()
                 .p_1()
                 .rounded_md()
-                .child(Label::new(name.clone()))
                 .child(
                     h_flex()
-                        .gap_1()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
                         .child(
-                            Button::new(SharedString::from(format!(
-                                "support-group-read-{}",
-                                room_id
-                            )))
-                            .label(match &detail {
-                                Some(state) if state.status == "ready" => i18n::t("Reload profile"),
-                                _ => i18n::t("Read profile"),
-                            })
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(Label::new(name.clone())),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                        .child(
+                            support_button(
+                                SharedString::from(format!("support-group-read-{}", room_id)),
+                                if loading {
+                                    i18n::t("Reading…")
+                                } else {
+                                    match &detail {
+                                        Some(state) if state.status == "ready" => {
+                                            i18n::t("Reload profile")
+                                        }
+                                        _ => i18n::t("Read profile"),
+                                    }
+                                },
+                            )
+                            .disabled(loading)
                             .on_click(cx.listener({
                                 let room_id = room_id.clone();
                                 move |this, _, _, cx| {
@@ -5690,11 +5986,10 @@ impl ChatView {
                         )
                         .when(!is_saved, |this| {
                             this.child(
-                                Button::new(SharedString::from(format!(
-                                    "support-group-add-{}",
-                                    room_id
-                                )))
-                                .label(i18n::t("Add"))
+                                support_button(
+                                    SharedString::from(format!("support-group-add-{}", room_id)),
+                                    i18n::t("Add"),
+                                )
                                 .on_click(cx.listener({
                                     let room_id = room_id.clone();
                                     let name = name.clone();
@@ -5706,16 +6001,48 @@ impl ChatView {
                             )
                         })
                         .when(is_saved, |this| this.child(Label::new(i18n::t("In list")))),
+                        ),
                 );
-            if let Some(state) = &detail
-                && state.status == "ready"
-            {
-                row = row.child(div().text_xs().text_color(colors.muted_foreground).child(
-                    Label::new(format!(
-                        "canMentionAll={:?} · isInGroup={:?}",
-                        state.can_mention_all, state.is_in_group
-                    )),
-                ));
+            if let Some(state) = &detail {
+                match state.status {
+                    "loading" => {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(Label::new(i18n::t("Reading group info…"))),
+                        );
+                    }
+                    "ready" if state.is_in_group == Some(false) => {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::danger_text())
+                                .child(Label::new(i18n::t(
+                                    "You have left this group, so it will not trigger automatic replies.",
+                                ))),
+                        );
+                    }
+                    "ready" if state.can_mention_all == Some(false) => {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::warning_text())
+                                .child(Label::new(i18n::t(
+                                    "You are not the group owner or an admin, so @ everyone is unavailable.",
+                                ))),
+                        );
+                    }
+                    "error" => {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::danger_text())
+                                .child(Label::new(i18n::t("Could not read group info."))),
+                        );
+                    }
+                    _ => {}
+                }
             }
             row
         }));
@@ -5795,9 +6122,8 @@ impl ChatView {
                 .text_color(theme::danger_text())
                 .on_click(cx.listener(move |this, _, _, cx| this.support_unmark_active_thread(cx)))
             } else {
-                Button::new("support-mark-remove")
+                support_button("support-mark-remove", i18n::t("Remove mark"))
                     .outline()
-                    .label(i18n::t("Remove mark"))
                     .icon(IconName::Headset)
                     .text_color(theme::danger_text())
                     .border_color(theme::border_strong())
@@ -5816,9 +6142,8 @@ impl ChatView {
                 .text_color(theme::muted())
                 .on_click(cx.listener(|this, _, _, cx| this.support_mark_active_thread(cx)))
             } else {
-                Button::new("support-mark-add")
+                support_button("support-mark-add", i18n::t("Mark as support"))
                     .outline()
-                    .label(i18n::t("Mark as support"))
                     .icon(IconName::Headset)
                     .text_color(colors.muted_foreground)
                     .on_click(cx.listener(|this, _, _, cx| this.support_mark_active_thread(cx)))
@@ -5912,18 +6237,20 @@ impl ChatView {
             let label = i18n::t(label);
             let active = lead.intent == intent;
             tie_intent = tie_intent.child(
-                Button::new(SharedString::from(format!("support-lead-intent-{label}")))
-                    .label(if active {
+                support_button(
+                    SharedString::from(format!("support-lead-intent-{label}")),
+                    if active {
                         trf!("• {}", label)
                     } else {
                         label.to_owned()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(lead) = this.support.draft_lead.as_mut() {
-                            lead.intent = intent;
-                        }
-                        cx.notify();
-                    })),
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(lead) = this.support.draft_lead.as_mut() {
+                        lead.intent = intent;
+                    }
+                    cx.notify();
+                })),
             );
         }
 
@@ -5938,22 +6265,24 @@ impl ChatView {
             let code_owned = code.to_owned();
             let label = i18n::t(label);
             tie_categories = tie_categories.child(
-                Button::new(SharedString::from(format!("support-lead-cat-{code}")))
-                    .label(if active {
+                support_button(
+                    SharedString::from(format!("support-lead-cat-{code}")),
+                    if active {
                         trf!("• {}", label)
                     } else {
                         label.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(lead) = this.support.draft_lead.as_mut() {
-                            if active {
-                                lead.categories.retain(|item| item != &code_owned);
-                            } else {
-                                lead.categories.push(code_owned.clone());
-                            }
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(lead) = this.support.draft_lead.as_mut() {
+                        if active {
+                            lead.categories.retain(|item| item != &code_owned);
+                        } else {
+                            lead.categories.push(code_owned.clone());
                         }
-                        cx.notify();
-                    })),
+                    }
+                    cx.notify();
+                })),
             );
         }
 
@@ -5967,18 +6296,20 @@ impl ChatView {
             let active = lead.budget == budget;
             let label = i18n::t(label);
             tie_budget = tie_budget.child(
-                Button::new(SharedString::from(format!("support-lead-budget-{label}")))
-                    .label(if active {
+                support_button(
+                    SharedString::from(format!("support-lead-budget-{label}")),
+                    if active {
                         trf!("• {}", label)
                     } else {
                         label.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(lead) = this.support.draft_lead.as_mut() {
-                            lead.budget = budget;
-                        }
-                        cx.notify();
-                    })),
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(lead) = this.support.draft_lead.as_mut() {
+                        lead.budget = budget;
+                    }
+                    cx.notify();
+                })),
             );
         }
 
@@ -5992,18 +6323,20 @@ impl ChatView {
             let active = lead.next_step == step;
             let label = i18n::t(label);
             tie_next = tie_next.child(
-                Button::new(SharedString::from(format!("support-lead-next-{label}")))
-                    .label(if active {
+                support_button(
+                    SharedString::from(format!("support-lead-next-{label}")),
+                    if active {
                         trf!("• {}", label)
                     } else {
                         label.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(lead) = this.support.draft_lead.as_mut() {
-                            lead.next_step = step;
-                        }
-                        cx.notify();
-                    })),
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(lead) = this.support.draft_lead.as_mut() {
+                        lead.next_step = step;
+                    }
+                    cx.notify();
+                })),
             );
         }
 
@@ -6017,18 +6350,20 @@ impl ChatView {
             let active = lead.status == status;
             let label = i18n::t(label);
             tie_status = tie_status.child(
-                Button::new(SharedString::from(format!("support-lead-status-{label}")))
-                    .label(if active {
+                support_button(
+                    SharedString::from(format!("support-lead-status-{label}")),
+                    if active {
                         trf!("• {}", label)
                     } else {
                         label.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(lead) = this.support.draft_lead.as_mut() {
-                            lead.status = status;
-                        }
-                        cx.notify();
-                    })),
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(lead) = this.support.draft_lead.as_mut() {
+                        lead.status = status;
+                    }
+                    cx.notify();
+                })),
             );
         }
 
@@ -6055,7 +6390,7 @@ impl ChatView {
             .child(tie_categories)
             .child(
                 h_flex().gap_2().child(Input::new(&self.support_rules_category_input)).child(
-                    Button::new("support-lead-add-category").label("+").on_click(
+                    support_button("support-lead-add-category", "+").on_click(
                         cx.listener(|this, _, _, cx| {
                             let value = this
                                 .support_rules_category_input

@@ -1385,6 +1385,7 @@ pub struct ChatView {
     ai_seq: u64,
     ai_config_seq: u64,
     ai_inputs_sync_pending: bool,
+    ai_model_menu_open: bool,
     draft_threads: Vec<Thread>,
     contacts: contacts_ui::ContactsState,
     requests: requests_ui::RequestsState,
@@ -2228,6 +2229,7 @@ impl ChatView {
             ai_seq: 0,
             ai_config_seq: 0,
             ai_inputs_sync_pending: false,
+            ai_model_menu_open: false,
             draft_threads: Vec::new(),
             contacts: contacts_ui::ContactsState::default(),
             requests: requests_ui::RequestsState::default(),
@@ -2293,6 +2295,7 @@ impl ChatView {
             self.groups.members_open = false;
         }
         self.active_view = view;
+        self.ai_model_menu_open = false;
         match view {
             RailView::Contacts => self.contacts_view_activated(cx),
             RailView::Requests => self.requests_view_activated(cx),
@@ -2635,6 +2638,7 @@ impl ChatView {
         let display = account_display_name(&account);
         self.account_menu_open = false;
         self.translation_menu_open = false;
+        self.ai_model_menu_open = false;
         self.add_account_open = false;
         self.add_account_error = None;
         self.remove_account_target = None;
@@ -4865,7 +4869,7 @@ impl ChatView {
         self.stop_events();
         // Start the automatic takeover for this account before the stream
         // opens, so no event can arrive without its executor.
-        self.support_ensure_automation(&self.hub.clone(), Some(&account));
+        self.support_ensure_automation(&self.hub.clone(), Some(&account), cx);
         self.stream_status = "connecting".into();
         let seq = self.stream_seq;
         let stop = Arc::new(AtomicBool::new(false));
@@ -4947,7 +4951,9 @@ impl ChatView {
                         "id": id,
                         "state": state,
                     }));
-                    self.status(trf!("Send {}: {}", id, state), cx);
+                    if self.active_view != RailView::Support {
+                        self.status(trf!("Send {}: {}", id, state), cx);
+                    }
                     self.support_on_send_update(&event);
                 }
                 self.trace(serde_json::json!({

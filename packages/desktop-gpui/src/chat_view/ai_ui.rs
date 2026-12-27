@@ -22,13 +22,98 @@ const REASONING_OPTIONS: [(&str, &str); 5] = [
     ("high", "High"),
 ];
 
-fn reasoning_label(value: &str) -> String {
-    let label = REASONING_OPTIONS
-        .iter()
-        .find(|(key, _)| *key == value)
-        .map(|(_, label)| *label)
-        .unwrap_or("Default");
-    i18n::t(label)
+/// Model list shown in the composer popover anchored to the model picker.
+fn ai_model_menu_panel(
+    models: Vec<String>,
+    current: String,
+    view: WeakEntity<ChatView>,
+) -> impl IntoElement + use<> {
+    const ROW_HEIGHT: f32 = 30.0;
+    const ROW_GAP: f32 = 2.0;
+    const MAX_VISIBLE_ROWS: usize = 8;
+
+    let visible_rows = models.len().min(MAX_VISIBLE_ROWS);
+    let list_height = if visible_rows == 0 {
+        36.0
+    } else {
+        visible_rows as f32 * ROW_HEIGHT + (visible_rows.saturating_sub(1)) as f32 * ROW_GAP
+    };
+    let mut list = v_flex()
+        .id("ai-model-menu")
+        .w_full()
+        .h(px(list_height))
+        .overflow_y_scrollbar()
+        .gap(px(ROW_GAP))
+        .pr(px(4.));
+    if models.is_empty() {
+        list = list.child(
+            div()
+                .px(px(8.))
+                .py(px(6.))
+                .text_size(px(12.))
+                .text_color(theme::muted())
+                .child(i18n::t(
+                    "No models yet. Configure them in Settings → AI settings.",
+                )),
+        );
+    }
+    list = list.children(models.into_iter().map(|model| {
+        let selected = model == current;
+        let model_owned = model.clone();
+        let view = view.clone();
+        h_flex()
+            .id(SharedString::from(format!("ai-model-option-{model}")))
+            .h(px(ROW_HEIGHT))
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(8.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .when(selected, |this| {
+                this.bg(theme::accent_soft()).text_color(theme::accent())
+            })
+            .when(!selected, |this| {
+                this.text_color(theme::text_soft())
+                    .hover(|style| style.bg(theme::panel_hover()).text_color(theme::text()))
+            })
+            .child(div().min_w(px(0.)).flex_1().truncate().child(model))
+            .when(selected, |this| {
+                this.child(
+                    Icon::new(IconName::Check)
+                        .size(px(13.))
+                        .text_color(theme::accent()),
+                )
+            })
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.select_ai_model(&model_owned, cx);
+                });
+            })
+    }));
+
+    v_flex()
+        .occlude()
+        .w(px(300.))
+        .p(px(6.))
+        .gap(px(2.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(theme::border_strong())
+        .bg(theme::panel_elevated())
+        .shadow_lg()
+        .child(
+            div()
+                .px(px(8.))
+                .pt(px(4.))
+                .pb(px(5.))
+                .text_size(px(10.5))
+                .text_color(theme::muted())
+                .child(i18n::t("Select model")),
+        )
+        .child(list)
 }
 
 fn ai_config_load_error_message(error: &anyhow::Error) -> &'static str {
@@ -619,19 +704,12 @@ impl ChatView {
     }
 
     fn select_ai_model(&mut self, model: &str, cx: &mut Context<Self>) {
+        self.ai_model_menu_open = false;
         let Some(config) = self.ai_config.as_mut() else {
+            cx.notify();
             return;
         };
         config.model = model.to_owned();
-        self.persist_ai_choice(cx);
-        cx.notify();
-    }
-
-    fn select_ai_reasoning(&mut self, reasoning: &str, cx: &mut Context<Self>) {
-        let Some(config) = self.ai_config.as_mut() else {
-            return;
-        };
-        config.reasoning = reasoning.to_owned();
         self.persist_ai_choice(cx);
         cx.notify();
     }
@@ -1183,7 +1261,6 @@ impl ChatView {
     }
 
     pub(super) fn render_ai(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.theme().colors;
         let ready = self.ai_configured();
         let model = self.ai_selected_model();
         let streaming = self.ai_streaming;
@@ -1197,10 +1274,6 @@ impl ChatView {
             .unwrap_or_default();
         let error = self.ai_error.clone();
         let config = self.ai_config.clone();
-        let reasoning = config
-            .as_ref()
-            .map(|config| config.reasoning.clone())
-            .unwrap_or_default();
 
         let now_ms = now_millis();
         let query = self.ai_session_query.trim().to_lowercase();
@@ -1424,46 +1497,8 @@ impl ChatView {
             )
             .child(sidebar_list);
 
-        let mut model_buttons = div().flex().flex_wrap().gap_1();
-        let mut reasoning_buttons = div().flex().flex_wrap().gap_1();
-        if let Some(config) = config.as_ref() {
-            for item in config.models.clone() {
-                let item_bg = item.clone();
-                model_buttons = model_buttons.child(
-                    Button::new(SharedString::from(format!("ai-model-{item}")))
-                        .label(if item == model {
-                            trf!("✓ {}", item)
-                        } else {
-                            item.clone()
-                        })
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.select_ai_model(&item_bg, cx)),
-                        ),
-                );
-            }
-        }
-        for (value, label) in REASONING_OPTIONS {
-            let value_owned = value.to_owned();
-            let label = i18n::t(label);
-            reasoning_buttons = reasoning_buttons.child(
-                Button::new(SharedString::from(format!("ai-reasoning-{value}")))
-                    .label(if reasoning == value {
-                        trf!("✓ {}", label)
-                    } else {
-                        label.to_owned()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_ai_reasoning(&value_owned, cx)
-                    })),
-            );
-        }
-
-        let reasoning_default = reasoning_label(&reasoning);
-        let header_status = if !ready {
-            i18n::t("AI service is not configured")
-        } else {
-            trf!("Model: {}", model)
-        };
+        let header_status = (!ready).then(|| i18n::t("AI service is not configured"));
+        let has_messages = !active_messages.is_empty();
         let mut list = v_flex()
             .id("ai-message-list")
             .flex_1()
@@ -1472,27 +1507,6 @@ impl ChatView {
             .px(px(26.))
             .py(px(18.))
             .gap(px(8.));
-        if active_messages.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .text_color(colors.muted_foreground)
-                    .child(Label::new(i18n::t("Start a new conversation with the AI assistant.")))
-                    .child(Label::new(
-                        i18n::t("Configure an OpenAI-compatible base URL, API key and model in Settings → AI settings first."),
-                    ))
-                    .child(
-                        Button::new("ai-open-settings-empty")
-                            .label(i18n::t("Open AI settings"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_ai_settings(cx)
-                            })),
-                    ),
-            );
-        }
         for (index, message) in active_messages.into_iter().enumerate() {
             let assistant = message.role == "assistant";
             let content = if message.pending && message.content.is_empty() {
@@ -1555,83 +1569,151 @@ impl ChatView {
                     ),
             );
         }
-        let composer =
-            v_flex()
-                .flex_shrink_0()
-                .px(px(26.))
-                .pb(px(16.))
-                .gap(px(8.))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(div().text_xs().text_color(colors.muted_foreground).child(
-                            Label::new(trf!(
-                                "Model: {}",
-                                if model.is_empty() { "—" } else { &model }
-                            )),
-                        ))
-                        .child(div().text_xs().text_color(colors.muted_foreground).child(
-                            Label::new(trf!("Reasoning: {}", REASONING_OPTIONS
-                                    .iter()
-                                    .find(|(value, _)| *value == reasoning)
-                                    .map(|(_, label)| *label)
-                                    .unwrap_or(&reasoning_default))),
-                        ))
-                        .child(
-                            Button::new("ai-open-settings")
-                                .label(i18n::t("AI settings"))
-                                .ghost()
-                                .xsmall()
-                                .text_color(theme::muted())
-                                .on_click(cx.listener(|this, _, _, cx| this.open_ai_settings(cx))),
-                        ),
-                )
-                .child(model_buttons)
-                .child(reasoning_buttons)
+        let message_area: AnyElement = if has_messages {
+            list.into_any_element()
+        } else {
+            div()
+                .id("ai-empty-state")
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .items_center()
+                .justify_center()
                 .child(
                     v_flex()
-                        .w_full()
-                        .max_w(px(860.))
-                        .mx_auto()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap(px(6.))
-                        .rounded(px(18.))
-                        .border_1()
-                        .border_color(theme::border())
-                        .bg(theme::panel_soft())
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(26.))
                         .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_end()
-                                .child(Input::new(&self.ai_draft).flex_1())
-                                .when(streaming, |this| {
-                                    this.child(
-                                        Button::new("ai-stop")
-                                            .label(i18n::t("Stop"))
-                                            .ghost()
-                                            .rounded(px(11.))
-                                            .text_color(theme::danger_text())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.stop_ai_stream(cx)
-                                            })),
-                                    )
-                                })
-                                .when(!streaming, |this| {
-                                    this.child(
-                                        Button::new("ai-send")
-                                            .icon(IconName::Send)
-                                            .primary()
-                                            .rounded(px(11.))
-                                            .size(px(34.))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.send_ai_chat(window, cx)
-                                            })),
-                                    )
-                                }),
+                            div()
+                                .size(px(46.))
+                                .rounded(px(14.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(theme::accent_soft())
+                                .child(
+                                    Icon::new(IconName::Sparkles)
+                                        .size(px(22.))
+                                        .text_color(theme::accent()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::muted())
+                                .child(i18n::t("Start a new conversation with the AI assistant.")),
                         ),
-                );
+                )
+                .into_any_element()
+        };
+
+        let models: Vec<String> = config
+            .as_ref()
+            .map(|config| config.models.clone())
+            .unwrap_or_default();
+        let picker_label = if model.trim().is_empty() {
+            i18n::t("Select model")
+        } else {
+            model.clone()
+        };
+        let picker_tooltip = if model.trim().is_empty() {
+            i18n::t("Select model")
+        } else {
+            trf!("Model: {}", model)
+        };
+        let view_for_model_menu = cx.entity().downgrade();
+        let view_for_model_open = view_for_model_menu.clone();
+        let model_trigger = Button::new("ai-model-picker")
+            .icon(IconName::Cpu)
+            .label(picker_label)
+            .ghost()
+            .small()
+            .rounded(px(9.))
+            .flex_shrink(1.0)
+            .text_color(if self.ai_model_menu_open {
+                theme::accent()
+            } else {
+                theme::muted()
+            })
+            .tooltip(picker_tooltip);
+        let model_picker = Popover::new("ai-model-picker-popover")
+            .appearance(false)
+            .overlay_closable(true)
+            .anchor(Anchor::BottomRight)
+            .offset(px(6.))
+            .flex_shrink_0()
+            .open(self.ai_model_menu_open)
+            .trigger(model_trigger)
+            .on_open_change(move |open, _, cx| {
+                let view = view_for_model_open.clone();
+                let _ = view.update(cx, |this, cx| {
+                    if this.ai_model_menu_open != *open {
+                        this.ai_model_menu_open = *open;
+                        cx.notify();
+                    }
+                });
+            })
+            .content(move |_, _, _| {
+                ai_model_menu_panel(models.clone(), model.clone(), view_for_model_menu.clone())
+            });
+
+        let composer = v_flex().flex_shrink_0().px(px(26.)).pb(px(16.)).child(
+            v_flex()
+                .w_full()
+                .max_w(px(860.))
+                .mx_auto()
+                .px(px(14.))
+                .pt(px(10.))
+                .pb(px(8.))
+                .gap(px(6.))
+                .rounded(px(18.))
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::panel_soft())
+                .child(Input::new(&self.ai_draft).appearance(false).w_full())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(theme::muted_soft())
+                                .child(i18n::t("Enter to send · Shift + Enter for a new line")),
+                        )
+                        .child(model_picker)
+                        .when(streaming, |this| {
+                            this.child(
+                                Button::new("ai-stop")
+                                    .label(i18n::t("Stop"))
+                                    .ghost()
+                                    .rounded(px(11.))
+                                    .text_color(theme::danger_text())
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.stop_ai_stream(cx)),
+                                    ),
+                            )
+                        })
+                        .when(!streaming, |this| {
+                            this.child(
+                                Button::new("ai-send")
+                                    .icon(IconName::Send)
+                                    .primary()
+                                    .rounded(px(11.))
+                                    .size(px(34.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_ai_chat(window, cx)
+                                    })),
+                            )
+                        }),
+                ),
+        );
 
         v_flex()
             .flex_1()
@@ -1655,12 +1737,14 @@ impl ChatView {
                                     .font_weight(FontWeight::BOLD)
                                     .child(i18n::t("AI chat")),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::muted())
-                                    .child(header_status),
-                            ),
+                            .when_some(header_status, |this, subtitle| {
+                                this.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::muted())
+                                        .child(subtitle),
+                                )
+                            }),
                     )
                     .child(div().flex_1())
                     .when(active_id.is_some(), |this| {
@@ -1691,7 +1775,7 @@ impl ChatView {
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .child(list)
+                            .child(message_area)
                             .when_some(error, |this, error| {
                                 this.child(
                                     div()

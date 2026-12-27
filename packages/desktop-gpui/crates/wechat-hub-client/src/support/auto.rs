@@ -378,12 +378,25 @@ pub struct SupportAuto {
     executor: AutoExecutor,
 }
 
+/// Runs after a due pipeline finishes so a workbench UI can re-read the store.
+pub type SupportChangeHook = Arc<dyn Fn() + Send + Sync + 'static>;
+
 impl SupportAuto {
     pub fn new(
         account: impl Into<String>,
         store: SupportStore,
         gates: Arc<SupportAiGateCache>,
         hub: Arc<dyn SupportHub>,
+    ) -> Self {
+        Self::with_hook(account, store, gates, hub, None)
+    }
+
+    pub fn with_hook(
+        account: impl Into<String>,
+        store: SupportStore,
+        gates: Arc<SupportAiGateCache>,
+        hub: Arc<dyn SupportHub>,
+        on_change: Option<SupportChangeHook>,
     ) -> Self {
         let account = account.into();
         let state = Arc::new(Mutex::new(AutoState::default()));
@@ -401,7 +414,12 @@ impl SupportAuto {
             Arc::new(|timing, first, last| {
                 next_auto_reply_due_at(executor_to_timing(timing), first, last)
             }),
-            Arc::new(move |deadline| callback.run_due(&deadline.thread_id)),
+            Arc::new(move |deadline| {
+                callback.run_due(&deadline.thread_id);
+                if let Some(on_change) = &on_change {
+                    on_change();
+                }
+            }),
         );
         Self {
             account,

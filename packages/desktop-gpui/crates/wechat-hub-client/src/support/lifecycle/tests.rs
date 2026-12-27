@@ -264,6 +264,58 @@ fn worker_processes_incoming_direct_message_to_send() {
 }
 
 #[test]
+fn worker_change_hook_fires_after_due_pipeline() {
+    let (store, _dir) = temp_store();
+    save_support_rules(&store, "acct", base_doc());
+    mark_support(&store, "peer");
+    update_support_thread(
+        &store,
+        "acct",
+        "peer",
+        ThreadPatch {
+            pending_since: Some(Some(now_millis())),
+            ..Default::default()
+        },
+    );
+    let hub = Arc::new(FakeHub::with_ai("自动回复"));
+    *hub.send_state.lock().unwrap() = "accepted".into();
+    hub.messages
+        .lock()
+        .unwrap()
+        .push(incoming_message("peer", "m1", "请帮忙"));
+
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counter = changes.clone();
+    let hook: SupportChangeHook = Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let gates = Arc::new(SupportAiGateCache::new());
+    let worker =
+        SupportAutomation::start_with_hook("acct", hub.clone(), store.clone(), gates, Some(hook));
+    assert!(worker.send(SupportCommand::Incoming(PendingIncoming::new(
+        "peer",
+        "Alice",
+        "m1",
+        now_millis()
+    ))));
+    assert!(
+        wait_until(|| {
+            hub.sends.lock().unwrap().len() == 1
+                && load_support(&store, "acct")
+                    .threads
+                    .get("peer")
+                    .is_some_and(|record| record.pending_since.is_none())
+        }),
+        "worker did not finish the automatic reply"
+    );
+    assert!(
+        wait_until(|| changes.load(Ordering::Relaxed) >= 1),
+        "change hook did not fire after the pipeline"
+    );
+    worker.stop();
+}
+
+#[test]
 fn worker_processes_group_incoming_to_send_with_mention() {
     let (store, _dir) = temp_store();
     save_support_rules(&store, "acct", base_doc());

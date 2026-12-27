@@ -7,7 +7,7 @@
 //! leader-election layer is not needed: this worker is the only executor.
 
 use super::ai_config_gate::SupportAiGateCache;
-use super::auto::{PendingIncoming, SupportAuto, SupportHub};
+use super::auto::{PendingIncoming, SupportAuto, SupportChangeHook, SupportHub};
 use super::friend_auto::{FRIEND_AUTO_POLL_INTERVAL_MS, FriendAuto};
 use super::group_auto::GroupAuto;
 use super::store::SupportStore;
@@ -64,6 +64,18 @@ impl SupportAutomation {
         store: SupportStore,
         gates: Arc<SupportAiGateCache>,
     ) -> Self {
+        Self::start_with_hook(account, hub_trait, store, gates, None)
+    }
+
+    /// Starts the worker and calls `on_change` whenever a command or due
+    /// pipeline may have changed the account's support documents.
+    pub fn start_with_hook(
+        account: impl Into<String>,
+        hub_trait: Arc<dyn SupportHub>,
+        store: SupportStore,
+        gates: Arc<SupportAiGateCache>,
+        on_change: Option<SupportChangeHook>,
+    ) -> Self {
         let account = account.into();
         // Prime the AI gate before any arrival asks; a failed read keeps the
         // gate closed until the next refresh.
@@ -75,11 +87,12 @@ impl SupportAutomation {
                 gates.refresh(&account, None);
             }
         }
-        let auto = SupportAuto::new(
+        let auto = SupportAuto::with_hook(
             account.clone(),
             store.clone(),
             gates.clone(),
             hub_trait.clone(),
+            on_change.clone(),
         );
         let groups = GroupAuto::new(
             account.clone(),
@@ -98,6 +111,7 @@ impl SupportAutomation {
         let worker_stop = stop.clone();
         let worker_store = store.clone();
         let worker_friends = friends.clone();
+        let worker_hook = on_change.clone();
         std::thread::Builder::new()
             .name(format!("support-auto-{worker_account}"))
             .spawn(move || {
@@ -106,6 +120,7 @@ impl SupportAutomation {
                         Ok(command) => command,
                         Err(_) => break,
                     };
+                    let notify = !matches!(&command, SupportCommand::Wake);
                     match command {
                         SupportCommand::Incoming(incoming) => {
                             worker_auto.note_incoming(incoming);
@@ -153,6 +168,9 @@ impl SupportAutomation {
                             worker_auto.recheck_waiting();
                         }
                     }
+                    if notify && let Some(on_change) = &worker_hook {
+                        on_change();
+                    }
                 }
                 worker_auto.stop();
                 worker_friends.stop();
@@ -163,11 +181,15 @@ impl SupportAutomation {
         // active (20 s), the same cadence the browser timer uses.
         let friend_stop = stop.clone();
         let friend_scan = friends;
+        let friend_hook = on_change;
         std::thread::Builder::new()
             .name(format!("support-friends-{account}"))
             .spawn(move || {
                 while !friend_stop.load(Ordering::Relaxed) {
                     friend_scan.poll();
+                    if let Some(on_change) = &friend_hook {
+                        on_change();
+                    }
                     let mut slept = 0u64;
                     while slept < FRIEND_AUTO_POLL_INTERVAL_MS
                         && !friend_stop.load(Ordering::Relaxed)

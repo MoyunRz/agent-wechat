@@ -223,9 +223,11 @@ language:
 
 The **AI** workspace streams chat completions from the configured account
 service. It keeps per-account sessions in the local app data directory
-(`gpui-ai-chats-<account>.json`), supports model and reasoning selection,
-archiving, restoring, clearing and deleting sessions, and a **Stop** control
-that preserves the partial reply. Streaming uses the hub
+(`gpui-ai-chats-<account>.json`), supports archiving, restoring, clearing and
+deleting sessions, and a **Stop** control that preserves the partial reply. The
+model is chosen from a picker inside the message composer that lists the models
+saved in Settings → AI settings; the reasoning effort, service address, API
+key and model list are edited only in Settings → AI settings. Streaming uses the hub
 `/v1/accounts/{account}/ai/chat/completions` route over SSE and falls back to a
 plain JSON response when the service does not stream. API keys are never
 included in trace lines.
@@ -242,11 +244,13 @@ account itself are not eligible.
 
 The queue shows the marked chats grouped by status (waiting for an agent, AI,
 with an agent) with pending/agent filters and 20-row paging. The transcript
-shows the latest 50 messages; the draft panel edits the reply, shows the draft
-state, can generate/regenerate/stop a draft and send it. A draft is generated
-from the latest 20 messages / 8000 characters with a 20 s first-token and 120 s
-overall timeout; an uncertain send outcome stays as `needs_review` and is never
-resent automatically. Manual sends are refused after a permission refusal.
+shows the latest 50 messages oldest to newest and opens at the newest message;
+background automation updates the queue, drafts and records live. The draft
+panel edits the reply, shows the draft state, can generate/regenerate/stop a
+draft and send it. A draft is generated from the latest 20 messages / 8000
+characters with a 20 s first-token and 120 s overall timeout; an uncertain send
+outcome stays as `needs_review` and is never resent automatically. Manual sends
+are refused after a permission refusal.
 
 The **Automatic rules** drawer covers the PRD rule matrix with risk
 confirmations: direct auto-reply (A1–A12, including welcome template,
